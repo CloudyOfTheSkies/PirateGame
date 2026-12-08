@@ -1,0 +1,86 @@
+# =====================================================================
+#  Unreal Engine 5 project .gitignore
+#  Rule of thumb: commit what YOU made (Source, Config, Content,
+#  .uproject). Ignore anything Unreal or Visual Studio can rebuild.
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Folders Unreal regenerates on every build / editor launch
+# ---------------------------------------------------------------------
+# compiled DLLs + .pdb debug symbols (rebuilt when you compile)
+/Binaries/
+# build temp files, generated headers, asset registry cache
+/Intermediate/
+# shader + texture cache (rebuilt on demand)
+/DerivedDataCache/
+# autosaves, logs, crash dumps, screenshots, per-user editor config
+/Saved/
+
+# Same thing for any plugins you add later
+/Plugins/**/Binaries/
+/Plugins/**/Intermediate/
+
+# Packaging output, but keep the icons and pak lists Unreal reads from it
+/Build/*
+!/Build/*/
+/Build/*/**
+!/Build/*/PakBlacklist*.txt
+!/Build/**/*.ico
+
+# ---------------------------------------------------------------------
+# Baked lighting: big, and rebuilt with Build > Build Lighting
+# ---------------------------------------------------------------------
+*_BuiltData.uasset
+
+# ---------------------------------------------------------------------
+# Visual Studio / Rider / VS Code: regenerate with
+# right-click .uproject > "Generate Visual Studio project files"
+# ---------------------------------------------------------------------
+.vs/
+.idea/
+*.sln
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.opendb
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.code-workspace
+.vsconfig
+
+# VS Code: ignore generated settings, but keep the MCP server config
+.vscode/*
+!.vscode/mcp.json
+
+# ---------------------------------------------------------------------
+# Compiled build products that can turn up outside Binaries/
+# ---------------------------------------------------------------------
+*.obj
+*.o
+*.pch
+*.gch
+*.lib
+*.exp
+*.ilk
+*.pdb
+*.dll
+*.exe
+*.pak
+
+# ---------------------------------------------------------------------
+# Backups and temp files
+# ---------------------------------------------------------------------
+*.bak
+*.tmp
+*.old
+*.old-*
+*~
+
+# ---------------------------------------------------------------------
+# OS clutter
+# ---------------------------------------------------------------------
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -1,0 +1,338 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ProcWorldNoise.h"
+#include "ProcWorldGenerator.generated.h"
+
+/** The eight kinds of place the world is made of. */
+UENUM(BlueprintType)
+enum class EProcBiome : uint8
+{
+	Ocean,
+	Beach,
+	Forest,
+	Grassland,
+	Desert,
+	Mountain,
+	DesertIsland,
+	Hills,
+	Count UMETA(Hidden)
+};
+
+constexpr int32 ProcBiomeCount = int32(EProcBiome::Count);
+
+/** Everything that shapes the generated world. Same settings + same seed = same world. */
+USTRUCT(BlueprintType)
+struct INTROUNREALPROJECT_API FProcWorldSettings
+{
+	GENERATED_BODY()
+
+	/** Change this to get a completely different world. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	int32 Seed = 2026;
+
+	/** Width and length of the square world, in kilometres. Sea level is Z = 0. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "2", ClampMax = "400"))
+	float WorldSizeKm = 100.f;
+
+	/** Share of the world's area that is ocean (0.855 = 85.5 percent). The coastline is calibrated to hit this. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "0.05", ClampMax = "0.995"))
+	float OceanFraction = 0.855f;
+
+	/** Height the tallest mountain ranges reach, in metres. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Land", meta = (ClampMin = "100"))
+	float MountainHeightM = 2400.f;
+
+	/** How far down the sandy continental shelf around the islands goes, in metres. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Ocean", meta = (ClampMin = "5"))
+	float ShelfDepthM = 45.f;
+
+	/** Depth of the open ocean floor, in metres. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Ocean", meta = (ClampMin = "20"))
+	float AbyssDepthM = 650.f;
+
+	/** Height (metres) above which the mountains are snow covered. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Land", meta = (ClampMin = "50"))
+	float SnowLineM = 1700.f;
+
+	/** Height (metres) above which trees stop growing. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Land", meta = (ClampMin = "50"))
+	float TreeLineM = 1450.f;
+
+	/** How deeply rivers have carved valleys into the hills and mountains (0 = no erosion). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Land", meta = (ClampMin = "0", ClampMax = "3"))
+	float ErosionStrength = 1.f;
+
+	/** Average spacing between underwater cave sites on the sea floor, in metres. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Ocean", meta = (ClampMin = "200"))
+	float CaveSpacingM = 750.f;
+
+	/** Average spacing between shipwrecks on the sea floor, in metres. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World|Ocean", meta = (ClampMin = "200"))
+	float WreckSpacingM = 1300.f;
+
+	bool operator==(const FProcWorldSettings& O) const
+	{
+		return Seed == O.Seed && WorldSizeKm == O.WorldSizeKm && OceanFraction == O.OceanFraction && MountainHeightM == O.MountainHeightM &&
+			ShelfDepthM == O.ShelfDepthM && AbyssDepthM == O.AbyssDepthM && SnowLineM == O.SnowLineM && TreeLineM == O.TreeLineM &&
+			ErosionStrength == O.ErosionStrength && CaveSpacingM == O.CaveSpacingM && WreckSpacingM == O.WreckSpacingM;
+	}
+};
+
+/**
+ * While one of these is alive on a thread, height samples on that thread leave out features smaller than about
+ * twice MinFeatureM (they would fall between the vertices anyway): coarse terrain chunks far away build faster.
+ */
+struct INTROUNREALPROJECT_API FProcDetailScope
+{
+	explicit FProcDetailScope(double MinFeatureM);
+	~FProcDetailScope();
+private:
+	double Previous;
+};
+
+/** A place on the sea floor where an underwater cave is built. */
+struct FProcCaveSite
+{
+	FIntPoint Cell;
+	FVector Location; // on the sea floor, cm
+	uint32 Seed = 0;
+	float Size = 1.f; // 0.7 .. 1.4
+};
+
+/** A shipwreck lying on the sea floor. */
+struct FProcWreckSite
+{
+	FIntPoint Cell;
+	FVector Location; // on the sea floor, cm
+	FRotator Rotation;
+	uint32 Seed = 0;
+	float Scale = 1.f;
+};
+
+/** A small round island of sand in the open sea with a little grass in its middle. */
+struct FProcDesertIsland
+{
+	FVector2D Center; // metres
+	float Radius = 100.f;
+	float Height = 3.f;
+	uint32 Seed = 0;
+};
+
+/** A lone mountain standing apart from the ranges. */
+struct FProcPeak
+{
+	FVector2D Center; // metres
+	float Radius = 2000.f;
+	int32 Ridges = 4;        // sharp ridges running down from the summit, with faces between them
+	float RidgePhase = 0.f;  // radians: which way the ridges point
+	FVector2D Shoulder = FVector2D(1.0, 0.0); // a lower second summit, this far from the main one (in radii)
+};
+
+/** Terrain and biome information at one point. */
+struct FProcWorldSample
+{
+	double Xcm = 0.0;
+	double Ycm = 0.0;
+	double HeightCm = 0.0;
+	float Landness = 0.f;   // >0 on land, <0 at sea (normalised distance from the coast)
+	float W[ProcBiomeCount] = {}; // how much of each biome this point is (sums to 1)
+	float TreeCover = 0.f;  // 0..1, how wooded the area is
+	float Sand = 0.f;       // 0..1, the ground is sand (beaches, deserts, desert islands)
+	float Dryness = 0.f;    // 0 = lush green grass .. 1 = dry golden grass
+	float Quicksand = 0.f;  // 0..1, inside a quicksand pit
+	float Alpine = 0.f;     // 0..1, above the tree line on a mountain
+	float IslandCore = 0.f; // 0..1, the grassy middle of a desert island
+	float HillCountry = 0.f; // 0..1, among rolling hills
+	EProcBiome Biome = EProcBiome::Ocean;
+
+	float Weight(EProcBiome B) const { return W[int32(B)]; }
+};
+
+/** What covers the ground at a point (each 0..1). Grass grows wherever the ground isn't sand, rock or snow. */
+struct FProcGroundCover
+{
+	float Sand = 0.f;
+	float Rock = 0.f;
+	float Snow = 0.f;
+	float Grass = 0.f;
+};
+
+/**
+ * The deterministic world function: height, biomes, ground cover, cave and wreck sites and a spawn point for any XY.
+ * Positions and heights are in centimetres with the world centred on the origin and sea level at Z = 0.
+ * Read only after Initialize, so worker threads can share one instance.
+ */
+class INTROUNREALPROJECT_API FProcWorldGenerator
+{
+public:
+	void Initialize(const FProcWorldSettings& InSettings);
+	bool IsInitialized() const { return bInitialized; }
+	const FProcWorldSettings& GetSettings() const { return Settings; }
+
+	double GetHalfSizeCm() const { return HalfSizeM * 100.0; }
+
+	/** Terrain height in cm at a world XY in cm. */
+	double GetHeight(double Xcm, double Ycm) const;
+
+	/** Height, biome and ground values at a world XY in cm. */
+	FProcWorldSample Sample(double Xcm, double Ycm) const;
+
+	/** Ground cover from a sample and the surface normal there. */
+	FProcGroundCover GetGroundCover(const FProcWorldSample& S, const FVector& Normal) const;
+
+	/** Unit surface normal from central differences, StepCm apart. */
+	FVector GetNormal(double Xcm, double Ycm, double StepCm = 100.0) const;
+
+	/** 0..1 woodland density. */
+	float GetForest(double Xcm, double Ycm) const { return Sample(Xcm, Ycm).TreeCover; }
+
+	/** 0..1, how deep into a quicksand pit this point is (0 = solid ground). */
+	float GetQuicksand(double Xcm, double Ycm) const;
+
+	/** The quicksand pit nearest to Near within RadiusCm (its centre, on the ground). */
+	bool FindQuicksandPit(const FVector& Near, double RadiusCm, FVector& Out) const;
+
+	/** Cave sites (if any) whose cave could touch the square [Min, Max] (cm). */
+	void GetCaveSites(const FVector2D& Min, const FVector2D& Max, TArray<FProcCaveSite>& Out) const;
+	bool GetCaveSiteInCell(const FIntPoint& Cell, FProcCaveSite& Out) const;
+	double GetCaveCellSizeCm() const { return Settings.CaveSpacingM * 100.0; }
+
+	/** Shipwrecks in the square [Min, Max] (cm). */
+	void GetWreckSites(const FVector2D& Min, const FVector2D& Max, TArray<FProcWreckSite>& Out) const;
+	bool GetWreckSiteInCell(const FIntPoint& Cell, FProcWreckSite& Out) const;
+	double GetWreckCellSizeCm() const { return Settings.WreckSpacingM * 100.0; }
+
+	const TArray<FProcDesertIsland>& GetDesertIslands() const { return DesertIslands; }
+	const TArray<FProcPeak>& GetLonePeaks() const { return LonePeaks; }
+
+	/** 0..1: how much a point belongs to a mountain range (not counting lone peaks). For statistics. */
+	float GetRangeWeight(double Xcm, double Ycm) const;
+
+	/**
+	 * Where the player starts: open, level meadow on the island in the very middle of the world (every world has one), as
+	 * close to the exact centre as the ground allows. OutYawDegrees + SpawnViewYawOffset looks at the grandest view.
+	 */
+	FVector FindSpawnPoint(float& OutYawDegrees) const;
+
+	/** The player starts turned this far from OutYawDegrees (the level's sun is placed from the same yaw). */
+	static constexpr float SpawnViewYawOffset = 50.f;
+
+	/** Radius (m) of the gentle grassy island every world has in its middle, round the start. */
+	static constexpr double CentralIslandRadiusM = 3200.0;
+
+	/** Land share measured on the calibration grid (should equal 1 - OceanFraction). */
+	float GetMeasuredLandFraction() const { return MeasuredLandFraction; }
+
+	const FProcNoise& GetNoise() const { return Noise; }
+
+	/** Direction (radians) the desert wind blows: the dunes and sand ripples lie across it. */
+	double GetWindAngle() const { return WindAngle; }
+
+	/**
+	 * Where the sunshine comes from, as a horizontal direction pointing at the sun (sunny slopes keep less snow than
+	 * shady ones). Set it before Initialize; the world actor takes it from the level's sun.
+	 */
+	void SetSunDirection(const FVector2D& ToSun) { SunDir2D = ToSun.GetSafeNormal(); }
+	FVector2D GetSunDirection() const { return SunDir2D; }
+
+	/** Height (m) where the snow starts at this point and on ground facing this way: it is not one level everywhere. */
+	double GetSnowLineM(double Xcm, double Ycm, const FVector& Normal) const;
+
+	static const TCHAR* BiomeName(EProcBiome B);
+
+	/** For hunting steps in the ground: what the height at a point is made of, as text. */
+	FString DebugHeightParts(double Xcm, double Ycm) const;
+
+private:
+	/** Everything about one land point that the height and the biomes both need. */
+	struct FLandEval
+	{
+		double S = 0.0;          // normalised landness, 0 at the coast
+		double Desert = 0.0;     // 0..1 arid climate
+		double Forest = 0.0;     // 0..1 wet enough for woods
+		double HillMask = 0.0;   // 0..1 rolling hill country
+		double Range = 0.0;      // 0..1 mountain range belt (1 on the spine)
+		double Foothills = 0.0;  // 0..1 foothill band around a range
+		double Peak = 0.0;       // 0..1 lone peak
+		double Mountain = 0.0;   // max(Range, Peak)
+		double Pan = 0.0;        // 0..1 flat sand pan between the dunes
+		double Quicksand = 0.0;  // 0..1 inside a quicksand pit
+		double Arid = 0.0;       // raw climate value
+		double Moist = 0.0;
+		double MacroM = 0.0;     // height without small detail and erosion
+		FVector2D RangeAway = FVector2D(1.0, 0.0); // downhill on a range: away from its crest
+		double RangeSide = 1.0; // which side of the crest (RangeAway flips there)
+		double RangeSure = 1.0; // 0..1: how steady RangeAway is (it swings round where ranges meet)
+		FVector2D PeakAway = FVector2D(1.0, 0.0);  // downhill on a lone peak: away from its summit
+		double PeakRadius = 2000.0;
+		double PeakShape = 0.0;  // 0..1 the lone peak's height profile (ridges, faces and its shoulder summit)
+		double PeakDistM = 1e9;  // from the lone peak's summit
+		double Central = 0.0;    // 0..1 on the island in the middle of the world (no mountains or desert there)
+		double Meadow = 0.0;     // 0..1 the open meadow right round the start
+		// The mountain's parts (m), for hunting steps (DebugHeightParts).
+		double DbgOctCut[5] = { 0, 0, 0, 0, 0 }, DbgOctDeg[5] = { 0, 0, 0, 0, 0 };
+		double DbgRangeDistM = 0.0, DbgBase = 0.0, DbgRangeCut = 0.0, DbgPeakCut = 0.0, DbgPeakShare = 0.0, DbgRangeSlope = 0.0, DbgCrags = 0.0;
+	};
+
+	float RawLandness(double Xm, double Ym) const;
+	/** Raw climate noise: aridity, moisture, hill country and the mountain range field (and the way off its crest). */
+	void ClimateRaw(double Xm, double Ym, double& Arid, double& Moist, double& Hill, double& RangeDist, FVector2D* OutRangeAway = nullptr, double* OutRangeSide = nullptr, double* OutRangeGrad = nullptr) const;
+	double EdgeDistance(double Xm, double Ym) const; // 0 at the centre, 1 at the rim
+	/** Distance (m) from the middle of the world, stretched the way the central island is (its outline sits near CentralIslandRadiusM * Scale). */
+	double CentralDistM(double Xm, double Ym) const;
+	/** Works out the start point and view (once, at the end of Initialize). */
+	void ChooseSpawn();
+	double HeightM(double Xm, double Ym) const;
+	void EvalLand(double Xm, double Ym, double S, FLandEval& E) const;
+	double LandHeightM(double Xm, double Ym, const FLandEval& E) const;
+	double SeaFloorM(double Xm, double Ym, double S) const;
+	/** Height of a desert island (or the sandy slope around it) if one is near, else false. */
+	bool DesertIslandHeightM(double Xm, double Ym, double SeaFloor, double& OutH, float& OutCore) const;
+	float QuicksandAtM(double Xm, double Ym, const FLandEval& E) const;
+	bool QuicksandPit(int32 Cx, int32 Cy, bool bCheckClimate, double& OutX, double& OutY, double& OutR, double& OutPhase) const;
+	double ErosionAtM(double Xm, double Ym) const;
+	void BuildErosion();
+	void FillLandSample(double Xm, double Ym, double D, FProcWorldSample& Out) const;
+	/** The snow line (m) at a point: varies from range to range, with the way the slope faces and with the shape of the ground. */
+	double SnowLineAtM(double Xm, double Ym, double Hm, const FVector& Normal) const;
+	/** The tree line (m) at a point (it wanders up and down too). */
+	double TreeLineAtM(double Xm, double Ym) const;
+
+	FProcWorldSettings Settings;
+	FVector2D SunDir2D = FVector2D(-0.766, -0.643);
+	FProcNoise Noise;
+	FProcNoise DetailNoise;
+	double HalfSizeM = 50000.0;
+	float Threshold = 0.f;
+	float LandScale = 1.f;
+	float OceanScale = 1.f;
+	float MeasuredLandFraction = 0.f;
+	bool bInitialized = false;
+	double WindAngle = 0.6;
+
+	// Biome thresholds on the raw climate noise, put at percentiles of the land so every seed gets the same mix.
+	double DesertLo = 0.16, DesertHi = 0.24;
+	double ForestLo = -0.05, ForestHi = 0.08;
+	double HillLo = 0.02, HillHi = 0.14;
+	double RangeHalfWidthM = 2500.0; // spine to the foot of a mountain range
+	double RangeGradFloor = 0.0;     // per metre: keeps the distance from a range's spine steady where the field flattens out
+
+	TArray<FProcDesertIsland> DesertIslands;
+	double IslandCellM = 6000.0;
+	int32 IslandGrid = 0;
+	TArray<int32> IslandCellIndex; // per island cell: index into DesertIslands or -1
+
+	FVector SpawnPoint = FVector::ZeroVector;
+	float SpawnYaw = 0.f;
+
+	TArray<FProcPeak> LonePeaks;
+	double PeakCellM = 11000.0;
+	int32 PeakGrid = 0;
+	TArray<int32> PeakCellIndex;
+
+	// River erosion, stored as a height change (metres) on a coarse grid over the world.
+	TArray<float> Erosion;
+	int32 ErosionRes = 0;
+	double ErosionCellM = 100.0;
+};

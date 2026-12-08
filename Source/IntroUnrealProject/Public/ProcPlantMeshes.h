@@ -1,0 +1,163 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ProcWorldNoise.h"
+
+/** One material slot's worth of triangles. Vertex alpha carries how much the vertex sways in wind/currents. */
+struct INTROUNREALPROJECT_API FProcModelSection
+{
+	TArray<FVector3f> Positions;
+	TArray<FVector3f> Normals;
+	TArray<FVector2f> UVs;
+	TArray<FColor> Colors;
+	TArray<int32> Indices;
+
+	int32 AddVertex(const FVector& P, const FVector& N, const FVector2D& UV, const FColor& C)
+	{
+		Positions.Add(FVector3f(P));
+		Normals.Add(FVector3f(N.GetSafeNormal()));
+		UVs.Add(FVector2f(UV));
+		Colors.Add(C);
+		return Positions.Num() - 1;
+	}
+	/** Adds a triangle whose front face looks along Dir. */
+	void AddTriFacing(int32 A, int32 B, int32 C, const FVector& Dir);
+};
+
+/** A generated mesh: sections (one per material slot) and simple collision shapes. Units: centimetres. */
+struct INTROUNREALPROJECT_API FProcModel
+{
+	struct FCapsule { FVector Center; FRotator Rotation; float Radius; float Length; };
+
+	TArray<FProcModelSection> Sections;
+	TArray<FCapsule> Capsules;
+	TArray<FBox> Boxes;
+	/** Point clouds the physics cooker wraps in convex hulls. */
+	TArray<TArray<FVector>> ConvexHulls;
+
+	FProcModelSection& Section(int32 Index)
+	{
+		if (Sections.Num() <= Index)
+		{
+			Sections.SetNum(Index + 1);
+		}
+		return Sections[Index];
+	}
+	int32 NumTriangles() const
+	{
+		int32 N = 0;
+		for (const FProcModelSection& S : Sections) N += S.Indices.Num() / 3;
+		return N;
+	}
+};
+
+/** Tree species (each makes endless variants from its seed). */
+enum class EProcTreeSpecies : uint8
+{
+	Oak,         // thick gnarled trunk, wide spreading crown
+	Maple,       // round crown
+	Birch,       // slender white trunk, small light leaves, narrow crown
+	Beech,       // tall smooth grey trunk, high dense crown
+	Willow,      // weeping curtains of leaves
+	Poplar,      // tall narrow column
+	Cypress,     // dark green flame
+	Acacia,      // flat umbrella crown
+	Pine,        // tall bare trunk, puffy needle clumps up top
+	Spruce,      // dense dark cone of drooping branches
+	SnowySpruce, // spruce with snow on its branches
+	CoconutPalm,
+	DatePalm,
+	DeadTree,    // bare grey branches
+	Sapling,     // young broadleaf
+	Count
+};
+
+enum class EProcStoneType : uint8
+{
+	Granite,        // rounded speckled boulder
+	Slate,          // stacked dark flat slabs
+	Sandstone,      // red and cream banded, ledged
+	Basalt,         // a cluster of dark hexagonal columns
+	MossyLimestone, // pale blocky stone with moss on top
+	Count
+};
+
+enum class EProcCactusType : uint8
+{
+	Saguaro,     // tall column with arms
+	Barrel,      // squat ribbed ball with flowers
+	PricklyPear, // chains of flat pads with fruit
+	OrganPipe,   // a clump of columns
+	Count
+};
+
+/** Weeds that grow among the meadow grass. */
+enum class EProcWeedType : uint8
+{
+	Dandelion, // a flat rosette of jagged leaves, yellow flowers and white seed clocks
+	Clover,    // a patch of three-leaved clover with white and pink flower heads
+	Plantain,  // broad ribbed leaves and thin stalks with brown seed spikes
+	Thistle,   // spiny leaves up a tall stem, purple flower heads
+	Dock,      // long leaves and a tall stem of rusty red seed clusters
+	Count
+};
+
+/**
+ * Builders for the plants, trees, corals and rocks the ocean world scatters around. Each is deterministic for
+ * its seed. Material slots are documented per function.
+ */
+namespace ProcPlants
+{
+	/** Slot 0 bark, slot 1 leaves. */
+	INTROUNREALPROJECT_API FProcModel BroadleafTree(uint32 Seed);
+	/** Slot 0 bark, slot 1 needles (white-topped when bSnowy). */
+	INTROUNREALPROJECT_API FProcModel PineTree(uint32 Seed, bool bSnowy);
+	/** Slot 0 bark, slot 1 fronds. */
+	INTROUNREALPROJECT_API FProcModel PalmTree(uint32 Seed);
+	/** Slot 0 leaves. */
+	INTROUNREALPROJECT_API FProcModel Bush(uint32 Seed);
+	/** Slot 0 blades (two-sided). Style 0 meadow, 1 tall with seed heads, 2 dry straw, 3 short alpine. */
+	INTROUNREALPROJECT_API FProcModel GrassClump(uint32 Seed, int32 Style = 0);
+	/** Slot 0 stems and petals (two-sided). Palette 0..3. */
+	INTROUNREALPROJECT_API FProcModel FlowerClump(uint32 Seed, int32 Palette);
+	/**
+	 * Slot 0 blades (two-sided): a round patch of dense grass about 1.4 m across, shorter towards its rim, meant to be laid
+	 * overlapping into a lawn. Style 0 lush meadow, 1 dry straw, 2 short alpine turf, 3 short grass with clover.
+	 */
+	INTROUNREALPROJECT_API FProcModel GrassTurf(uint32 Seed, int32 Style);
+	/** Slot 0 leaves, stems and flowers (two-sided). */
+	INTROUNREALPROJECT_API FProcModel Weed(EProcWeedType Type, uint32 Seed);
+	/** Slot 0 stone: a small stone 10-50 cm across (sometimes with a smaller one beside it), base at Z = 0. */
+	INTROUNREALPROJECT_API FProcModel FieldStone(uint32 Seed);
+	/** Slot 0 (two-sided, sways). */
+	INTROUNREALPROJECT_API FProcModel Kelp(uint32 Seed);
+	/** Slot 0 (two-sided, sways). */
+	INTROUNREALPROJECT_API FProcModel Seagrass(uint32 Seed);
+	/** Slot 0 coral. Palette 0..3. */
+	INTROUNREALPROJECT_API FProcModel BranchCoral(uint32 Seed, int32 Palette);
+	INTROUNREALPROJECT_API FProcModel BrainCoral(uint32 Seed, int32 Palette);
+	INTROUNREALPROJECT_API FProcModel TableCoral(uint32 Seed, int32 Palette);
+	/** Slot 0 emissive (alpha = glow mask). */
+	INTROUNREALPROJECT_API FProcModel GlowPlant(uint32 Seed);
+	/** Slot 0 rock. Roughly 2 m across. */
+	INTROUNREALPROJECT_API FProcModel Rock(uint32 Seed);
+
+	/** Slot 0 bark, slot 1 leaves / needles / fronds (dead trees have no slot 1 triangles). */
+	INTROUNREALPROJECT_API FProcModel Tree(EProcTreeSpecies Species, uint32 Seed);
+	/** Slot 0 stone. */
+	INTROUNREALPROJECT_API FProcModel Stone(EProcStoneType Type, uint32 Seed);
+	/** Slot 0 bark: a fallen branch lying on the ground. */
+	INTROUNREALPROJECT_API FProcModel Stick(uint32 Seed);
+	/** Slot 0 bark: a mossy fallen tree trunk. */
+	INTROUNREALPROJECT_API FProcModel FallenLog(uint32 Seed);
+	/** Slot 0 bark: a bleached, twisted log washed up on a beach. */
+	INTROUNREALPROJECT_API FProcModel Driftwood(uint32 Seed);
+	/** Slot 0 body. */
+	INTROUNREALPROJECT_API FProcModel Cactus(EProcCactusType Type, uint32 Seed);
+	/** Slot 0: a dry twiggy desert bush. */
+	INTROUNREALPROJECT_API FProcModel DesertShrub(uint32 Seed);
+	/** Slot 0 wood. Kind 0 sailing ship, 1 small boat, 2 broken-off bow. Keel at Z = 0. */
+	INTROUNREALPROJECT_API FProcModel Shipwreck(uint32 Seed, int32 Kind);
+	/** A tileable wood grain detail texture (grey, grain along U). */
+	INTROUNREALPROJECT_API void WoodGrainTexture(int32 Size, TArray<FColor>& OutPixels);
+}

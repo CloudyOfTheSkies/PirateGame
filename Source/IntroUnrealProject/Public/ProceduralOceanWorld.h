@@ -309,6 +309,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Player")
 	bool bAddExplorerControls = true;
 
+	/** What the player character looks like in this world (it must use the mannequin skeleton). Empty: keep its own mesh. */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Player")
+	TSoftObjectPtr<class USkeletalMesh> PlayerMesh = TSoftObjectPtr<class USkeletalMesh>(FSoftObjectPath(TEXT("/Game/OceanWorld/Characters/SKM_OW_Pirate.SKM_OW_Pirate")));
+
 	/** Rebuild everything (after changing settings). */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "Ocean World")
 	void RegenerateWorld();
@@ -513,6 +517,9 @@ private:
 	// --- ocean / player ---
 	void UpdateOcean(const FVector& CameraLocation);
 	void SetupPlayer();
+	/** Puts PlayerMesh on the player's character (again after a respawn). */
+	void ApplyPlayerMesh();
+	TWeakObjectPtr<class ACharacter> PlayerMeshAppliedTo;
 	void KeepPlayerAboveGround();
 	void HandleGameKeys();
 	void OnEscapePressed();

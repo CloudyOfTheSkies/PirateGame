@@ -924,6 +924,10 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	{
 		SetupPlayer();
 	}
+	if (W->IsGameWorld())
+	{
+		ApplyPlayerMesh();
+	}
 	UpdatePerfTest(DeltaSeconds);
 
 	FVector View;
@@ -1752,6 +1756,14 @@ void AProceduralOceanWorld::BuildPirateStops()
 		const FVector Body = Idle + FVector(0, 0, 105.0);
 		const FVector Cam = Body - Fwd * 170.0 + Right * 60.0 + FVector(0, 0, 10.0);
 		TourStops.Add({ TEXT("P5_PirateCloseUp"), Cam, Look(Cam, Body) });
+	}
+	// And the player, from the front.
+	if (APawn* Player = GetWorld()->GetFirstPlayerController() ? GetWorld()->GetFirstPlayerController()->GetPawn() : nullptr)
+	{
+		const FVector At = Player->GetActorLocation() + FVector(0, 0, 25.0);
+		const FVector Face = Player->GetActorForwardVector().GetSafeNormal2D();
+		const FVector Cam = At + Face * 260.0 + FVector(0, 0, 30.0);
+		TourStops.Add({ TEXT("P6_Player"), Cam, Look(Cam, At) });
 	}
 	UE_LOG(LogOceanWorldActor, Display, TEXT("Pirate test: %d stops"), TourStops.Num());
 }
@@ -3159,6 +3171,42 @@ void AProceduralOceanWorld::SetupPlayer()
 		UQuicksandComponent* Quicksand = NewObject<UQuicksandComponent>(Pawn, TEXT("Quicksand"));
 		Quicksand->OceanWorld = this;
 		Quicksand->RegisterComponent();
+	}
+}
+
+void AProceduralOceanWorld::ApplyPlayerMesh()
+{
+	if (PlayerMesh.IsNull())
+	{
+		return;
+	}
+	APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	ACharacter* Char = PC ? Cast<ACharacter>(PC->GetPawn()) : nullptr;
+	if (!Char || !Char->GetMesh() || PlayerMeshAppliedTo.Get() == Char)
+	{
+		return;
+	}
+	PlayerMeshAppliedTo = Char;
+	USkeletalMesh* Mesh = PlayerMesh.LoadSynchronous();
+	USkeletalMeshComponent* Body = Char->GetMesh();
+	if (!Mesh)
+	{
+		UE_LOG(LogOceanWorldActor, Warning, TEXT("Player mesh %s not found (run -run=OceanWorld -Pirate); keeping the character's own"), *PlayerMesh.ToString());
+		return;
+	}
+	// Its animation blueprint is made for the old mesh's skeleton.
+	const USkeletalMesh* Old = Body->GetSkeletalMeshAsset();
+	if (Old && Mesh->GetSkeleton() != Old->GetSkeleton())
+	{
+		UE_LOG(LogOceanWorldActor, Warning, TEXT("Player mesh %s uses another skeleton than %s; keeping the character's own"), *Mesh->GetName(), *Old->GetName());
+		return;
+	}
+	if (Body->GetSkeletalMeshAsset() != Mesh)
+	{
+		// The character's material overrides belong to its old mesh.
+		Body->EmptyOverrideMaterials();
+		Body->SetSkeletalMesh(Mesh, true);
+		UE_LOG(LogOceanWorldActor, Display, TEXT("Player is now %s"), *Mesh->GetName());
 	}
 }
 

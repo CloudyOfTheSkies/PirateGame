@@ -2480,14 +2480,18 @@ void AProceduralOceanWorld::UpdateTerrain(const FVector& View, bool bSynchronous
 	{
 		TArray<FProcTerrainChunkData> Built;
 		Built.SetNum(Missing.Num());
+		// Everything read from the actor (and its console variables, which are game-thread only) is gathered
+		// here, before the worker threads start.
 		TArray<int32> Resolutions;
+		TArray<bool> Collisions;
 		for (uint64 Key : Missing)
 		{
 			Resolutions.Add(ChunkResolutionFor(KeyLevel(Key)));
+			Collisions.Add(ShouldHaveCollision(KeyLevel(Key)));
 		}
 		ParallelFor(Missing.Num(), [&](int32 i)
 		{
-			BuildTerrainChunk(Gen, Missing[i], Resolutions[i], ShouldHaveCollision(KeyLevel(Missing[i])), Built[i], Signatures.FindRef(Missing[i]));
+			BuildTerrainChunk(Gen, Missing[i], Resolutions[i], Collisions[i], Built[i], Signatures.FindRef(Missing[i]));
 		});
 		for (int32 i = 0; i < Missing.Num(); ++i)
 		{

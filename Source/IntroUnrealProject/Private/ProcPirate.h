@@ -25,13 +25,15 @@ namespace ProcPirate
 		/** MaxInfluences bone indices per vertex (INDEX_NONE when unused) and their weights, which sum to 1. */
 		TArray<int32> Bones;
 		TArray<float> Weights;
+		/** What each vertex's surface is made of, for the material's fine detail (cloth weave, leather grain, skin...). */
+		TArray<uint8> Surface;
 
 		int32 NumVertices() const { return Positions.Num(); }
 		int32 NumTriangles() const { return Indices.Num() / 3; }
 	};
 
-	/** Builds the pirate around the reference pose of the given skeleton (the UE5 mannequin's). */
-	bool Generate(const FReferenceSkeleton& Ref, FMesh& Out);
+	/** Builds the pirate around the reference pose of the given skeleton (the UE5 mannequin's): LOD0 and two simpler LODs. */
+	bool Generate(const FReferenceSkeleton& Ref, TArray<FMesh>& OutLODs);
 
 	/** A pose for the preview: the component-space transform of every bone of the reference skeleton. */
 	struct FPreviewPose

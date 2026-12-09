@@ -47,6 +47,8 @@
 #include "Materials/MaterialExpressionLocalPosition.h"
 #include "Materials/MaterialExpressionTransform.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
+#include "Materials/MaterialExpressionPreSkinnedPosition.h"
+#include "Materials/MaterialExpressionVertexInterpolator.h"
 
 #include "Factories/WorldFactory.h"
 #include "Engine/World.h"
@@ -1920,33 +1922,195 @@ namespace
 {
 const TCHAR* PiratePackage = TEXT("/Game/OceanWorld/Characters/SKM_OW_Pirate");
 
-/** Colour from the vertex colours; the alpha is a material code (below half: roughness, from half: metal). */
+/**
+ * Colour from the vertex colours; the alpha is a material code (below half: roughness, from half: metal). UV0.x holds
+ * what the surface is made of (ProcPirate's surface classes), which picks a fine relief drawn on the pre-skinned
+ * position, so it stays on the cloth as he moves: wool twill, cotton weave, leather grain, felt, skin pores, hair
+ * strands, a twisted cord for the braid, wood grain. The relief bends the normal by its screen-space slope (surface
+ * gradient bump mapping), so it needs no tangents, and fades out where it would be smaller than a pixel.
+ */
 UMaterial* BuildPirateMaterial()
 {
 	UMaterial* M = BeginMaterial(TEXT("M_OW_Pirate"));
 	FGraph G(M);
 	auto* VC = G.Add<UMaterialExpressionVertexColor>();
+	auto* UV = G.Add<UMaterialExpressionTextureCoordinate>();
+	auto* PreSkinned = G.Add<UMaterialExpressionPreSkinnedPosition>();
+	auto* Interp = G.Add<UMaterialExpressionVertexInterpolator>(-1250);
+	Interp->Input.Connect(0, PreSkinned);
+	auto* Normal = G.Add<UMaterialExpressionVertexNormalWS>();
 	UMaterialExpressionCustom* C = G.Custom(TEXT("PirateSurface"), TEXT(R"(
-float3 c = pow(saturate(VC), 2.2);
+struct FPirateDetail
+{
+	float Hash(float3 p)
+	{
+		p = frac(p * 0.3183099 + 0.1);
+		p *= 17.0;
+		return frac(p.x * p.y * p.z * (p.x + p.y + p.z));
+	}
+	float Noise(float3 x)
+	{
+		float3 i = floor(x);
+		float3 f = frac(x);
+		f = f * f * (3.0 - 2.0 * f);
+		return lerp(lerp(lerp(Hash(i), Hash(i + float3(1, 0, 0)), f.x), lerp(Hash(i + float3(0, 1, 0)), Hash(i + float3(1, 1, 0)), f.x), f.y),
+			lerp(lerp(Hash(i + float3(0, 0, 1)), Hash(i + float3(1, 0, 1)), f.x), lerp(Hash(i + float3(0, 1, 1)), Hash(i + float3(1, 1, 1)), f.x), f.y), f.z);
+	}
+	float Fine(float Pitch, float Px)
+	{
+		return saturate(1.5 - Px / Pitch);
+	}
+	float Height(int c, float3 p, float px)
+	{
+		const float TAU = 6.2831853;
+		float h = 0.0;
+		if (c == 1)
+		{
+			h = (Noise(p * 9.0) - 0.5) * 0.003 * Fine(0.11, px) + (Noise(p * 2.0) - 0.5) * 0.006;
+		}
+		else if (c == 2)
+		{
+			float w = sin((p.x + p.y + p.z) * TAU / 0.24) * 0.5 + sin((p.x - p.y + 0.5 * p.z) * TAU / 0.24) * 0.5;
+			h = w * 0.004 * Fine(0.24, px) + (Noise(p * 3.0) - 0.5) * 0.006;
+		}
+		else if (c == 3)
+		{
+			float w = sin(p.x * TAU / 0.13) * sin(p.z * TAU / 0.13) + sin(p.y * TAU / 0.13) * sin(p.z * TAU / 0.13);
+			h = w * 0.002 * Fine(0.13, px) + (Noise(p * 0.7) - 0.5) * 0.03;
+		}
+		else if (c == 4)
+		{
+			h = -abs(Noise(p * 2.6) - 0.5) * 0.012 * Fine(0.2, px) - abs(Noise(p * 8.0) - 0.5) * 0.004 * Fine(0.07, px) + (Noise(p * 0.5) - 0.5) * 0.02;
+		}
+		else if (c == 5)
+		{
+			h = (Noise(p * 7.0) - 0.5) * 0.006 * Fine(0.1, px) + (Noise(p * 1.6) - 0.5) * 0.008;
+		}
+		else if (c == 6)
+		{
+			float s = sin((p.x * 0.8 + p.y * 0.6) * 45.0 + Noise(float3(p.x, p.y, p.z * 0.12) * 3.0) * 9.0);
+			h = s * 0.006 * Fine(0.14, px) + (Noise(float3(p.x * 2.0, p.y * 2.0, p.z * 0.4)) - 0.5) * 0.02;
+		}
+		else if (c == 8)
+		{
+			h = (Noise(p * 3.0) - 0.5) * 0.004;
+		}
+		else if (c == 9)
+		{
+			h = abs(sin((p.x + p.y + p.z) * TAU / 0.32)) * 0.02 * Fine(0.32, px);
+		}
+		else if (c == 10)
+		{
+			h = (Noise(float3(p.x * 5.0, p.y * 5.0, p.z * 0.5)) - 0.5) * 0.01 * Fine(0.2, px);
+		}
+		return h;
+	}
+};
+FPirateDetail Detail;
+int c = (int)floor(UV.x * 16.0 + 0.01);
+float3 dpdx = ddx(WP);
+float3 dpdy = ddy(WP);
+float px = max(length(dpdx), length(dpdy));
+float h = Detail.Height(c, P, px);
+float3 n = normalize(N);
+float3 r1 = cross(dpdy, n);
+float3 r2 = cross(n, dpdx);
+float det = dot(dpdx, r1);
+float3 g = sign(det) * (ddx(h) * r1 + ddy(h) * r2);
+Normal = normalize(abs(det) * n - g * Strength);
 float metal = A >= 0.5 ? 1.0 : 0.0;
 Roughness = saturate(metal > 0.5 ? (A - 0.5) * 2.0 : A * 2.0);
 Metallic = metal;
-return c;
+return pow(saturate(VC), 2.2);
 )"), CMOT_Float3, {
 		{ TEXT("VC"), VC, 0 },
 		{ TEXT("A"), VC, 4 },
-	}, { { TEXT("Roughness"), CMOT_Float1 }, { TEXT("Metallic"), CMOT_Float1 } });
+		{ TEXT("UV"), UV, 0 },
+		{ TEXT("P"), Interp, 0 },
+		{ TEXT("WP"), G.WorldPos(WPT_CameraRelative), 0 },
+		{ TEXT("N"), Normal, 0 },
+		{ TEXT("Strength"), G.Scalar(TEXT("DetailStrength"), 1.f), 0 },
+	}, { { TEXT("Roughness"), CMOT_Float1 }, { TEXT("Metallic"), CMOT_Float1 }, { TEXT("Normal"), CMOT_Float3 } });
 	G.Data()->BaseColor.Connect(0, C);
 	G.Data()->Roughness.Connect(1, C);
 	G.Data()->Metallic.Connect(2, C);
+	G.Data()->Normal.Connect(3, C);
+	M->bTangentSpaceNormal = false;
 	bool bNeedsRecompile = false;
 	UMaterialEditingLibrary::SetMaterialUsage(M, MATUSAGE_SkeletalMesh, bNeedsRecompile);
 	FinishMaterial(M, false);
 	return M;
 }
 
-/** The pirate's skinned mesh, made (or remade in place, so references stay valid) from the generated geometry. */
-USkeletalMesh* MakePirateMesh(const ProcPirate::FMesh& Mesh, const FReferenceSkeleton& Ref, USkeleton* Skeleton, UPhysicsAsset* Physics, UMaterialInterface* Material)
+/** One LOD of the pirate as a skeletal mesh description. */
+void MakePirateDescription(const ProcPirate::FMesh& Mesh, const FReferenceSkeleton& Ref, FName Slot, FMeshDescription& MD, FBox& Bounds)
+{
+	FSkeletalMeshAttributes Attr(MD);
+	Attr.Register();
+	{
+		FSkeletalMeshAttributes::FBoneArray& Bones = Attr.Bones();
+		Bones.Reset(Ref.GetRawBoneNum());
+		FSkeletalMeshAttributes::FBoneNameAttributesRef BoneNames = Attr.GetBoneNames();
+		FSkeletalMeshAttributes::FBoneParentIndexAttributesRef BoneParents = Attr.GetBoneParentIndices();
+		FSkeletalMeshAttributes::FBonePoseAttributesRef BonePoses = Attr.GetBonePoses();
+		for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+		{
+			const FBoneID Bone = Attr.CreateBone();
+			BoneNames.Set(Bone, Ref.GetRawRefBoneInfo()[b].Name);
+			BoneParents.Set(Bone, Ref.GetRawRefBoneInfo()[b].ParentIndex);
+			BonePoses.Set(Bone, Ref.GetRawRefBonePose()[b]);
+		}
+	}
+	TVertexAttributesRef<FVector3f> Positions = Attr.GetVertexPositions();
+	TVertexInstanceAttributesRef<FVector3f> Normals = Attr.GetVertexInstanceNormals();
+	TVertexInstanceAttributesRef<FVector2f> UVs = Attr.GetVertexInstanceUVs();
+	TVertexInstanceAttributesRef<FVector4f> Colors = Attr.GetVertexInstanceColors();
+	UVs.SetNumChannels(1);
+	FSkinWeightsVertexAttributesRef Skin = Attr.GetVertexSkinWeights();
+	const FPolygonGroupID Group = MD.CreatePolygonGroup();
+	Attr.GetPolygonGroupMaterialSlotNames()[Group] = Slot;
+
+	const int32 NV = Mesh.NumVertices();
+	MD.ReserveNewVertices(NV);
+	MD.ReserveNewVertexInstances(NV);
+	MD.ReserveNewTriangles(Mesh.NumTriangles());
+	TArray<FVertexInstanceID> Instances;
+	Instances.SetNum(NV);
+	for (int32 v = 0; v < NV; ++v)
+	{
+		const FVertexID V = MD.CreateVertex();
+		const FVector3f& P = Mesh.Positions[v];
+		Positions[V] = P;
+		Bounds += FVector(P);
+		const FVertexInstanceID I = MD.CreateVertexInstance(V);
+		Normals[I] = Mesh.Normals[v];
+		// U: the surface class for the material; V: a gentle ramp, only so the tangent builder has something to use.
+		UVs.Set(I, 0, FVector2f((float(Mesh.Surface.IsValidIndex(v) ? Mesh.Surface[v] : 0) + 0.5f) / 16.f, -P.Z * 0.01f));
+		// Unlike the static mesh build, the skeletal mesh build keeps these values as they are (no sRGB encoding),
+		// so pass the sRGB bytes themselves; the material decodes them.
+		Colors[I] = FVector4f(Mesh.Colors[v].ReinterpretAsLinear());
+		Instances[v] = I;
+		TArray<UE::AnimationCore::FBoneWeight, TInlineAllocator<ProcPirate::FMesh::MaxInfluences>> Weights;
+		for (int32 k = 0; k < ProcPirate::FMesh::MaxInfluences; ++k)
+		{
+			const int32 Bone = Mesh.Bones[v * ProcPirate::FMesh::MaxInfluences + k];
+			const float W = Mesh.Weights[v * ProcPirate::FMesh::MaxInfluences + k];
+			if (Bone != INDEX_NONE && W > 0.f)
+			{
+				Weights.Add(UE::AnimationCore::FBoneWeight(FBoneIndexType(Bone), W));
+			}
+		}
+		Skin.Set(V, MakeArrayView(Weights.GetData(), Weights.Num()));
+	}
+	for (int32 t = 0; t + 2 < Mesh.Indices.Num(); t += 3)
+	{
+		const FVertexInstanceID Tri[3] = { Instances[Mesh.Indices[t]], Instances[Mesh.Indices[t + 1]], Instances[Mesh.Indices[t + 2]] };
+		MD.CreateTriangle(Group, MakeArrayView(Tri, 3));
+	}
+}
+
+/** The pirate's skinned mesh, with its LODs, made (or remade in place, so references stay valid) from the generated geometry. */
+USkeletalMesh* MakePirateMesh(const TArray<ProcPirate::FMesh>& Lods, const FReferenceSkeleton& Ref, USkeleton* Skeleton, UPhysicsAsset* Physics, UMaterialInterface* Material)
 {
 	const FString AssetName = FPackageName::GetLongPackageAssetName(PiratePackage);
 	UPackage* Package = CreatePackage(PiratePackage);
@@ -1980,70 +2144,15 @@ USkeletalMesh* MakePirateMesh(const ProcPirate::FMesh& Mesh, const FReferenceSke
 		FAssetRegistryModule::AssetCreated(SKM);
 	}
 
-	FMeshDescription MD;
-	FSkeletalMeshAttributes Attr(MD);
-	Attr.Register();
-	{
-		FSkeletalMeshAttributes::FBoneArray& Bones = Attr.Bones();
-		Bones.Reset(Ref.GetRawBoneNum());
-		FSkeletalMeshAttributes::FBoneNameAttributesRef BoneNames = Attr.GetBoneNames();
-		FSkeletalMeshAttributes::FBoneParentIndexAttributesRef BoneParents = Attr.GetBoneParentIndices();
-		FSkeletalMeshAttributes::FBonePoseAttributesRef BonePoses = Attr.GetBonePoses();
-		for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
-		{
-			const FBoneID Bone = Attr.CreateBone();
-			BoneNames.Set(Bone, Ref.GetRawRefBoneInfo()[b].Name);
-			BoneParents.Set(Bone, Ref.GetRawRefBoneInfo()[b].ParentIndex);
-			BonePoses.Set(Bone, Ref.GetRawRefBonePose()[b]);
-		}
-	}
-	TVertexAttributesRef<FVector3f> Positions = Attr.GetVertexPositions();
-	TVertexInstanceAttributesRef<FVector3f> Normals = Attr.GetVertexInstanceNormals();
-	TVertexInstanceAttributesRef<FVector2f> UVs = Attr.GetVertexInstanceUVs();
-	TVertexInstanceAttributesRef<FVector4f> Colors = Attr.GetVertexInstanceColors();
-	UVs.SetNumChannels(1);
-	FSkinWeightsVertexAttributesRef Skin = Attr.GetVertexSkinWeights();
 	const FName Slot(TEXT("Pirate"));
-	const FPolygonGroupID Group = MD.CreatePolygonGroup();
-	Attr.GetPolygonGroupMaterialSlotNames()[Group] = Slot;
-
-	const int32 NV = Mesh.NumVertices();
-	MD.ReserveNewVertices(NV);
-	MD.ReserveNewVertexInstances(NV);
-	MD.ReserveNewTriangles(Mesh.NumTriangles());
-	TArray<FVertexInstanceID> Instances;
-	Instances.SetNum(NV);
+	TArray<FMeshDescription> Descriptions;
+	Descriptions.SetNum(Lods.Num());
+	TArray<const FMeshDescription*> DescriptionPtrs;
 	FBox Bounds(ForceInit);
-	for (int32 v = 0; v < NV; ++v)
+	for (int32 l = 0; l < Lods.Num(); ++l)
 	{
-		const FVertexID V = MD.CreateVertex();
-		const FVector3f& P = Mesh.Positions[v];
-		Positions[V] = P;
-		Bounds += FVector(P);
-		const FVertexInstanceID I = MD.CreateVertexInstance(V);
-		Normals[I] = Mesh.Normals[v];
-		// A simple projection, only so the tangents have something to work from.
-		UVs.Set(I, 0, FVector2f((P.X + P.Y) * 0.01f, -P.Z * 0.01f));
-		// Unlike the static mesh build, the skeletal mesh build keeps these values as they are (no sRGB encoding),
-		// so pass the sRGB bytes themselves; the material decodes them.
-		Colors[I] = FVector4f(Mesh.Colors[v].ReinterpretAsLinear());
-		Instances[v] = I;
-		TArray<UE::AnimationCore::FBoneWeight, TInlineAllocator<ProcPirate::FMesh::MaxInfluences>> Weights;
-		for (int32 k = 0; k < ProcPirate::FMesh::MaxInfluences; ++k)
-		{
-			const int32 Bone = Mesh.Bones[v * ProcPirate::FMesh::MaxInfluences + k];
-			const float W = Mesh.Weights[v * ProcPirate::FMesh::MaxInfluences + k];
-			if (Bone != INDEX_NONE && W > 0.f)
-			{
-				Weights.Add(UE::AnimationCore::FBoneWeight(FBoneIndexType(Bone), W));
-			}
-		}
-		Skin.Set(V, MakeArrayView(Weights.GetData(), Weights.Num()));
-	}
-	for (int32 t = 0; t + 2 < Mesh.Indices.Num(); t += 3)
-	{
-		const FVertexInstanceID Tri[3] = { Instances[Mesh.Indices[t]], Instances[Mesh.Indices[t + 1]], Instances[Mesh.Indices[t + 2]] };
-		MD.CreateTriangle(Group, MakeArrayView(Tri, 3));
+		MakePirateDescription(Lods[l], Ref, Slot, Descriptions[l], Bounds);
+		DescriptionPtrs.Add(&Descriptions[l]);
 	}
 
 	TArray<FSkeletalMaterial> Materials;
@@ -2055,20 +2164,30 @@ USkeletalMesh* MakePirateMesh(const ProcPirate::FMesh& Mesh, const FReferenceSke
 	Params.Materials = Materials;
 	Params.bRecomputeNormals = false;
 	Params.bRecomputeTangents = true;
-	const FMeshDescription* Descriptions[1] = { &MD };
-	if (!FStaticToSkeletalMeshConverter::InitializeSkeletalMeshFromMeshDescriptions(SKM, MakeArrayView(Descriptions, 1), Ref, Params))
+	if (!FStaticToSkeletalMeshConverter::InitializeSkeletalMeshFromMeshDescriptions(SKM, DescriptionPtrs, Ref, Params))
 	{
 		UE_LOG(LogOceanWorldBuild, Error, TEXT("Could not build the pirate's skeletal mesh"));
 		return nullptr;
 	}
 	SKM->SetSkeleton(Skeleton);
 	SKM->SetPhysicsAsset(Physics);
+	// LOD switch points (fraction of the screen's height the character covers).
+	static const float ScreenSizes[] = { 1.f, 0.3f, 0.1f };
+	for (int32 l = 0; l < SKM->GetLODNum() && l < 3; ++l)
+	{
+		SKM->GetLODInfo(l)->ScreenSize = FPerPlatformFloat(ScreenSizes[l]);
+	}
 	if (!SKM->GetHasVertexColors())
 	{
 		SKM->SetHasVertexColors(true);
 		SKM->PostEditChange();
 	}
-	UE_LOG(LogOceanWorldBuild, Display, TEXT("Skeletal mesh %s: %d vertices, %d triangles, bounds %s, vertex colours %d"), PiratePackage, NV, Mesh.NumTriangles(),
+	FString LodText;
+	for (int32 l = 0; l < Lods.Num(); ++l)
+	{
+		LodText += FString::Printf(TEXT(" LOD%d %d tris"), l, Lods[l].NumTriangles());
+	}
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Skeletal mesh %s:%s, %d LODs built, bounds %s, vertex colours %d"), PiratePackage, *LodText, SKM->GetLODNum(),
 		*SKM->GetBounds().GetBox().GetSize().ToString(), SKM->GetHasVertexColors() ? 1 : 0);
 	SaveAsset(SKM);
 	return SKM;
@@ -2123,8 +2242,8 @@ bool BuildPirate(const FString& PreviewDir, bool bSave)
 		}
 	}
 
-	ProcPirate::FMesh Mesh;
-	if (!ProcPirate::Generate(Ref, Mesh))
+	TArray<ProcPirate::FMesh> Lods;
+	if (!ProcPirate::Generate(Ref, Lods))
 	{
 		return false;
 	}
@@ -2161,13 +2280,13 @@ bool BuildPirate(const FString& PreviewDir, bool bSave)
 			RefMesh.Indices = LOD.IndexBuffer;
 		}
 		IFileManager::Get().MakeDirectory(*PreviewDir, true);
-		ProcPirate::RenderPreview(Mesh, Ref, Poses, RefMesh.Indices.Num() > 0 ? &RefMesh : nullptr, PreviewDir / TEXT("Pirate.png"));
+		ProcPirate::RenderPreview(Lods[0], Ref, Poses, RefMesh.Indices.Num() > 0 ? &RefMesh : nullptr, PreviewDir / TEXT("Pirate.png"));
 	}
 
 	if (bSave)
 	{
 		UMaterial* Material = BuildPirateMaterial();
-		if (!MakePirateMesh(Mesh, Ref, Skeleton, Physics, Material))
+		if (!MakePirateMesh(Lods, Ref, Skeleton, Physics, Material))
 		{
 			return false;
 		}

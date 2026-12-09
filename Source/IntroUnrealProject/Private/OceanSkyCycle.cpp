@@ -212,7 +212,7 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 	if (UDirectionalLightComponent* S = Sun.Get())
 	{
 		S->SetWorldRotation((-ToSun).Rotation());
-		S->SetIntensity(float(SunIntensity * SunOn));
+		S->SetIntensity(float(SunIntensity * SunOn) * WeatherSun);
 		const bool bSunVisible = SunOn > 0.001;
 		if (S->IsVisible() != bSunVisible)
 		{
@@ -223,7 +223,7 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 	{
 		const double MoonUp = SmoothStep(-0.04, 0.12, ToMoon.Z) * Night;
 		Moon->SetWorldRotation((-ToMoon).Rotation());
-		Moon->SetIntensity(float(SunIntensity * MoonBrightness * MoonUp));
+		Moon->SetIntensity(float(SunIntensity * MoonBrightness * MoonUp) * WeatherNight);
 		const bool bMoonVisible = MoonUp > 0.001;
 		if (Moon->IsVisible() != bMoonVisible)
 		{
@@ -232,7 +232,7 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 	}
 	if (StarDome)
 	{
-		const bool bStars = Night > 0.01;
+		const bool bStars = Night * WeatherNight > 0.01;
 		if (StarDome->IsVisible() != bStars)
 		{
 			StarDome->SetVisibility(bStars);
@@ -244,7 +244,7 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 			{
 				// The sky turns round the pole (north, raised by the latitude) once a day.
 				const FVector Pole = (-SouthDir * CosLat + FVector::UpVector * SinLat).GetSafeNormal();
-				StarMID->SetScalarParameterValue(TEXT("Night"), float(Night * Night) * StarBrightness);
+				StarMID->SetScalarParameterValue(TEXT("Night"), float(Night * Night) * StarBrightness * WeatherNight);
 				StarMID->SetScalarParameterValue(TEXT("Angle"), float(Hour / 24.0 * 2.0 * PI));
 				StarMID->SetVectorParameterValue(TEXT("Axis"), FLinearColor(float(Pole.X), float(Pole.Y), float(Pole.Z)));
 			}
@@ -265,7 +265,7 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 			F->SetDirectionalInscatteringColor(FLinearColor(FogDirectionalColor.R * Dir, FogDirectionalColor.G * Dir, FogDirectionalColor.B * Dir, FogDirectionalColor.A));
 		}
 	}
-	ExposureBias = float(NightExposureBias * Night);
+	ExposureBias = float(NightExposureBias * Night) + WeatherStops;
 	if (NightPost)
 	{
 		NightPost->Settings.AutoExposureBias = ExposureBias;

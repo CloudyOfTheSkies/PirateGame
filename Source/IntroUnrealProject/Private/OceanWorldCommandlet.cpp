@@ -642,6 +642,10 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	{
 		bOk &= OceanWorldAssets::BuildAll();
 	}
+	else if (FParse::Param(*Params, TEXT("Weather")))
+	{
+		bOk &= OceanWorldAssets::BuildWeather();
+	}
 	FString PiratePreviewDir;
 	const bool bPiratePreview = FParse::Value(*Params, TEXT("PiratePreview="), PiratePreviewDir);
 	if (FParse::Param(*Params, TEXT("Pirate")) || bPiratePreview)

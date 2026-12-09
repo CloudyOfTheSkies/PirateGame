@@ -46,6 +46,10 @@ struct INTROUNREALPROJECT_API FOceanWorldRecord
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
 	float TimeOfDay = -1.f;
 
+	/** The weather it was (an EOceanWeather, -1: not saved yet). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	int32 Weather = -1;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
 	TArray<FOceanWaypoint> Waypoints;
 };

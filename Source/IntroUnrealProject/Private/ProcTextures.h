@@ -54,4 +54,16 @@ namespace ProcTextures
 	};
 	void LeafVeins(EVeins Type, int32 Size, TArray<FColor>& OutDetail, TArray<FColor>& OutNormal);
 	const TCHAR* VeinsName(EVeins Type);
+
+	/**
+	 * Where the clouds are, seen from above (linear, tiles): R big cloud fields, G smaller ones. Each channel's values
+	 * are spread evenly over 0..1, so the clouds cover a share c of the sky wherever a channel is over 1 - c.
+	 */
+	void CloudCover(int32 Size, TArray<FColor>& Out);
+
+	/**
+	 * A tiling 3D noise for cloud shapes (linear), Size^3 voxels with X fastest, then Y, then Z: R Perlin-Worley
+	 * (round billows), G finer Worley (eats into the edges), B plain fractal noise.
+	 */
+	void CloudNoise(int32 Size, TArray<FColor>& Out);
 }

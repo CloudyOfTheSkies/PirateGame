@@ -18,7 +18,10 @@
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SSpacer.h"
 #include "OceanSkyCycle.h"
+#include "OceanWeather.h"
 #include "Widgets/SBoxPanel.h"
+#include "Widgets/SOverlay.h"
+#include "Widgets/Layout/SGridPanel.h"
 
 namespace OceanDebug
 {
@@ -152,6 +155,228 @@ namespace OceanDebug
 		static constexpr int32 DesignRows = 24; // graph height in the chunky pixels of the design
 		TWeakObjectPtr<UOceanWorldDebugOverlay> Owner;
 	};
+
+	/**
+	 * A compass card, north up: the gold arrow points the way the wind blows (the longer, the stronger; it lives with
+	 * the gusts), the red notch on the rim the way you face. Drawn in fine pixels, row by row in runs of one colour.
+	 */
+	class SWindRose : public SLeafWidget
+	{
+	public:
+		SLATE_BEGIN_ARGS(SWindRose) {}
+		SLATE_END_ARGS()
+
+		void Construct(const FArguments& InArgs, TWeakObjectPtr<AProceduralOceanWorld> InWorld) { World = InWorld; }
+
+		virtual FVector2D ComputeDesiredSize(float) const override
+		{
+			return FVector2D(Design * Unit(Px));
+		}
+
+		virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
+			int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override
+		{
+			NoteGeometryScale(AllottedGeometry.Scale);
+			const float U = FinePx();
+			const int32 N = Design * Res(Px);
+			float ToYaw = 0.f, Speed = 0.f, Facing = 0.f;
+			bool bWind = false, bFacing = false;
+			if (const AProceduralOceanWorld* W = World.Get())
+			{
+				if (const UOceanWeather* Wx = W->GetWeather())
+				{
+					bWind = !Wx->IsUnderwater();
+					ToYaw = Wx->GetWindToYaw();
+					Speed = Wx->GetWindSpeed();
+				}
+				FVector L;
+				FRotator V;
+				bFacing = W->GetPlayerPosition(L, V);
+				Facing = float(V.Yaw);
+			}
+			const uint64 Key = uint64(N) | (uint64(bWind) << 10) | (uint64(bFacing) << 11) | (uint64(FMath::RoundToInt32(FRotator::ClampAxis(ToYaw) * 2.f)) << 12) |
+				(uint64(FMath::RoundToInt32(FMath::Min(Speed, 60.f) * 4.f)) << 22) | (uint64(FMath::RoundToInt32(FRotator::ClampAxis(Facing) * 2.f)) << 32);
+			if (Key != CachedKey)
+			{
+				CachedKey = Key;
+				Build(N, bWind, ToYaw, Speed, bFacing, Facing);
+			}
+			const FSlateBrush* White = FCoreStyle::Get().GetBrush("WhiteBrush");
+			for (const FRun& R : Runs)
+			{
+				FSlateDrawElement::MakeBox(OutDrawElements, LayerId, AllottedGeometry.ToPaintGeometry(FVector2f(R.W * U, U), FSlateLayoutTransform(FVector2f(R.X * U, R.Y * U))),
+					White, ESlateDrawEffect::None, R.C);
+			}
+			return LayerId;
+		}
+
+	private:
+		static constexpr int32 Design = 40; // across, in chunky pixels of the design
+		struct FRun
+		{
+			int32 X = 0, Y = 0, W = 0;
+			FLinearColor C;
+		};
+
+		void Build(int32 N, bool bWind, float ToYaw, float Speed, bool bFacing, float Facing) const
+		{
+			Runs.Reset();
+			const float C = N * 0.5f;
+			const float R = C - 0.5f;
+			const float O = FMath::Max(1.f, FMath::RoundToFloat(N / 60.f));      // outline
+			const float Ring = FMath::Max(3.f, FMath::RoundToFloat(N * 0.075f)); // the brass rim
+			const float Inner = R - O - Ring - O;
+			// Screen directions for a yaw: north up, east right.
+			auto ScreenDir = [](float YawDeg) { const float A = FMath::DegreesToRadians(YawDeg); return FVector2f(FMath::Sin(A), -FMath::Cos(A)); };
+			const FVector2f WindD = ScreenDir(ToYaw);
+			const FVector2f FaceD = ScreenDir(Facing);
+			const float Len = Inner * (0.38f + 0.55f * FMath::Clamp(Speed / 18.f, 0.f, 1.f));
+			const float Head = FMath::Max(Inner * 0.3f, 4.f);
+			const float HalfW = FMath::Max(N * 0.032f, 1.2f);
+			const float Tail = -Len * 0.8f;
+			const FLinearColor Dark = Color::DarkOutline(), Fill(0.01f, 0.03f, 0.06f, 0.6f), Rim = Color::Bone(), RimShade = Color::Sand(),
+				GoldC = Color::Gold(), GoldHi = Color::Srgb(255, 236, 150), Red = Color::Srgb(222, 64, 40), Tick = Color::Srgb(214, 190, 140, 200);
+			// The arrow as a rough distance field: shaft, head and a round tail.
+			auto ArrowSd = [&](const FVector2f& P)
+			{
+				const float Along = FVector2f::DotProduct(P, WindD);
+				const float Across = FMath::Abs(P.X * WindD.Y - P.Y * WindD.X);
+				const float Shaft = FMath::Max3(Along - (Len - Head), Tail - Along, Across - HalfW);
+				const float K = 0.6f; // the head's half width per unit of its length
+				const float HeadSd = FMath::Max3(Along - Len, (Across - (Len - Along) * K) / FMath::Sqrt(1.f + K * K), (Len - Head) - Along);
+				const float TailDot = (P - WindD * Tail).Size() - HalfW * 1.9f;
+				return FMath::Min3(Shaft, HeadSd, TailDot);
+			};
+			for (int32 Y = 0; Y < N; ++Y)
+			{
+				int32 RunStart = 0;
+				FLinearColor RunC(0.f, 0.f, 0.f, 0.f);
+				for (int32 X = 0; X <= N; ++X)
+				{
+					FLinearColor Pix(0.f, 0.f, 0.f, 0.f);
+					if (X < N)
+					{
+						const FVector2f P(X + 0.5f - C, Y + 0.5f - C);
+						const float Rad = P.Size();
+						if (Rad < R)
+						{
+							if (Rad >= R - O || (Rad < R - O - Ring && Rad >= Inner))
+							{
+								Pix = Dark;
+							}
+							else if (Rad >= R - O - Ring)
+							{
+								// The rim, lit from the top left.
+								const float Lit = FVector2f::DotProduct(P / FMath::Max(Rad, 0.01f), FVector2f(-0.6f, -0.8f));
+								Pix = Lit > -0.2f ? Rim : RimShade;
+							}
+							else
+							{
+								Pix = Fill;
+								// Ticks every 45 degrees, the north one gold.
+								for (int32 k = 0; k < 8; ++k)
+								{
+									const FVector2f D = ScreenDir(k * 45.f);
+									const float Along = FVector2f::DotProduct(P, D);
+									const float Across = FMath::Abs(P.X * D.Y - P.Y * D.X);
+									const float TickLen = (k % 2 == 0 ? 0.22f : 0.12f) * Inner;
+									if (Along > Inner - TickLen && Across < FMath::Max(O * 0.75f, 0.6f))
+									{
+										Pix = k == 0 ? GoldC : Tick;
+									}
+								}
+							}
+							if (bWind)
+							{
+								const float Sd = ArrowSd(P);
+								if (Sd < 0.f)
+								{
+									Pix = (P.X * WindD.Y - P.Y * WindD.X) < 0.f ? GoldHi : GoldC;
+								}
+								else if (Sd < O)
+								{
+									Pix = Dark;
+								}
+							}
+							if (bFacing)
+							{
+								// A notch on the rim pointing in at the middle.
+								const float Along = FVector2f::DotProduct(P, FaceD);
+								const float Across = FMath::Abs(P.X * FaceD.Y - P.Y * FaceD.X);
+								const float Top = R - O * 0.5f, Bottom = Inner - Ring * 0.6f;
+								const float HalfAt = (Along - Bottom) / (Top - Bottom) * Ring * 0.9f;
+								if (Along > Bottom && Along < Top && Across < HalfAt)
+								{
+									Pix = Across > HalfAt - O ? Dark : Red;
+								}
+							}
+						}
+					}
+					if (X == N || !Pix.Equals(RunC, 1e-4f))
+					{
+						if (X > RunStart && RunC.A > 0.f)
+						{
+							Runs.Add({ RunStart, Y, X - RunStart, RunC });
+						}
+						RunStart = X;
+						RunC = Pix;
+					}
+				}
+			}
+		}
+
+		TWeakObjectPtr<AProceduralOceanWorld> World;
+		mutable TArray<FRun> Runs;
+		mutable uint64 CachedKey = ~0ull;
+	};
+
+	/** The look of the weather above the waves, for someone under them. */
+	static const TCHAR* SkyWords(EOceanWeather Kind)
+	{
+		switch (Kind)
+		{
+		case EOceanWeather::Clear: return TEXT("clear skies");
+		case EOceanWeather::Fair: return TEXT("sunny spells");
+		case EOceanWeather::Cloudy: return TEXT("cloudy");
+		case EOceanWeather::Overcast: return TEXT("overcast");
+		case EOceanWeather::Rain: return TEXT("rain");
+		case EOceanWeather::Storm: return TEXT("a storm");
+		case EOceanWeather::Fog: return TEXT("fog");
+		default: return TEXT("?");
+		}
+	}
+
+	static const TCHAR* BiomeWords(EProcBiome B)
+	{
+		switch (B)
+		{
+		case EProcBiome::Ocean: return TEXT("the open sea");
+		case EProcBiome::Beach: return TEXT("a sandy shore where land meets sea");
+		case EProcBiome::Forest: return TEXT("thick, shady woods");
+		case EProcBiome::Grassland: return TEXT("open grassy meadows");
+		case EProcBiome::Desert: return TEXT("dry dunes and quicksand");
+		case EProcBiome::Mountain: return TEXT("high, rocky peaks");
+		case EProcBiome::DesertIsland: return TEXT("a small sandy isle");
+		case EProcBiome::Hills: return TEXT("rolling green hills");
+		default: return TEXT("?");
+		}
+	}
+
+	static const TCHAR* ClimateWords(EProcBiome B)
+	{
+		switch (B)
+		{
+		case EProcBiome::Ocean: return TEXT("warm and breezy; storms build out here");
+		case EProcBiome::Beach: return TEXT("warm, salty and windy");
+		case EProcBiome::Forest: return TEXT("mild and damp; the trees break the wind");
+		case EProcBiome::Grassland: return TEXT("mild; showers come and go");
+		case EProcBiome::Desert: return TEXT("hot days, cold nights, rain dries up");
+		case EProcBiome::Mountain: return TEXT("cold and windy; snow up high");
+		case EProcBiome::DesertIsland: return TEXT("hot and dry, cooled by the sea");
+		case EProcBiome::Hills: return TEXT("mild and breezy");
+		default: return TEXT("?");
+		}
+	}
 }
 
 FString UOceanWorldDebugOverlay::CompassName(double YawDegrees)
@@ -173,8 +398,57 @@ TSharedRef<SWidget> UOceanWorldDebugOverlay::RebuildWidget()
 	};
 	const FLinearColor BodyCol = Color::Bone(), DimCol = Color::Sand();
 
+	// The weather and the land on a second board in the bottom left corner, with a wind rose.
+	TSharedRef<SWidget> Rose = SNew(SGridPanel)
+		+ SGridPanel::Slot(1, 0).HAlign(HAlign_Center).Padding(0.f, 0.f, 0.f, 2.f)[SNew(SPixelText).Text(TEXT("N")).Scale(2.f).Color(Color::Gold()).ShadowColor(Color::DarkOutline())]
+		+ SGridPanel::Slot(0, 1).VAlign(VAlign_Center).Padding(0.f, 0.f, 4.f, 0.f)[SNew(SPixelText).Text(TEXT("W")).Scale(2.f).Color(DimCol).ShadowColor(Color::DarkOutline())]
+		+ SGridPanel::Slot(1, 1)[SNew(SWindRose, TWeakObjectPtr<AProceduralOceanWorld>(OceanWorld))]
+		+ SGridPanel::Slot(2, 1).VAlign(VAlign_Center).Padding(4.f, 0.f, 0.f, 0.f)[SNew(SPixelText).Text(TEXT("E")).Scale(2.f).Color(DimCol).ShadowColor(Color::DarkOutline())]
+		+ SGridPanel::Slot(1, 2).HAlign(HAlign_Center).Padding(0.f, 2.f, 0.f, 0.f)[SNew(SPixelText).Text(TEXT("S")).Scale(2.f).Color(DimCol).ShadowColor(Color::DarkOutline())];
+	TSharedRef<SWidget> SkyBoard = SNew(SBox)
+		.HAlign(HAlign_Fill)
+		.VAlign(VAlign_Bottom)
+		.Padding(16.f)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(1.f - ScreenShare)
+			[
+				SNew(SPixelFrame)
+				.Frame(EFrame::Log)
+				.Scale(Px)
+				.Padding(FMargin(5.f, 4.f))
+				[
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight()
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 8.f, 0.f)[SAssignNew(WeatherIcon, SPixelIcon).Icon(EIcon::Sun).Scale(Px)]
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+						[
+							SNew(SPixelText).Text(TEXT("WEATHER")).Scale(HeadingScale).Color(Color::Gold()).ShadowColor(Color::DarkOutline())
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
+					[
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Top).Padding(0.f, 0.f, 16.f, 0.f)[Rose]
+						+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Top)
+						[
+							SAssignNew(WeatherText, SPixelText).Scale(Px).Color(BodyCol).ShadowColor(Color::DarkOutline()).WrapWidth(700.f)
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)[Heading(EIcon::Palm, TEXT("BIOME"))]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)
+					[
+						SAssignNew(BiomeText, SPixelText).Scale(Px).Color(BodyCol).ShadowColor(Color::DarkOutline()).WrapWidth(920.f)
+					]
+				]
+			]
+			+ SHorizontalBox::Slot().FillWidth(ScreenShare)[SNew(SSpacer)]
+		];
+
 	// A see-through log board in the top right corner. Nothing in it takes the mouse or the keyboard.
-	return SNew(SBox)
+	TSharedRef<SWidget> Log = SNew(SBox)
 		.HAlign(HAlign_Fill)
 		.VAlign(VAlign_Top)
 		.Padding(16.f)
@@ -203,6 +477,9 @@ TSharedRef<SWidget> UOceanWorldDebugOverlay::RebuildWidget()
 				]
 			]
 		];
+	return SNew(SOverlay)
+		+ SOverlay::Slot()[Log]
+		+ SOverlay::Slot()[SkyBoard];
 }
 
 void UOceanWorldDebugOverlay::ReleaseSlateResources(bool bReleaseChildren)
@@ -214,6 +491,9 @@ void UOceanWorldDebugOverlay::ReleaseSlateResources(bool bReleaseChildren)
 	WaypointText.Reset();
 	WorldText.Reset();
 	SpecsText.Reset();
+	WeatherText.Reset();
+	BiomeText.Reset();
+	WeatherIcon.Reset();
 }
 
 bool UOceanWorldDebugOverlay::IsAnyShown()
@@ -332,20 +612,10 @@ void UOceanWorldDebugOverlay::Refresh()
 		if (Gen)
 		{
 			const double Ground = Gen->GetHeight(Loc.X, Loc.Y);
-			const FProcWorldSample S = Gen->Sample(Loc.X, Loc.Y);
 			Text += Loc.Z >= 0.0
 				? FString::Printf(TEXT("Height %s m   ground %s m\n"), *Num(Loc.Z * 0.01, 1), *Num(Ground * 0.01, 1))
 				: FString::Printf(TEXT("%s m under the sea   floor %s m\n"), *Num(-Loc.Z * 0.01, 1), *Num(-Ground * 0.01, 1));
-			Text += FString::Printf(TEXT("Facing %3d deg %-2s  biome %s"), int32(FRotator::ClampAxis(View.Yaw)) % 360, *CompassName(View.Yaw),
-				FProcWorldGenerator::BiomeName(S.Biome));
-			if (const UOceanSkyCycle* Sky = World->GetSkyCycle())
-			{
-				Text += FString::Printf(TEXT("\nTime %s, %s (a day lasts %.0f min)"), *Sky->GetClockText(), *Sky->GetPartOfDay(), Sky->DayLengthMinutes);
-			}
-			if (Ground > 80000.0)
-			{
-				Text += FString::Printf(TEXT("\nSnow starts here at %s m"), *Num(Gen->GetSnowLineM(Loc.X, Loc.Y, Gen->GetNormal(Loc.X, Loc.Y, 300.0)), 0));
-			}
+			Text += FString::Printf(TEXT("Facing %3d deg %-2s"), int32(FRotator::ClampAxis(View.Yaw)) % 360, *CompassName(View.Yaw));
 		}
 		else
 		{
@@ -361,6 +631,8 @@ void UOceanWorldDebugOverlay::Refresh()
 	{
 		PositionText->SetText(FString(TEXT("(no player)")));
 	}
+
+	RefreshWeatherAndBiome(Loc, bHasPlayer);
 
 	// --- Waypoints (the last four) ---
 	{
@@ -411,6 +683,133 @@ void UOceanWorldDebugOverlay::Refresh()
 			*Num(double(Mem.UsedPhysical) / (1024.0 * 1024.0 * 1024.0), 1), *Num(double(Mem.AvailablePhysical) / (1024.0 * 1024.0 * 1024.0), 1),
 			Res.X, Res.Y, *QualityName(Q.GetSingleQualityLevel())));
 	}
+}
+
+void UOceanWorldDebugOverlay::RefreshWeatherAndBiome(const FVector& Loc, bool bHasPlayer)
+{
+	using namespace OceanDebug;
+	using namespace OceanPixelUI;
+	if (!WeatherText.IsValid() || !BiomeText.IsValid())
+	{
+		return;
+	}
+	AProceduralOceanWorld* World = OceanWorld.Get();
+	const FProcWorldGenerator* Gen = World ? World->GetGenerator() : nullptr;
+	const UOceanWeather* Wx = World ? World->GetWeather() : nullptr;
+	const UOceanSkyCycle* Sky = World ? World->GetSkyCycle() : nullptr;
+	const TCHAR* DegC = TEXT("\u00B0C");
+
+	// --- Weather ---
+	FString T;
+	if (Wx)
+	{
+		if (Wx->IsUnderwater())
+		{
+			T += FString::Printf(TEXT("Under the sea, the water %d%s\nNo wind down here.\nUp above the waves: %s\n"), FMath::RoundToInt32(Wx->GetWaterTemperatureC()), DegC,
+				SkyWords(Wx->GetKind()));
+		}
+		else
+		{
+			T += FString::Printf(TEXT("%s   %d%s   humidity %d%%\n"), *Wx->GetWeatherName(), FMath::RoundToInt32(Wx->GetTemperatureC()), DegC,
+				FMath::RoundToInt32(Wx->GetHumidity()));
+			const float Mean = Wx->GetWindMean();
+			const int32 Force = UOceanWeather::Beaufort(Mean);
+			if (Mean < 0.5f)
+			{
+				T += TEXT("No wind at all (calm)\n");
+			}
+			else
+			{
+				T += FString::Printf(TEXT("Wind %s m/s (%d km/h) from the %s\n"), *Num(Mean, Mean < 10.f ? 1 : 0), FMath::RoundToInt32(Mean * 3.6f),
+					*CompassName(Wx->GetWindToYaw() + 180.f));
+				T += FString::Printf(TEXT("%s, gusts to %s m/s, force %d\n"), UOceanWeather::BeaufortName(Force), *Num(Wx->GetGustSpeed(), 0), Force);
+			}
+			T += FString::Printf(TEXT("%s\n"), UOceanWeather::BeaufortSigns(Force, Wx->IsAtSea()));
+			FString Sky2 = FString::Printf(TEXT("Clouds %d%%"), FMath::RoundToInt32(Wx->GetCloudCover() * 100.f));
+			if (Wx->GetFogginess() > 0.3f)
+			{
+				Sky2 += TEXT("   foggy");
+			}
+			if (Wx->GetWetness() > 0.15f)
+			{
+				Sky2 += Wx->GetWetness() > 0.6f ? TEXT("   ground soaked") : TEXT("   ground wet");
+			}
+			T += Sky2 + TEXT("\n");
+		}
+		if (Wx->IsChanging())
+		{
+			T += FString::Printf(TEXT("Turning %s now...\n"), UOceanWeather::KindName(Wx->GetNextKind()));
+		}
+		else
+		{
+			T += FString::Printf(TEXT("Settled %s for about %d more min\n"), UOceanWeather::KindName(Wx->GetKind()),
+				FMath::Max(1, FMath::RoundToInt32(Wx->GetSecondsToChange() / 60.f)));
+		}
+	}
+	if (Sky)
+	{
+		T += FString::Printf(TEXT("Time %s, %s (a day lasts %.0f min)"), *Sky->GetClockText(), *Sky->GetPartOfDay(), Sky->DayLengthMinutes);
+	}
+	WeatherText->SetText(T.TrimEnd());
+	if (WeatherIcon.IsValid())
+	{
+		const bool bCloudy = Wx && (Wx->GetCloudCover() > 0.6f || Wx->GetPrecipAmount() > 0.05f || Wx->GetFogginess() > 0.3f);
+		WeatherIcon->SetIcon(bCloudy ? EIcon::Cloud : (Sky && Sky->IsNight() ? EIcon::Moon : EIcon::Sun));
+	}
+
+	// --- Biome ---
+	FString B;
+	if (Gen && bHasPlayer)
+	{
+		const FProcWorldSample S = Gen->Sample(Loc.X, Loc.Y);
+		B += FString::Printf(TEXT("%s: %s\n"), FProcWorldGenerator::BiomeName(S.Biome), BiomeWords(S.Biome));
+		// The mix of biomes here (they blend into each other at their edges).
+		TArray<TPair<float, int32>> Mix;
+		for (int32 b = 0; b < ProcBiomeCount; ++b)
+		{
+			if (S.W[b] >= 0.06f)
+			{
+				Mix.Add({ S.W[b], b });
+			}
+		}
+		Mix.Sort([](const TPair<float, int32>& A, const TPair<float, int32>& C) { return A.Key > C.Key; });
+		FString MixText;
+		for (int32 i = 0; i < Mix.Num() && i < 3; ++i)
+		{
+			MixText += FString::Printf(TEXT("%s%d%% %s"), i > 0 ? TEXT(", ") : TEXT(""), FMath::RoundToInt32(Mix[i].Key * 100.f),
+				*FString(FProcWorldGenerator::BiomeName(EProcBiome(Mix[i].Value))).ToLower());
+		}
+		B += TEXT("Here: ") + MixText + TEXT("\n");
+		if (S.HeightCm < 0.0)
+		{
+			const double DepthM = -S.HeightCm * 0.01;
+			const TCHAR* Zone = DepthM < 15.0 ? TEXT("sunlit shallows") : (DepthM < 60.0 ? TEXT("reefs and sea grass") : (DepthM < 200.0 ? TEXT("kelp and blue water") : TEXT("the dark deep")));
+			B += FString::Printf(TEXT("Sea floor %s m down: %s\n"), *Num(DepthM, 0), Zone);
+		}
+		else
+		{
+			// What covers the ground: the two biggest of grass, sand, rock and snow.
+			const FProcGroundCover G = Gen->GetGroundCover(S, Gen->GetNormal(Loc.X, Loc.Y, 300.0));
+			TArray<TPair<float, const TCHAR*>> Cover = { { G.Grass, TEXT("grass") }, { G.Sand, TEXT("sand") }, { G.Rock, TEXT("rock") }, { G.Snow, TEXT("snow") } };
+			Cover.Sort([](const TPair<float, const TCHAR*>& A, const TPair<float, const TCHAR*>& C) { return A.Key > C.Key; });
+			FString Ground = Cover[0].Key > 0.02f ? FString(Cover[0].Value) : FString(TEXT("bare earth"));
+			if (Cover[1].Key > 0.15f)
+			{
+				Ground += FString(TEXT(" and ")) + Cover[1].Value;
+			}
+			B += FString::Printf(TEXT("Trees %d%%   ground: %s\n"), FMath::RoundToInt32(S.TreeCover * 100.f), *Ground);
+		}
+		B += FString::Printf(TEXT("Climate: %s"), ClimateWords(S.Biome));
+		if (S.HeightCm > 80000.0)
+		{
+			B += FString::Printf(TEXT("\nSnow starts here at %s m"), *Num(Gen->GetSnowLineM(Loc.X, Loc.Y, Gen->GetNormal(Loc.X, Loc.Y, 300.0)), 0));
+		}
+	}
+	else
+	{
+		B = TEXT("(no player)");
+	}
+	BiomeText->SetText(B);
 }
 
 FString UOceanWorldDebugOverlay::DescribeComputer()

@@ -27,7 +27,9 @@ namespace
 	constexpr int32 LineGap = 2;
 	constexpr int32 AtlasCols = 16, AtlasRows = 6;
 
-	const TCHAR* const GlyphRows[95] = {
+	constexpr int32 NumGlyphs = 96; // ASCII 32..126, then the degree sign
+
+	const TCHAR* const GlyphRows[NumGlyphs] = {
 		TEXT("...|...|...|...|...|...|..."),                                   // space
 		TEXT("#|#|#|#|#|.|#"),                                                 // !
 		TEXT("#.#|#.#|...|...|...|...|..."),                                   // "
@@ -123,10 +125,15 @@ namespace
 		TEXT("#|#|#|#|#|#|#"),                                                 // |
 		TEXT("#..|.#.|.#.|..#|.#.|.#.|#.."),                                   // }
 		TEXT(".....|.....|.#...|#.#.#|...#.|.....|....."),                     // ~
+		TEXT(".#.|#.#|.#.|...|...|...|..."),                                   // degree sign
 	};
 
 	int32 GlyphIndex(TCHAR C)
 	{
+		if (C == TCHAR(0xB0))
+		{
+			return 95; // the degree sign
+		}
 		return (C >= 32 && C < 127) ? C - 32 : int32('?') - 32;
 	}
 
@@ -144,6 +151,8 @@ namespace
 	const FColor BoneRamp[5] = { FColor(96, 82, 62), FColor(150, 136, 110), FColor(200, 188, 160), FColor(234, 226, 202), FColor(252, 248, 234) };
 	const FColor RedRamp[5] = { FColor(84, 14, 10), FColor(130, 22, 14), FColor(182, 38, 26), FColor(222, 66, 44), FColor(248, 122, 92) };
 	const FColor RopeRamp[5] = { FColor(82, 56, 28), FColor(122, 88, 48), FColor(162, 124, 74), FColor(200, 162, 104), FColor(234, 202, 142) };
+	const FColor LeafRamp[5] = { FColor(18, 52, 22), FColor(34, 92, 36), FColor(62, 140, 52), FColor(112, 186, 70), FColor(180, 226, 120) };
+	const FColor CloudRamp[5] = { FColor(104, 118, 140), FColor(150, 164, 184), FColor(196, 206, 220), FColor(230, 236, 244), FColor(252, 253, 255) };
 	const FColor IronRamp[4] = { FColor(34, 30, 28), FColor(76, 70, 66), FColor(120, 114, 108), FColor(184, 180, 172) };
 
 	/** Ordered-dither threshold (4 x 4 Bayer matrix), the classic pixel-art way to blend two shades. */
@@ -943,6 +952,8 @@ namespace
 		{
 		case EIcon::Skull: return FIntPoint(17, 17);
 		case EIcon::Anchor: return FIntPoint(13, 15);
+		case EIcon::Cloud: return FIntPoint(15, 11);
+		case EIcon::Palm: return FIntPoint(15, 15);
 		default: return FIntPoint(11, 11);
 		}
 	}
@@ -1019,6 +1030,40 @@ namespace
 		return FMath::Max(SdCircle(P, FVector2f(5.3f, 5.7f), 4.6f), -SdCircle(P, FVector2f(7.5f, 4.2f), 3.9f));
 	}
 
+	float SdCloud(const FVector2f& P)
+	{
+		// Three puffs on a flat bottom.
+		float D = SmoothMin(SdCircle(P, FVector2f(4.6f, 6.6f), 2.9f), SdCircle(P, FVector2f(8.2f, 4.9f), 3.9f), 1.2f);
+		D = SmoothMin(D, SdCircle(P, FVector2f(11.4f, 6.9f), 2.7f), 1.2f);
+		D = SmoothMin(D, SdRoundBox(P, FVector2f(7.8f, 8.2f), FVector2f(6.3f, 1.6f), 1.5f), 0.8f);
+		return D;
+	}
+
+	float SdPalmTrunk(const FVector2f& P)
+	{
+		// A trunk leaning to the right, standing in a sandy mound.
+		return FMath::Min(SdCapsule(P, FVector2f(6.2f, 13.f), FVector2f(7.6f, 8.4f), 0.75f), SdCapsule(P, FVector2f(7.6f, 8.4f), FVector2f(7.3f, 4.6f), 0.65f));
+	}
+
+	float SdPalmLeaves(const FVector2f& P)
+	{
+		// Five drooping fronds from the crown.
+		const FVector2f Crown(7.3f, 4.2f);
+		const FVector2f Tips[5] = { FVector2f(1.2f, 6.2f), FVector2f(3.f, 1.4f), FVector2f(8.6f, 0.8f), FVector2f(13.4f, 2.6f), FVector2f(13.6f, 7.f) };
+		float D = SdCircle(P, Crown, 1.1f);
+		for (const FVector2f& Tip : Tips)
+		{
+			const FVector2f Mid = (Crown + Tip) * 0.5f + FVector2f(0.f, -1.1f);
+			D = FMath::Min(D, FMath::Min(SdCapsule(P, Crown, Mid, 0.75f), SdCapsule(P, Mid, Tip, 0.45f)));
+		}
+		return D;
+	}
+
+	float SdMound(const FVector2f& P)
+	{
+		return FMath::Max(SdEllipse(P, FVector2f(7.f, 15.4f), 6.4f, 2.6f), P.Y - 14.4f);
+	}
+
 	FImage IconImage(EIcon Icon, int32 K)
 	{
 		const FIntPoint Base = BaseIconSize(Icon);
@@ -1085,6 +1130,44 @@ namespace
 					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdMoon(Q); }, P, Px, BoneRamp, 1.2f, X, Y) : (D < Ot ? Outline : Clear);
 					break;
 				}
+				case EIcon::Cloud:
+				{
+					const float D = SdCloud(P);
+					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdCloud(Q); }, P, Px, CloudRamp, 2.2f, X, Y) : (D < Ot ? Outline : Clear);
+					break;
+				}
+				case EIcon::Palm:
+				{
+					// Leaves over the trunk over the mound, each with its own outline.
+					const float Lv = SdPalmLeaves(P), Tr = SdPalmTrunk(P), Md = SdMound(P);
+					if (Lv < 0.f)
+					{
+						C = ShadeSd([](const FVector2f& Q) { return SdPalmLeaves(Q); }, P, Px, LeafRamp, 0.7f, X, Y);
+					}
+					else if (Lv < Ot)
+					{
+						C = Outline;
+					}
+					else if (Tr < 0.f)
+					{
+						// Rings round the trunk.
+						const bool bRing = FMath::Frac(P.Y * 0.9f) < 0.22f;
+						C = bRing ? WoodRamp[1] : ShadeSd([](const FVector2f& Q) { return SdPalmTrunk(Q); }, P, Px, WoodRamp, 0.6f, X, Y);
+					}
+					else if (Tr < Ot)
+					{
+						C = Outline;
+					}
+					else if (Md < 0.f)
+					{
+						C = ShadeSd([](const FVector2f& Q) { return SdMound(Q); }, P, Px, ParchRamp, 1.4f, X, Y);
+					}
+					else if (Md < Ot)
+					{
+						C = Outline;
+					}
+					break;
+				}
 				default:
 				{
 					const float D = SdCoin(P);
@@ -1149,7 +1232,7 @@ namespace
 		if (!Glyphs)
 		{
 			Glyphs = new TArray<FBits>();
-			for (int32 i = 0; i < 95; ++i)
+			for (int32 i = 0; i < NumGlyphs; ++i)
 			{
 				TArray<FString> Rows;
 				FString(GlyphRows[i]).ParseIntoArray(Rows, TEXT("|"), false);
@@ -1237,8 +1320,8 @@ namespace
 	struct FFont
 	{
 		int32 R = 1, T = 1, CellW = 1, CellH = 1;
-		FSlateBrush Fill[95];
-		FSlateBrush Edge[95]; // the glyph grown by T all round, for outlines
+		FSlateBrush Fill[NumGlyphs];
+		FSlateBrush Edge[NumGlyphs]; // the glyph grown by T all round, for outlines
 	};
 
 	const FFont& GetFont(int32 R)
@@ -1257,7 +1340,7 @@ namespace
 		F->CellH = GlyphH * R + 2 * T + 1;
 		FImage FillImg(F->CellW * AtlasCols, F->CellH * AtlasRows), EdgeImg(F->CellW * AtlasCols, F->CellH * AtlasRows);
 		TArray<int32> Widths;
-		for (int32 i = 0; i < 95; ++i)
+		for (int32 i = 0; i < NumGlyphs; ++i)
 		{
 			const FBits Big = Upscale(BaseGlyphs()[i], R);
 			Widths.Add(Big.W);
@@ -1287,7 +1370,7 @@ namespace
 		}
 		UTexture2D* FillTex = MakeTexture(FillImg, FString::Printf(TEXT("OceanPixelFont%d"), R));
 		UTexture2D* EdgeTex = MakeTexture(EdgeImg, FString::Printf(TEXT("OceanPixelFontOutline%d"), R));
-		for (int32 i = 0; i < 95; ++i)
+		for (int32 i = 0; i < NumGlyphs; ++i)
 		{
 			const float X0 = float((i % AtlasCols) * F->CellW), Y0 = float((i / AtlasCols) * F->CellH);
 			const FBox2f Uv(FVector2f(X0 / FillImg.W, Y0 / FillImg.H), FVector2f((X0 + Widths[i] + 2 * T) / FillImg.W, (Y0 + GlyphH * R + 2 * T) / FillImg.H));
@@ -1940,6 +2023,15 @@ int32 SPixelButton::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeo
 	Fill.A = Tint.A * InWidgetStyle.GetColorAndOpacityTint().A;
 	PaintFrame(F, AllottedGeometry, OutDrawElements, LayerId, Scale, Fill);
 	return SCompoundWidget::OnPaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId + 2, InWidgetStyle, bParentEnabled);
+}
+
+void SPixelIcon::SetIcon(OceanPixelUI::EIcon InIcon)
+{
+	if (InIcon != Icon)
+	{
+		Icon = InIcon;
+		Invalidate(EInvalidateWidgetReason::LayoutAndVolatility);
+	}
 }
 
 int32 SPixelIcon::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,

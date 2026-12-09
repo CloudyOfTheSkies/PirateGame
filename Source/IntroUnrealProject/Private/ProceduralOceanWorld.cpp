@@ -7,6 +7,7 @@
 #include "QuicksandComponent.h"
 #include "OceanWorldMenu.h"
 #include "OceanSkyCycle.h"
+#include "OceanWeather.h"
 #include "Kismet/GameplayStatics.h"
 #include "Engine/Engine.h"
 #include "ProceduralMeshComponent.h"
@@ -213,6 +214,7 @@ AProceduralOceanWorld::AProceduralOceanWorld()
 	UnderwaterPostProcess->Priority = 10.f;
 
 	SkyCycle = CreateDefaultSubobject<UOceanSkyCycle>(TEXT("SkyCycle"));
+	Weather = CreateDefaultSubobject<UOceanWeather>(TEXT("Weather"));
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -246,6 +248,7 @@ void AProceduralOceanWorld::OnConstruction(const FTransform& Transform)
 void AProceduralOceanWorld::BeginPlay()
 {
 	Super::BeginPlay();
+	int32 SavedWeather = -1;
 
 	// Drop any generated components that came along from the editor world (they are rebuilt here).
 	TArray<UActorComponent*> Comps;
@@ -279,10 +282,14 @@ void AProceduralOceanWorld::BeginPlay()
 					ContinueLocation = R->PlayerLocation;
 					ContinueYaw = R->PlayerYaw;
 				}
-				// Carrying on: the time of day it was when the player left.
+				// Carrying on: the time of day it was when the player left, and the weather.
 				if (bContinueWorld && R->TimeOfDay >= 0.f && SkyCycle)
 				{
 					SkyCycle->SetHour(R->TimeOfDay);
+				}
+				if (bContinueWorld)
+				{
+					SavedWeather = R->Weather;
 				}
 			}
 		}
@@ -324,6 +331,24 @@ void AProceduralOceanWorld::BeginPlay()
 	EnsureGenerator();
 	if (GetWorld()->IsGameWorld())
 	{
+		if (Weather && Generator.IsValid())
+		{
+			// The wind blows the way the dunes lie; a new world starts in fair weather, a continued one as it was left.
+			Weather->SetWorld(World.Seed, Generator->GetWindAngle());
+			Weather->SetWeather(SavedWeather >= 0 && SavedWeather < int32(EOceanWeather::Count) ? EOceanWeather(SavedWeather) : EOceanWeather::Fair, true);
+			// -OceanWorldWeather=Storm (clear, fair, cloudy, overcast, rain, storm, fog) starts in that weather.
+			FString Forced;
+			if (FParse::Value(FCommandLine::Get(), TEXT("OceanWorldWeather="), Forced))
+			{
+				for (int32 k = 0; k < int32(EOceanWeather::Count); ++k)
+				{
+					if (Forced.Equals(UOceanWeather::KindName(EOceanWeather(k)), ESearchCase::IgnoreCase))
+					{
+						Weather->SetWeather(EOceanWeather(k), true);
+					}
+				}
+			}
+		}
 		SetupPlayer();
 		if (!FParse::Param(FCommandLine::Get(), TEXT("OceanWorldTour")) && !FParse::Param(FCommandLine::Get(), TEXT("OceanWorldGallery")))
 		{
@@ -577,6 +602,10 @@ void AProceduralOceanWorld::SaveProgress()
 	if (SkyCycle)
 	{
 		R.TimeOfDay = SkyCycle->GetHour();
+	}
+	if (Weather && !bTourActive)
+	{
+		R.Weather = int32(Weather->GetKind());
 	}
 	Save->Save();
 }
@@ -952,6 +981,17 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	UpdateWrecks(View);
 	UpdateFoliage(View);
 	static const bool bNoSky = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNoSky"));
+	static const bool bNoWeather = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNoWeather"));
+	static const bool bForcedWeather = []() { FString V; return FParse::Value(FCommandLine::Get(), TEXT("OceanWorldWeather="), V); }();
+	if (W->IsGameWorld() && Weather && !bNoWeather)
+	{
+		// (The weather holds still for the screenshot tour, which sets it per shot, and the performance test.)
+		if (bTourActive || bPerfTest || bGallery || bForcedWeather)
+		{
+			Weather->bRunning = false;
+		}
+		Weather->Update(View, DeltaSeconds, Generator.Get(), bNoSky ? nullptr : SkyCycle.Get());
+	}
 	if (W->IsGameWorld() && SkyCycle && !bNoSky)
 	{
 		// (The screenshot tour and the performance test stand still in time; the tour sets the hour per shot.)
@@ -1578,9 +1618,59 @@ void AProceduralOceanWorld::BuildTourStops()
 		const FVector C = P + FVector(0, 0, 500.0);
 		Add(TEXT("17_DeepSea"), C, FRotator(-10.f, Yaw, 0.f));
 	}
-	// The start view at dusk and at night (the player's own view, so no camera position).
+	// Weather: some of the places above again in other weather (-OceanWorldWeatherTest shoots only these).
+	auto AddWeather = [this](const TCHAR* Name, const TCHAR* From, EOceanWeather Kind)
+	{
+		for (int32 i = 0; i < TourStops.Num(); ++i)
+		{
+			if (TourStops[i].Name == From)
+			{
+				FTourStop Copy = TourStops[i];
+				Copy.Name = Name;
+				Copy.Weather = int32(Kind);
+				Copy.Hour = 11.f;
+				TourStops.Add(Copy);
+				return;
+			}
+		}
+	};
+	AddWeather(TEXT("W0_FairMeadow"), TEXT("01c_Meadow"), EOceanWeather::Fair);
+	if (TourStops.Last().Name.StartsWith(TEXT("W0")))
+	{
+		TourStops.Last().Rotation.Pitch = 12.f; // a little up, to see the clouds
+	}
+	AddWeather(TEXT("W1_MeadowRain"), TEXT("01c_Meadow"), EOceanWeather::Rain);
+	AddWeather(TEXT("W2_SeaStorm"), TEXT("12_BeachLookingOut"), EOceanWeather::Storm);
+	AddWeather(TEXT("W3_IslandClouds"), TEXT("02_IslandAerial"), EOceanWeather::Cloudy);
+	AddWeather(TEXT("W4_MountainSnow"), TEXT("04_SnowySlopes"), EOceanWeather::Rain);
+	if (TourStops.Last().Name.StartsWith(TEXT("W4")))
+	{
+		// Standing on the snow looking down the slope (the peak itself is lost in the falling snow).
+		TourStops.Last().Rotation.Yaw += 160.f;
+		TourStops.Last().Rotation.Pitch = -12.f;
+	}
+	AddWeather(TEXT("W5_DesertSandstorm"), TEXT("09_Desert"), EOceanWeather::Storm);
+	AddWeather(TEXT("W6_ForestFog"), TEXT("06_Forest"), EOceanWeather::Fog);
+	AddWeather(TEXT("W7_Overcast"), TEXT("01_StartIsland"), EOceanWeather::Overcast);
+	// The sky itself: looking up from the meadow under a stormy sky, and the clouds from above on a cloudy day.
+	{
+		const float ViewYaw = Yaw + FProcWorldGenerator::SpawnViewYawOffset;
+		Add(TEXT("W9_StormSkyUp"), FVector(Spawn.X, Spawn.Y, Ground(Spawn.X, Spawn.Y) + 170.0), FRotator(55.f, ViewYaw, 0.f));
+		TourStops.Last().Weather = int32(EOceanWeather::Storm);
+		TourStops.Last().Hour = 11.f;
+		Add(TEXT("W10_AboveClouds"), FVector(Spawn.X, Spawn.Y, 0.0) - Fwd * 300000.0 + FVector(0, 0, 900000.0), FRotator(-25.f, Yaw, 0.f));
+		TourStops.Last().Weather = int32(EOceanWeather::Cloudy);
+		TourStops.Last().Hour = 11.f;
+	}
+	// The player's own view in the rain with the captain's log up: the weather and biome boards.
+	Add(TEXT("W8_WeatherLog"), FVector::ZeroVector, FRotator::ZeroRotator);
+	TourStops.Last().Weather = int32(EOceanWeather::Rain);
+	TourStops.Last().Hour = 11.f;
+	TourStops.Last().bLog = true;
+	// The start view at dusk and at night (the player's own view, so no camera position), in fair weather.
 	Add(TEXT("17b_Dusk"), FVector::ZeroVector, FRotator::ZeroRotator);
 	TourStops.Last().Hour = 18.f;
+	TourStops.Last().Weather = int32(EOceanWeather::Fair);
 	Add(TEXT("17c_Night"), FVector::ZeroVector, FRotator::ZeroRotator);
 	TourStops.Last().Hour = 23.f;
 	// Last: the menu screens and the debug screen over the player's own view (checks they draw), back in the day.
@@ -1899,6 +1989,11 @@ void AProceduralOceanWorld::UpdateTour()
 			{
 				TourStops.RemoveAll([](const FTourStop& S) { return !S.Name.StartsWith(TEXT("01")) && !S.Name.StartsWith(TEXT("07")) && !S.Name.StartsWith(TEXT("08")); });
 			}
+			// -OceanWorldWeatherTest: the weather shots only.
+			if (FParse::Param(FCommandLine::Get(), TEXT("OceanWorldWeatherTest")))
+			{
+				TourStops.RemoveAll([](const FTourStop& S) { return !S.Name.StartsWith(TEXT("W")); });
+			}
 			// -OceanWorldNightTest: dusk and night at the start, then the menu and the debug screen.
 			if (FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNightTest")))
 			{
@@ -1923,7 +2018,7 @@ void AProceduralOceanWorld::UpdateTour()
 
 	// Wait for the world to stream in around the current view, let exposure and lighting settle, then shoot.
 	// (A shot at another time of day waits longer: the eye takes a while to get used to the dark.)
-	const double MinWait = TourIndex < 0 ? 20.0 : (bGallery ? 4.0 : (TourStops.IsValidIndex(TourIndex) && TourStops[TourIndex].Hour >= 0.f ? 22.0 : 8.0));
+	const double MinWait = TourIndex < 0 ? 20.0 : (bGallery ? 4.0 : (TourStops.IsValidIndex(TourIndex) && (TourStops[TourIndex].Hour >= 0.f || TourStops[TourIndex].Weather >= 0) ? 22.0 : 8.0));
 	if (!bTourShotTaken)
 	{
 		// A minimized window has a tiny back buffer and the screenshot copy would fail: wait until it is back.
@@ -1983,7 +2078,16 @@ void AProceduralOceanWorld::UpdateTour()
 	{
 		SkyCycle->SetHour(TourStops[TourIndex].Hour);
 	}
-	if (StopName.StartsWith(TEXT("17b")) || StopName.StartsWith(TEXT("17c")))
+	if (TourStops[TourIndex].Weather >= 0 && Weather)
+	{
+		Weather->SetWeather(EOceanWeather(TourStops[TourIndex].Weather), true);
+	}
+	// The captain's log only where a stop asks for it (the debug screen stop shows it itself).
+	if (!StopName.StartsWith(TEXT("21")) && (TourStops[TourIndex].bLog != (DebugOverlay && DebugOverlay->IsShown())))
+	{
+		ToggleDebugOverlay();
+	}
+	if (StopName.StartsWith(TEXT("17b")) || StopName.StartsWith(TEXT("17c")) || StopName.StartsWith(TEXT("W8")))
 	{
 		PC->SetViewTarget(PC->GetPawn());
 		return;
@@ -3067,7 +3171,14 @@ void AProceduralOceanWorld::UpdateOcean(const FVector& CameraLocation)
 	UnderwaterPostProcess->Settings.bOverride_AutoExposureBias = true;
 	UnderwaterPostProcess->Settings.AutoExposureBias = float(FMath::Log2(0.06 + 0.94 * Light) * 0.7) + NightBias;
 	// The water's glow and the sky seen through the surface are painted colours: they follow the daylight.
-	const float SkyLight = Sky ? FMath::Max(Sky->GetDaylight(), 0.015f) : 1.f;
+	float SkyLight = Sky ? FMath::Max(Sky->GetDaylight(), 0.015f) : 1.f;
+	// Under a grey sky the sea mirrors grey, and less light comes down through it.
+	float Grey = 0.f;
+	if (const UOceanWeather* Wx = (GetWorld() && GetWorld()->IsGameWorld()) ? Weather.Get() : nullptr)
+	{
+		Grey = FMath::Pow(Wx->GetCloudCover(), 1.5f) * (0.35f + 0.65f * FMath::Min(Wx->GetPrecipAmount() + 0.4f, 1.f));
+		SkyLight *= 1.f - 0.4f * Grey;
+	}
 	if (UnderwaterMID)
 	{
 		UnderwaterMID->SetScalarParameterValue(TEXT("CameraDepth"), float(FMath::Max(-CameraLocation.Z, 0.0)));
@@ -3075,7 +3186,8 @@ void AProceduralOceanWorld::UpdateOcean(const FVector& CameraLocation)
 	}
 	if (WaterMID)
 	{
-		WaterMID->SetVectorParameterValue(TEXT("SkyReflection"), WaterSkyReflection * SkyLight);
+		const FLinearColor GreySky = FLinearColor(0.36f, 0.4f, 0.44f) * (WaterSkyReflection.R + WaterSkyReflection.G + WaterSkyReflection.B) / 3.f * 1.4f;
+		WaterMID->SetVectorParameterValue(TEXT("SkyReflection"), FMath::Lerp(WaterSkyReflection, GreySky, Grey * 0.8f) * SkyLight);
 	}
 	if (UndersideMID)
 	{

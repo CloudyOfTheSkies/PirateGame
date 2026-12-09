@@ -366,6 +366,8 @@ public:
 	bool IsDebugOverlayShown() const;
 	/** Day and night (the time, how light it is). */
 	const class UOceanSkyCycle* GetSkyCycle() const { return SkyCycle; }
+	/** Wind and weather. */
+	const class UOceanWeather* GetWeather() const { return Weather; }
 
 #if WITH_EDITOR
 	/**
@@ -407,6 +409,10 @@ protected:
 	/** Day and night: a whole day in two hours of play. */
 	UPROPERTY(VisibleAnywhere, Category = "Ocean World")
 	TObjectPtr<class UOceanSkyCycle> SkyCycle;
+
+	/** Wind and weather: clouds, rain, snow, fog, storms, and the wind in the trees and on the sea. */
+	UPROPERTY(VisibleAnywhere, Category = "Ocean World")
+	TObjectPtr<class UOceanWeather> Weather;
 
 private:
 	// --- shared ---
@@ -610,6 +616,8 @@ private:
 		FVector Location;
 		FRotator Rotation;
 		float Hour = -1.f; // the time of day for this shot (-1: leave it)
+		int32 Weather = -1; // the weather for this shot (an EOceanWeather; -1: leave it)
+		bool bLog = false;  // with the captain's log (F12) up
 	};
 	void ProbeTourPixels(class APlayerController* PC, const FString& StopName);
 	void UpdateTour();

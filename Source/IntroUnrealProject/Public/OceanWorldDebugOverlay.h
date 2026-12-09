@@ -6,11 +6,14 @@
 
 class AProceduralOceanWorld;
 class SPixelText;
+class SPixelIcon;
 
 /**
  * The F12 debug screen, a ship's log in the pirate pixel-art style: frames per second with a frame-time graph, where
- * you are (coordinates, height, which way you face, the biome), your saved waypoints and what the computer is. It is
- * see-through and lets every click and key through to the game, so you can keep playing while it is up.
+ * you are (coordinates, height, which way you face), your saved waypoints and what the computer is, and beside it a
+ * second board with the weather (a wind rose, the wind, temperature, clouds, what comes next, the time of day) and
+ * the biome you are in. It is see-through and lets every click and key through to the game, so you can keep playing
+ * while it is up.
  */
 UCLASS()
 class INTROUNREALPROJECT_API UOceanWorldDebugOverlay : public UUserWidget
@@ -43,6 +46,7 @@ protected:
 
 private:
 	void Refresh();
+	void RefreshWeatherAndBiome(const FVector& Loc, bool bHasPlayer);
 	static FString DescribeComputer();
 
 	TWeakObjectPtr<AProceduralOceanWorld> OceanWorld;
@@ -53,6 +57,9 @@ private:
 	TSharedPtr<SPixelText> WaypointText;
 	TSharedPtr<SPixelText> WorldText;
 	TSharedPtr<SPixelText> SpecsText;
+	TSharedPtr<SPixelText> WeatherText;
+	TSharedPtr<SPixelText> BiomeText;
+	TSharedPtr<SPixelIcon> WeatherIcon;
 
 	static constexpr int32 GraphFrames = 200;
 	TArray<float> FrameMs;

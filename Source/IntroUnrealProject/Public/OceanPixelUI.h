@@ -39,6 +39,8 @@ namespace OceanPixelUI
 		Coin,
 		Sun,
 		Moon,   // a crescent
+		Cloud,  // a puffy cloud
+		Palm,   // a palm tree on a sandy mound
 		Count
 	};
 
@@ -231,6 +233,7 @@ public:
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments& InArgs) { Icon = InArgs._Icon; Scale = InArgs._Scale; }
+	void SetIcon(OceanPixelUI::EIcon InIcon);
 
 	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
 		int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;

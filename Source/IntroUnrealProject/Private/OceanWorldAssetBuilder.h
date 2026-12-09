@@ -9,6 +9,12 @@ namespace OceanWorldAssets
 	/** Creates the generated meshes, textures and materials under /Game/OceanWorld and the /Game/Levels/OceanWorld map. */
 	bool BuildAll();
 
+	/**
+	 * Builds only the weather's assets (MPC_OW_Weather, the cloud and rain materials and their textures) and the
+	 * materials that read the weather (terrain, water, plants), over the existing ones.
+	 */
+	bool BuildWeather();
+
 	/** Removes the health, fall damage and sprint features (and their bars) from the third person character. */
 	bool RemoveHealthAndSprint();
 

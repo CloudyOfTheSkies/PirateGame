@@ -760,3 +760,140 @@ void ProcTextures::Soil(int32 Style, int32 Size, TArray<FColor>& Out)
 	C.Multiply([&](float U, float V) { return 0.9f + 0.2f * (TileFbm(U, V, 2, 3, Seed + 11u) * 0.5f + 0.5f); });
 	C.ToSRGB(Out);
 }
+// ---------------------------------------------------------------------------------------------------------
+// Clouds
+// ---------------------------------------------------------------------------------------------------------
+
+namespace
+{
+uint32 CloudHash(int32 X, int32 Y, int32 Z, uint32 Seed)
+{
+	uint32 H = uint32(X) * 0x8da6b343u ^ uint32(Y) * 0xd8163841u ^ uint32(Z) * 0xcb1ab31fu ^ (Seed + 1u) * 0x165667b1u;
+	H ^= H >> 13;
+	H *= 0x5bd1e995u;
+	H ^= H >> 15;
+	H *= 0x27d4eb2du;
+	H ^= H >> 16;
+	return H;
+}
+
+float CloudRand(uint32 H) { return float(H & 0xffffffu) / float(0x1000000); }
+
+int32 WrapCell(int32 V, int32 P) { return ((V % P) + P) % P; }
+
+float Quintic(float T) { return T * T * T * (T * (T * 6.f - 15.f) + 10.f); }
+
+/** Gradient noise on a lattice that repeats every P cells along each axis (Q in cells), about -1..1. */
+float TilePerlin3(const FVector3f& Q, int32 P, uint32 Seed)
+{
+	static const FVector3f Grad[12] = { FVector3f(1, 1, 0), FVector3f(-1, 1, 0), FVector3f(1, -1, 0), FVector3f(-1, -1, 0), FVector3f(1, 0, 1), FVector3f(-1, 0, 1),
+		FVector3f(1, 0, -1), FVector3f(-1, 0, -1), FVector3f(0, 1, 1), FVector3f(0, -1, 1), FVector3f(0, 1, -1), FVector3f(0, -1, -1) };
+	const int32 X0 = FMath::FloorToInt32(Q.X), Y0 = FMath::FloorToInt32(Q.Y), Z0 = FMath::FloorToInt32(Q.Z);
+	const FVector3f F(Q.X - X0, Q.Y - Y0, Q.Z - Z0);
+	auto Corner = [&](int32 Dx, int32 Dy, int32 Dz)
+	{
+		const uint32 H = CloudHash(WrapCell(X0 + Dx, P), WrapCell(Y0 + Dy, P), WrapCell(Z0 + Dz, P), Seed);
+		return FVector3f::DotProduct(Grad[H % 12u], F - FVector3f(float(Dx), float(Dy), float(Dz)));
+	};
+	const float Sx = Quintic(F.X), Sy = Quintic(F.Y), Sz = Quintic(F.Z);
+	const float A = FMath::Lerp(FMath::Lerp(Corner(0, 0, 0), Corner(1, 0, 0), Sx), FMath::Lerp(Corner(0, 1, 0), Corner(1, 1, 0), Sx), Sy);
+	const float B = FMath::Lerp(FMath::Lerp(Corner(0, 0, 1), Corner(1, 0, 1), Sx), FMath::Lerp(Corner(0, 1, 1), Corner(1, 1, 1), Sx), Sy);
+	return FMath::Lerp(A, B, Sz);
+}
+
+/** Cellular noise repeating every P cells: 1 at the feature points, falling to 0 a cell away. */
+float TileWorley3(const FVector3f& Q, int32 P, uint32 Seed)
+{
+	const int32 X0 = FMath::FloorToInt32(Q.X), Y0 = FMath::FloorToInt32(Q.Y), Z0 = FMath::FloorToInt32(Q.Z);
+	float Best = 9.f;
+	for (int32 Dz = -1; Dz <= 1; ++Dz)
+	{
+		for (int32 Dy = -1; Dy <= 1; ++Dy)
+		{
+			for (int32 Dx = -1; Dx <= 1; ++Dx)
+			{
+				const int32 Cx = X0 + Dx, Cy = Y0 + Dy, Cz = Z0 + Dz;
+				const uint32 H = CloudHash(WrapCell(Cx, P), WrapCell(Cy, P), WrapCell(Cz, P), Seed);
+				const FVector3f Feature(Cx + CloudRand(H), Cy + CloudRand(H * 747796405u + 1u), Cz + CloudRand(H * 2891336453u + 7u));
+				Best = FMath::Min(Best, (Q - Feature).SizeSquared());
+			}
+		}
+	}
+	return 1.f - FMath::Clamp(FMath::Sqrt(Best), 0.f, 1.f);
+}
+
+/** Replaces each value by its rank (0..1), so the values are spread evenly. */
+void Equalize(TArray<float>& V)
+{
+	TArray<int32> Order;
+	Order.SetNumUninitialized(V.Num());
+	for (int32 i = 0; i < V.Num(); ++i)
+	{
+		Order[i] = i;
+	}
+	Order.Sort([&V](int32 A, int32 B) { return V[A] < V[B]; });
+	const float Den = float(FMath::Max(V.Num() - 1, 1));
+	for (int32 r = 0; r < Order.Num(); ++r)
+	{
+		V[Order[r]] = float(r) / Den;
+	}
+}
+} // namespace
+
+void ProcTextures::CloudCover(int32 Size, TArray<FColor>& Out)
+{
+	TArray<float> R, G;
+	R.SetNumUninitialized(Size * Size);
+	G.SetNumUninitialized(Size * Size);
+	ParallelFor(Size, [&](int32 Y)
+	{
+		for (int32 X = 0; X < Size; ++X)
+		{
+			const float U = (X + 0.5f) / Size, V = (Y + 0.5f) / Size;
+			// Lumpy fields: fractal noise with round cells mixed in, so the clouds come in heaps rather than streaks.
+			const FVector3f Q(U, V, 0.37f);
+			const float Big = TileFbm(U, V, 3, 5, 71u) + 0.45f * TileWorley3(Q * 6.f, 6, 73u) + 0.2f * TileWorley3(Q * 12.f, 12, 79u);
+			const float Small = TileFbm(U, V, 6, 5, 83u) + 0.5f * TileWorley3(Q * 10.f, 10, 89u) + 0.25f * TileWorley3(Q * 20.f, 20, 97u);
+			R[Y * Size + X] = Big;
+			G[Y * Size + X] = Small;
+		}
+	});
+	Equalize(R);
+	Equalize(G);
+	Out.SetNumUninitialized(Size * Size);
+	for (int32 i = 0; i < Size * Size; ++i)
+	{
+		Out[i] = FColor(uint8(FMath::RoundToInt32(R[i] * 255.f)), uint8(FMath::RoundToInt32(G[i] * 255.f)), 0, 255);
+	}
+}
+
+void ProcTextures::CloudNoise(int32 Size, TArray<FColor>& Out)
+{
+	Out.SetNumUninitialized(Size * Size * Size);
+	ParallelFor(Size, [&](int32 Z)
+	{
+		for (int32 Y = 0; Y < Size; ++Y)
+		{
+			for (int32 X = 0; X < Size; ++X)
+			{
+				const FVector3f Q((X + 0.5f) / Size, (Y + 0.5f) / Size, (Z + 0.5f) / Size);
+				// Billows: fractal gradient noise pushed up where the round Worley cells are (Perlin-Worley).
+				float Perlin = 0.f, Amp = 1.f, Norm = 0.f;
+				for (int32 o = 0, P = 4; o < 4; ++o, P *= 2)
+				{
+					Perlin += TilePerlin3(Q * float(P), P, 11u + o) * Amp;
+					Norm += Amp;
+					Amp *= 0.5f;
+				}
+				Perlin = FMath::Clamp(0.5f + 0.75f * Perlin / Norm, 0.f, 1.f);
+				const float W4 = TileWorley3(Q * 4.f, 4, 21u), W8 = TileWorley3(Q * 8.f, 8, 22u), W16 = TileWorley3(Q * 16.f, 16, 23u), W32 = TileWorley3(Q * 32.f, 32, 24u);
+				const float WorleyLow = W4 * 0.625f + W8 * 0.25f + W16 * 0.125f;
+				const float Lo = WorleyLow - 1.f;
+				const float PerlinWorley = FMath::Clamp((Perlin - Lo) / (1.f - Lo), 0.f, 1.f);
+				const float WorleyHigh = W8 * 0.625f + W16 * 0.25f + W32 * 0.125f;
+				Out[(Z * Size + Y) * Size + X] = FColor(uint8(FMath::RoundToInt32(PerlinWorley * 255.f)), uint8(FMath::RoundToInt32(WorleyHigh * 255.f)),
+					uint8(FMath::RoundToInt32(Perlin * 255.f)), 255);
+			}
+		}
+	});
+}

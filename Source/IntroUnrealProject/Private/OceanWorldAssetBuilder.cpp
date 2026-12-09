@@ -49,6 +49,11 @@
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
 #include "Materials/MaterialExpressionPreSkinnedPosition.h"
 #include "Materials/MaterialExpressionVertexInterpolator.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
+#include "Materials/MaterialExpressionCloudLayer.h"
+#include "Materials/MaterialExpressionVolumetricAdvancedMaterialOutput.h"
+#include "Materials/MaterialParameterCollection.h"
+#include "Engine/VolumeTexture.h"
 
 #include "Factories/WorldFactory.h"
 #include "Engine/World.h"
@@ -235,6 +240,9 @@ struct FIn
 	int32 Output = 0;
 };
 
+/** MPC_OW_Weather: the wind, the rain and the clouds, set every frame by UOceanWeather (built first, see BuildWeatherCollection). */
+UMaterialParameterCollection* GWeather = nullptr;
+
 /** Small helper to lay out a material graph from code. */
 struct FGraph
 {
@@ -263,6 +271,24 @@ struct FGraph
 		P->ParameterName = Name;
 		P->DefaultValue = Default;
 		return P;
+	}
+	/** A value from the weather collection (or, before it exists, a parameter with its default). */
+	UMaterialExpression* Weather(const TCHAR* Name)
+	{
+		if (GWeather)
+		{
+			const FGuid Id = GWeather->GetParameterId(Name);
+			if (Id.IsValid())
+			{
+				auto* P = Add<UMaterialExpressionCollectionParameter>();
+				P->Collection = GWeather;
+				P->ParameterName = Name;
+				P->ParameterId = Id;
+				return P;
+			}
+		}
+		UE_LOG(LogOceanWorldBuild, Warning, TEXT("%s: weather parameter %s missing"), *M->GetName(), Name);
+		return Scalar(Name, 0.f);
 	}
 	UMaterialExpression* TexObject(UTexture* Tex)
 	{
@@ -541,6 +567,10 @@ rough = lerp(rough, 0.32, quick);
 rough = lerp(rough, 0.78, rockW);
 rough = lerp(rough, 0.8, under);
 rough = lerp(rough, 0.5, snowC);
+// After rain the ground is darker and shines; flat ground stays wet longest, steep rock drains.
+float rainWet = saturate(RainWet) * (1.0 - snowC) * (1.0 - under) * lerp(0.55, 1.0, saturate(n.z * 1.4 - 0.2));
+col *= lerp(1.0, lerp(0.62, 0.8, sandW), rainWet);
+rough = lerp(rough, lerp(0.36, 0.5, treeCover), rainWet * 0.85);
 Roughness = rough;
 return col;
 )");
@@ -569,6 +599,7 @@ return col;
 		{ TEXT("RockBC"), G.TexObject(LoadAsset<UTexture>(TEXT("/Game/SenseiMaterials/Example/Textures/T_BeachCliff_01_BC.T_BeachCliff_01_BC"))) },
 		{ TEXT("RockN"), G.TexObject(LoadAsset<UTexture>(TEXT("/Game/SenseiMaterials/Example/Textures/T_BeachCliff_01_N.T_BeachCliff_01_N"))) },
 		{ TEXT("Macro"), G.TexObject(LoadAsset<UTexture>(TEXT("/Game/SenseiMaterials/Textures/T_MacroVariation.T_MacroVariation"))) },
+		{ TEXT("RainWet"), G.Weather(TEXT("Wetness")) },
 	};
 	for (int32 i = 0; i < SandTex.Num(); ++i)
 	{
@@ -621,13 +652,16 @@ n1.xy = Texture2DSampleGrad(WaterN, WaterNSampler, u1, dAx.xy, dAy.xy).xy * 2.0 
 n2.xy = Texture2DSampleGrad(WaterN, WaterNSampler, u2, dBx.xy, dBy.xy).xy * 2.0 - 1.0;
 n3.xy = Texture2DSampleGrad(WaterN, WaterNSampler, u3, dAx.yx * 0.31, dAy.yx * 0.31).xy * 2.0 - 1.0;
 float2 s = n1.xy + n2.xy * 0.7 + n3.xy * 0.8;
+// Rougher the stronger the wind; white foam on the steepest ripples in a gale.
+s *= Waves;
+float foam = saturate((length(s) - 1.05) * 2.2) * Whitecaps * (1.0 - saturate(length(Rel) / 60000.0));
 // Calmer looking far away (the detail averages out) and up close the full ripples.
 s *= lerp(1.0, 0.3, saturate(length(Rel) / 150000.0));
 // The sky mirrored at grazing angles (Fresnel), so the sea reads blue towards the horizon even where the
 // reflection passes find nothing to reflect.
 float3 nW = normalize(float3(s * 0.35, 1.0));
 float ndv = saturate(dot(nW, normalize(V)));
-SkyRefl = SkyReflection.rgb * (0.02 + 0.98 * pow(1.0 - ndv, 5.0));
+SkyRefl = lerp(SkyReflection.rgb * (0.02 + 0.98 * pow(1.0 - ndv, 5.0)), float3(0.75, 0.78, 0.8), foam * 0.75);
 return normalize(float3(s, 1.0));
 )");
 	UMaterialExpressionCustom* Normal = G.Custom(TEXT("Water ripples"), Code, CMOT_Float3, {
@@ -638,6 +672,8 @@ return normalize(float3(s, 1.0));
 		{ TEXT("T"), G.Add<UMaterialExpressionTime>() },
 		{ TEXT("WaterN"), G.TexObject(WaterNormal) },
 		{ TEXT("SkyReflection"), G.Vector(TEXT("SkyReflection"), FLinearColor(0.25f, 0.38f, 0.6f)) },
+		{ TEXT("Waves"), G.Weather(TEXT("Waves")) },
+		{ TEXT("Whitecaps"), G.Weather(TEXT("Whitecaps")) },
 	}, { { TEXT("SkyRefl"), CMOT_Float3 } });
 	G.Data()->Normal.Connect(0, Normal);
 	// Through the surface colour (lit like foam would be), not Emissive: with Substrate, an emissive input on a
@@ -651,6 +687,303 @@ return normalize(float3(s, 1.0));
 	Out->ScatteringCoefficients.Connect(0, G.Vector(TEXT("Scattering"), FLinearColor(0.012f, 0.045f, 0.05f)));
 	Out->AbsorptionCoefficients.Connect(0, G.Vector(TEXT("Absorption"), FLinearColor(0.32f, 0.075f, 0.045f)));
 	Out->PhaseG.Connect(0, G.Scalar(TEXT("PhaseG"), 0.2f));
+	FinishMaterial(M, false);
+	return M;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Weather
+// ---------------------------------------------------------------------------------------------------------
+
+/**
+ * MPC_OW_Weather: what UOceanWeather tells the materials every frame. Existing parameters keep their ids (the
+ * materials refer to them by id).
+ */
+UMaterialParameterCollection* BuildWeatherCollection()
+{
+	UMaterialParameterCollection* C = CreateOrLoad<UMaterialParameterCollection>(FString(MaterialDir) / TEXT("MPC_OW_Weather"));
+	C->PreEditChange(nullptr);
+	auto Scalar = [C](const TCHAR* Name, float Default)
+	{
+		FCollectionScalarParameter* P = C->ScalarParameters.FindByPredicate([Name](const FCollectionScalarParameter& X) { return X.ParameterName == Name; });
+		if (!P)
+		{
+			P = &C->ScalarParameters.AddDefaulted_GetRef();
+			P->ParameterName = Name;
+			P->Id = FGuid::NewGuid();
+		}
+		P->DefaultValue = Default;
+	};
+	auto Vector = [C](const TCHAR* Name, const FLinearColor& Default)
+	{
+		FCollectionVectorParameter* P = C->VectorParameters.FindByPredicate([Name](const FCollectionVectorParameter& X) { return X.ParameterName == Name; });
+		if (!P)
+		{
+			P = &C->VectorParameters.AddDefaulted_GetRef();
+			P->ParameterName = Name;
+			P->Id = FGuid::NewGuid();
+		}
+		P->DefaultValue = Default;
+	};
+	// Wind: which way it blows (xy), how hard the plants sway (1 = a moderate breeze), the sway's clock, gusts 0..1.
+	Vector(TEXT("WindDir"), FLinearColor(0.94f, 0.33f, 0.f, 0.f));
+	Scalar(TEXT("WindAmp"), 1.f);
+	Scalar(TEXT("WindPhase"), 0.f);
+	Scalar(TEXT("Gust"), 0.f);
+	// The ground after rain (0..1), the sea's ripples (1 = as before) and whitecaps (0..1).
+	Scalar(TEXT("Wetness"), 0.f);
+	Scalar(TEXT("Waves"), 1.f);
+	Scalar(TEXT("Whitecaps"), 0.f);
+	// Clouds: share of the sky, drift (km), greyness, storm towers.
+	Scalar(TEXT("CloudCover"), 0.3f);
+	Vector(TEXT("CloudOffset"), FLinearColor(0.f, 0.f, 0.f, 0.f));
+	Scalar(TEXT("CloudDark"), 0.f);
+	Scalar(TEXT("CloudStorm"), 0.f);
+	// Rain round the camera: where the drops' pattern starts (box units, w = camera height), their velocity (cm/s,
+	// w = 0 rain, 1 snow, 2 sand), the box (cm), how many show, how bright they are.
+	Vector(TEXT("PrecipOrigin"), FLinearColor(0.f, 0.f, 0.f, 0.f));
+	Vector(TEXT("PrecipVel"), FLinearColor(0.f, 0.f, -950.f, 0.f));
+	Vector(TEXT("PrecipBox"), FLinearColor(3600.f, 3600.f, 2400.f, 0.f));
+	Scalar(TEXT("PrecipAmount"), 0.f);
+	Scalar(TEXT("PrecipLight"), 0.4f);
+	C->PostEditChange();
+	SaveAsset(C);
+	return C;
+}
+
+/** Where the clouds are, seen from above (linear, tiling, uncompressed so its even spread of values holds). */
+UTexture2D* BuildCloudCoverTexture()
+{
+	const int32 Size = 512;
+	TArray<FColor> Pixels;
+	ProcTextures::CloudCover(Size, Pixels);
+	UTexture2D* Tex = CreateOrLoad<UTexture2D>(FString(TextureDir) / TEXT("T_OW_CloudCover"));
+	Tex->PreEditChange(nullptr);
+	Tex->Source.Init(Size, Size, 1, 1, TSF_BGRA8, reinterpret_cast<const uint8*>(Pixels.GetData()));
+	Tex->SRGB = false;
+	Tex->CompressionSettings = TC_VectorDisplacementmap;
+	Tex->LODGroup = TEXTUREGROUP_World;
+	Tex->MipGenSettings = TMGS_FromTextureGroup;
+	Tex->PostEditChange();
+	SaveAsset(Tex);
+	return Tex;
+}
+
+/** The 3D noise the cloud shapes are carved from (128^3, linear, tiling). */
+UVolumeTexture* BuildCloudNoiseTexture()
+{
+	const int32 Size = 128;
+	TArray<FColor> Voxels;
+	ProcTextures::CloudNoise(Size, Voxels);
+	UVolumeTexture* Tex = CreateOrLoad<UVolumeTexture>(FString(TextureDir) / TEXT("VT_OW_CloudNoise"));
+	Tex->PreEditChange(nullptr);
+	Tex->UpdateSourceFromFunction([&Voxels, Size](int32 X, int32 Y, int32 Z, void* Out)
+	{
+		*static_cast<FColor*>(Out) = Voxels[(Z * Size + Y) * Size + X];
+	}, Size, Size, Size, TSF_BGRA8);
+	Tex->SRGB = false;
+	Tex->CompressionSettings = TC_VectorDisplacementmap;
+	Tex->MipGenSettings = TMGS_NoMipmaps;
+	Tex->PostEditChange();
+	SaveAsset(Tex);
+	return Tex;
+}
+
+/**
+ * The volumetric clouds: heaps of cumulus where the cloud map passes the weather's cover, carved from Perlin-Worley
+ * noise, drifting with the wind; a grey deck when the sky is overcast and towering dark clouds in a storm. The
+ * shapes live in a layer from 1.4 km up (UOceanWeather sets the layer).
+ */
+UMaterial* BuildCloudMaterial(UTexture2D* Cover, UVolumeTexture* Noise)
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_Clouds"));
+	M->MaterialDomain = MD_Volume;
+	M->BlendMode = BLEND_Additive;
+	M->SetShadingModel(MSM_DefaultLit);
+	FGraph G(M);
+	auto* Attr = G.Add<UMaterialExpressionCloudSampleAttribute>();
+	// The weather's values come as the material's own parameters (UOceanWeather sets them on its instance): the cloud
+	// pass does not see material parameter collections.
+	UMaterialExpression* CoverP = G.Scalar(TEXT("CloudCover"), 0.3f);
+	UMaterialExpression* OffsetP = G.Vector(TEXT("CloudOffset"), FLinearColor(0.f, 0.f, 0.f, 0.f));
+	UMaterialExpression* StormP = G.Scalar(TEXT("CloudStorm"), 0.f);
+	// Where clouds can be at all (cheap: the cloud map and the height profile). The renderer skips the full
+	// material wherever this is 0.
+	const TCHAR* Presence = TEXT(R"(
+float3 km = P * 0.00001;
+float2 w = km.xy - Offset.xy;
+float h = saturate(Alt);
+// (The big fields' values are spread evenly over 0..1, so the clouds cover about Cover of the sky; the smaller ones
+// only nudge them, which keeps that spread.)
+float field = saturate(Texture2DSampleLevel(CoverTex, CoverTexSampler, w / 41.0, 0).r + (Texture2DSampleLevel(CoverTex, CoverTexSampler, w / 11.3 + 0.31, 0).g - 0.5) * 0.3);
+float cov = saturate(Cover);
+float pres = smoothstep(1.0 - cov - 0.22, 1.0 - cov + 0.22, field);
+pres = max(pres, smoothstep(0.82, 1.0, cov));
+// Fair-weather clouds are low heaps; taller where the field is strong, towering in a storm. The density thins
+// towards each cloud's own top, which rounds the heaps off.
+float top = saturate(0.15 + 0.45 * pres + Storm * 0.4 * pres);
+float profile = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(top * 0.3, top, h));
+)");
+	UMaterialExpressionCustom* Conservative = G.Custom(TEXT("Where clouds can be"), FString(Presence) + TEXT("return pres * profile;"), CMOT_Float1, {
+		{ TEXT("P"), G.WorldPos() },
+		{ TEXT("Alt"), Attr, 2 },
+		{ TEXT("CoverTex"), G.TexObject(Cover) },
+		{ TEXT("Cover"), CoverP },
+		{ TEXT("Offset"), OffsetP },
+		{ TEXT("Storm"), StormP },
+	});
+	UMaterialExpressionCustom* Density = G.Custom(TEXT("Clouds"), FString(Presence) + TEXT(R"(
+Albedo = float3(0.0, 0.0, 0.0);
+if (pres * profile <= 0.001)
+{
+	return float3(0.0, 0.0, 0.0);
+}
+// Billows: Perlin-Worley noise shaped by the height profile, then cut off where the cover is thin (so the edges
+// and tops come out as round heaps), the thin parts frayed by finer Worley noise.
+float3 q = float3(w / 9.0, km.z / 4.0);
+float n = Texture3DSampleLevel(NoiseTex, NoiseTexSampler, q, 0).r;
+float d = saturate((n * profile - (1.0 - pres)) / max(pres, 0.05));
+float e = Texture3DSampleLevel(NoiseTex, NoiseTexSampler, float3(w / 2.3, km.z / 1.7) + float3(0.0, 0.0, Offset.x * 0.02), 0).g;
+d = saturate(d - (1.0 - e) * 0.35 * (1.0 - d));
+// White and soft in fair weather, greyer and thicker under a storm.
+float alb = lerp(0.98, 0.8, Dark) * lerp(1.0 - 0.2 * Dark, 1.0, h);
+Albedo = float3(alb, alb, alb);
+return d * Ext * lerp(1.0, 1.6, Dark) * float3(1.0, 1.0, 1.0);
+)"), CMOT_Float3, {
+		{ TEXT("P"), G.WorldPos() },
+		{ TEXT("Alt"), Attr, 2 },
+		{ TEXT("CoverTex"), G.TexObject(Cover) },
+		{ TEXT("NoiseTex"), G.TexObject(Noise) },
+		{ TEXT("Cover"), CoverP },
+		{ TEXT("Offset"), OffsetP },
+		{ TEXT("Storm"), StormP },
+		{ TEXT("Dark"), G.Scalar(TEXT("CloudDark"), 0.f) },
+		{ TEXT("Ext"), G.Scalar(TEXT("Extinction"), 0.02f) },
+	}, { { TEXT("Albedo"), CMOT_Float3 } });
+	G.Data()->SubsurfaceColor.Connect(0, Density); // a volume material's extinction (per metre)
+	G.Data()->BaseColor.Connect(1, Density);       // its albedo
+	auto* Out = G.Add<UMaterialExpressionVolumetricAdvancedMaterialOutput>(-200);
+	Out->ConservativeDensity.Connect(0, Conservative);
+	// Bright silver linings looking towards the sun, a softer glow looking away; light bouncing inside the clouds.
+	Out->ConstPhaseG = 0.6f;
+	Out->ConstPhaseG2 = -0.3f;
+	Out->ConstPhaseBlend = 0.5f;
+	Out->MultiScatteringApproximationOctaveCount = 2;
+	Out->ConstMultiScatteringContribution = 0.5f;
+	Out->ConstMultiScatteringOcclusion = 0.5f;
+	Out->ConstMultiScatteringEccentricity = 0.5f;
+	Out->bGrayScaleMaterial = true;
+	bool bNeedsRecompile = false;
+	UMaterialEditingLibrary::SetMaterialUsage(M, MATUSAGE_VolumetricCloud, bNeedsRecompile);
+	FinishMaterial(M, false);
+	return M;
+}
+
+/**
+ * Rain streaks, snowflakes and blown sand. The mesh (made at run time by UOceanWeather) is thousands of quads, each
+ * squashed to a point at its own spot in a 1 m box; this material wraps the spots round a box about the camera as
+ * they fall with the weather's velocity, and opens each quad out into a streak along its path (rain, sand) or a
+ * little flake facing the camera (snow).
+ */
+UMaterial* BuildPrecipMaterial()
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_Precip"));
+	M->BlendMode = BLEND_Translucent;
+	M->SetShadingModel(MSM_Unlit);
+	M->TwoSided = true;
+	M->bEnableResponsiveAA = true;
+	FGraph G(M);
+	auto* UV0 = G.Add<UMaterialExpressionTextureCoordinate>();
+	UV0->CoordinateIndex = 0;
+	auto* UV1 = G.Add<UMaterialExpressionTextureCoordinate>();
+	UV1->CoordinateIndex = 1;
+	UMaterialExpression* Vel = G.Weather(TEXT("PrecipVel"));
+	UMaterialExpression* Box = G.Weather(TEXT("PrecipBox"));
+	UMaterialExpressionCustom* Move = G.Custom(TEXT("Drops falling round the camera"), TEXT(R"(
+float kind = Vel.w;
+float3 B = max(Box.xyz, float3(1.0, 1.0, 1.0));
+float2 c = UV - 0.5;                      // this corner of the drop's quad
+float r = R.x;
+// The drop's own spot (0..1 in the box), carried along by the fall and wrapped round the camera.
+float3 s = LP / 100.0 + 0.5;
+float3 rel = frac(s + Origin.xyz + 0.5) - 0.5;
+float3 ctr = rel * B;                     // from the camera
+if (kind > 0.5 && kind < 1.5)
+{
+	// Snowflakes flutter as they fall.
+	ctr += float3(sin(T * (0.9 + r) + r * 40.0), cos(T * (0.7 + r * 0.8) + r * 23.0), 0.0) * 18.0;
+}
+float d = max(length(ctr), 1.0);
+float3 view = ctr / d;
+float3 pos;
+if (kind > 0.5 && kind < 1.5)
+{
+	float3 right = normalize(cross(view, float3(0.0, 0.0, 1.0)) + float3(1e-4, 0.0, 0.0));
+	float3 up = cross(right, view);
+	float size = max(1.8 + r * 1.6, d * 0.0024);
+	pos = ctr + (right * c.x + up * c.y) * size;
+}
+else
+{
+	float speed = max(length(Vel.xyz), 1.0);
+	float3 axis = Vel.xyz / speed;
+	float len = kind < 0.5 ? clamp(speed * 0.085, 40.0, 130.0) * (0.75 + 0.5 * r) : 22.0 + 20.0 * r;
+	float wid = max(kind < 0.5 ? 1.1 : 0.9, d * 0.003);
+	float3 side = cross(axis, view);
+	side /= max(length(side), 1e-3);
+	pos = ctr + axis * (c.y * len) + side * (c.x * wid);
+}
+// As many drops as the rain is heavy (the rest shrink to nothing), and none under the sea.
+float show = step(R.y, Amount) * step(-Origin.w, ctr.z);
+pos = lerp(ctr, pos, show);
+return pos - Rel;
+)"), CMOT_Float3, {
+		{ TEXT("UV"), UV0 },
+		{ TEXT("R"), UV1 },
+		{ TEXT("LP"), G.Add<UMaterialExpressionLocalPosition>() },
+		{ TEXT("Rel"), G.WorldPos(WPT_CameraRelativeNoOffsets) },
+		{ TEXT("T"), G.Add<UMaterialExpressionTime>() },
+		{ TEXT("Origin"), G.Weather(TEXT("PrecipOrigin")) },
+		{ TEXT("Vel"), Vel },
+		{ TEXT("Box"), Box },
+		{ TEXT("Amount"), G.Weather(TEXT("PrecipAmount")) },
+	});
+	UMaterialExpressionCustom* Look = G.Custom(TEXT("Streak, flake or grain"), TEXT(R"(
+float kind = Vel.w;
+float2 c = UV - 0.5;
+float a;
+if (kind > 0.5 && kind < 1.5)
+{
+	a = saturate(1.0 - length(c) * 2.0);
+	a = sqrt(a);
+}
+else
+{
+	a = saturate(1.0 - abs(c.x) * 1.6) * sin(saturate(c.y + 0.5) * 3.14159);
+}
+// Not right in front of the eye, fading out towards the sides of the box.
+float d = length(Rel);
+a *= saturate((d - 40.0) / 120.0);
+float3 B = max(Box.xyz, float3(1.0, 1.0, 1.0));
+float edge = max(abs(Rel.x) / B.x, abs(Rel.y) / B.y) * 2.0;
+a *= 1.0 - smoothstep(0.65, 1.0, edge);
+a *= 1.0 - smoothstep(0.7, 1.0, abs(Rel.z) / B.z * 2.0);
+float3 col = kind < 0.5 ? float3(0.85, 0.9, 0.98) : (kind < 1.5 ? float3(1.7, 1.75, 1.85) : float3(0.95, 0.74, 0.5));
+float op = kind < 0.5 ? 0.45 : (kind < 1.5 ? 0.9 : 0.4);
+Opacity = a * op;
+// The same brightness on screen whatever the eye has got used to: Light sets it (dim at night).
+return col * Light / max(Exposure, 1e-6);
+)"), CMOT_Float3, {
+		{ TEXT("UV"), UV0 },
+		{ TEXT("Rel"), G.WorldPos(WPT_CameraRelative) },
+		{ TEXT("Vel"), Vel },
+		{ TEXT("Box"), Box },
+		{ TEXT("Light"), G.Weather(TEXT("PrecipLight")) },
+		{ TEXT("Exposure"), G.Add<UMaterialExpressionEyeAdaptation>() },
+	}, { { TEXT("Opacity"), CMOT_Float1 } });
+	G.Data()->WorldPositionOffset.Connect(0, Move);
+	G.Data()->EmissiveColor.Connect(0, Look);
+	G.Data()->Opacity.Connect(1, Look);
 	FinishMaterial(M, false);
 	return M;
 }
@@ -856,11 +1189,17 @@ return normalize(lerp(float3(0.0, 0.0, 1.0), N, DetailStrength));
 
 	UMaterialExpressionCustom* Wind = G.Custom(TEXT("Wind and current sway, per-tree bend"), TEXT(R"(
 float ph = (P.x * 3.0 + P.y * 2.0) * 6.2831853;
-float t = T * Speed;
-float gust = sin(t * 0.37 + ph * 0.3) * 0.5 + 0.5;
-float sway = (sin(t + ph) * 0.55 + sin(t * 2.31 + ph * 1.7) * 0.2 + Lean) * (0.5 + gust);
-float flutter = sin(t * 6.7 + (P.x * 997.0 + P.y * 761.0 + P.z * 613.0) * 6.2831853) * Flutter;
-float3 dir = normalize(float3(1.0, 0.35, 0.0));
+// Above the sea the weather's wind: its direction, its strength (WindAmp 1 is a moderate breeze) and its gusts,
+// rolling across the land. Under the sea the plants keep the slow sway of the current.
+float under = saturate(-WZ / 100.0);
+float amp = lerp(WindAmp, 1.0, under);
+float t = lerp(Phase, T, under) * Speed;
+float roll = sin(t * 0.37 + ph * 0.3) * 0.5 + 0.5;
+float gust = lerp(saturate(roll * 0.45 + Gust * 0.75), roll, under);
+float sway = (sin(t + ph) * 0.55 + sin(t * 2.31 + ph * 1.7) * 0.2 + Lean * amp) * (0.5 + gust) * amp;
+float flutter = sin(t * 6.7 + (P.x * 997.0 + P.y * 761.0 + P.z * 613.0) * 6.2831853) * Flutter * min(amp, 2.0);
+float2 wd = lerp(WindDir.xy, float2(1.0, 0.35), under);
+float3 dir = normalize(float3(wd, 0.0) + float3(1e-4, 0.0, 0.0));
 float3 side = float3(-dir.y, dir.x, 0.0);
 // Each tree grows with its own gentle bend: more the higher up, in a direction of its own.
 float h = max(LP.z, 0.0) / 1000.0;
@@ -887,6 +1226,11 @@ return offset * (1.0 - shrink) - LZ * shrink;
 		{ TEXT("Lean"), G.Scalar(TEXT("WindLean"), 0.3f) },
 		{ TEXT("Flutter"), G.Scalar(TEXT("Flutter"), 0.12f) },
 		{ TEXT("Bend"), G.Scalar(TEXT("Bend"), 0.f) },
+		{ TEXT("WZ"), G.WorldPos(WPT_ExcludeAllShaderOffsets) },
+		{ TEXT("WindDir"), G.Weather(TEXT("WindDir")) },
+		{ TEXT("WindAmp"), G.Weather(TEXT("WindAmp")) },
+		{ TEXT("Phase"), G.Weather(TEXT("WindPhase")) },
+		{ TEXT("Gust"), G.Weather(TEXT("Gust")) },
 	});
 	G.Data()->BaseColor.Connect(0, Surface);
 	G.Data()->SubsurfaceColor.Connect(1, Surface);
@@ -1293,9 +1637,49 @@ void EnsureInstancedUsage(UStaticMesh* Mesh)
 
 } // namespace
 
+bool BuildWeather()
+{
+	// The collection, the clouds and the rain, and the materials that read the weather, built over the ones there
+	// are (their instances and the level keep pointing at them). The level's clouds get the new material at play.
+	GWeather = BuildWeatherCollection();
+	BuildCloudMaterial(BuildCloudCoverTexture(), BuildCloudNoiseTexture());
+	BuildPrecipMaterial();
+	auto Tex = [](const FString& Name) { return LoadAsset<UTexture2D>(*(FString(TextureDir) / Name + TEXT(".") + Name)); };
+	TArray<UTexture2D*> SandTex, GrassTex, SoilTex;
+	for (int32 i = 0; i < ProcTextures::NumSand; ++i)
+	{
+		SandTex.Add(Tex(FString::Printf(TEXT("T_OW_Sand_%s"), ProcTextures::SandName(i))));
+	}
+	for (int32 i = 0; i < ProcTextures::NumGrass; ++i)
+	{
+		GrassTex.Add(Tex(FString::Printf(TEXT("T_OW_Grass_%s"), ProcTextures::GrassName(i))));
+	}
+	for (int32 i = 0; i < ProcTextures::NumSoil; ++i)
+	{
+		SoilTex.Add(Tex(FString::Printf(TEXT("T_OW_Soil_%s"), ProcTextures::SoilName(i))));
+	}
+	UTexture2D* WaterNormal = Tex(TEXT("T_OW_WaterNormal"));
+	UTexture2D* NeutralDetail = Tex(TEXT("T_OW_DetailNeutral"));
+	UTexture2D* FlatNormal = Tex(TEXT("T_OW_FlatNormal"));
+	if (SandTex.Contains(nullptr) || GrassTex.Contains(nullptr) || SoilTex.Contains(nullptr) || !WaterNormal || !NeutralDetail || !FlatNormal)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Weather build: some textures are missing (run -Build once first)"));
+		return false;
+	}
+	BuildTerrainMaterial(SandTex, GrassTex, SoilTex);
+	BuildWaterMaterial(WaterNormal);
+	BuildVegetationMaterial(NeutralDetail, FlatNormal);
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	return true;
+}
+
 bool BuildAll()
 {
 	const double T0 = FPlatformTime::Seconds();
+	GWeather = BuildWeatherCollection();
 
 	// --- Textures and materials ---
 	UTexture2D* WaterNormal = BuildWaterNormalTexture();
@@ -1325,6 +1709,8 @@ bool BuildAll()
 	UMaterial* WaterUnderside = BuildWaterUndersideMaterial(WaterNormal);
 	UMaterial* Underwater = BuildUnderwaterMaterial();
 	UMaterial* Stars = BuildStarMaterial();
+	UMaterial* Clouds = BuildCloudMaterial(BuildCloudCoverTexture(), BuildCloudNoiseTexture());
+	BuildPrecipMaterial();
 	// Bark and leaf-vein detail textures, and neutral ones for everything else on the plant material.
 	TArray<UTexture2D*> BarkTex, BarkNrm, VeinTex, VeinNrm;
 	UTexture2D* NeutralDetail = nullptr;
@@ -1865,8 +2251,17 @@ bool BuildAll()
 		F->SetFogHeightFalloff(0.06f);
 		F->SetStartDistance(3000.f);
 	}
-	AVolumetricCloud* Clouds = World->SpawnActor<AVolumetricCloud>(FVector::ZeroVector, FRotator::ZeroRotator, Params);
-	Clouds->SetActorLabel(TEXT("Clouds"));
+	AVolumetricCloud* CloudActor = World->SpawnActor<AVolumetricCloud>(FVector::ZeroVector, FRotator::ZeroRotator, Params);
+	CloudActor->SetActorLabel(TEXT("Clouds"));
+	if (UVolumetricCloudComponent* CC = CloudActor->FindComponentByClass<UVolumetricCloudComponent>())
+	{
+		// Our clouds (the weather sets their cover while playing): low enough for the mountains to reach into.
+		// Movable, or the weather could not change them while playing.
+		CC->SetMobility(EComponentMobility::Movable);
+		CC->SetMaterial(Clouds);
+		CC->SetLayerBottomAltitude(1.4f);
+		CC->SetLayerHeight(6.f);
+	}
 	APostProcessVolume* PP = World->SpawnActor<APostProcessVolume>(FVector::ZeroVector, FRotator::ZeroRotator, Params);
 	PP->SetActorLabel(TEXT("GlobalPostProcess"));
 	PP->bUnbound = true;

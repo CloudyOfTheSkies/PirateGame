@@ -71,6 +71,17 @@ public:
 	/** Moves time on by DeltaSeconds and lights the sky for it (the camera is where the star dome goes). */
 	void Update(const FVector& CameraLocation, float DeltaSeconds);
 
+	/**
+	 * The weather's say: how much of the sunshine gets through the clouds, and of the moon and the stars (0..1 each),
+	 * and how many stops darker the exposure is held under a grey sky (the eye adaptation would brighten it back).
+	 */
+	void SetWeatherShade(float SunScale, float NightSkyScale, float ExposureStops)
+	{
+		WeatherSun = SunScale;
+		WeatherNight = NightSkyScale;
+		WeatherStops = ExposureStops;
+	}
+
 	virtual void BeginPlay() override;
 
 private:
@@ -90,6 +101,9 @@ private:
 	FVector EastDir = FVector(0.0, -1.0, 0.0);
 	double CosLat = 0.7, SinLat = 0.7;
 	float SunIntensity = 10.f;
+	float WeatherSun = 1.f;
+	float WeatherNight = 1.f;
+	float WeatherStops = 0.f;
 	FLinearColor FogColor = FLinearColor::White;
 	FLinearColor FogDirectionalColor = FLinearColor::White;
 

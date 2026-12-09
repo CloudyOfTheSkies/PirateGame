@@ -21,7 +21,8 @@ enum class EOceanMenuPage : uint8
 
 /**
  * The ocean world's game menu (built in code, no widget Blueprint needed), drawn in the pirate pixel-art style of
- * OceanPixelUI: a wooden frame with gold corners round a parchment, plank buttons and a pixel font.
+ * OceanPixelUI: a wooden frame with gold corners round a parchment filling most of the screen, big plank buttons on
+ * the left and boards on the right with the voyage so far (world, time of day, time played, waypoints) and the keys.
  *  - Esc while playing opens the Games screen: New Game, Play Another Game, Esc.
  *  - Esc (the key or the button) there opens the Main menu: Quit, Games. Games goes back to the Games screen.
  *  - M (or "Back to the game") closes the menu from any screen.
@@ -59,13 +60,23 @@ protected:
 private:
 	/** A screen: the title between two skulls, its name under it, a rope, then whatever the screen holds. */
 	TSharedRef<SVerticalBox> MakePage(const FString& Title, const FString& Subtitle);
+	/** The board on the Games screen: world, time of day, time played and waypoints, then the keys. */
+	TSharedRef<SWidget> MakeVoyageBoard();
+	/** The board on the Main menu: how to play. */
+	TSharedRef<SWidget> MakeControlsBoard();
+	/** Fills in the voyage board (when the menu opens). */
+	void RefreshVoyage();
 	void FillOtherGames();
 	void SetStatus(const FString& Text);
+	bool IsNightNow() const;
 
 	TWeakObjectPtr<AProceduralOceanWorld> OceanWorld;
 
 	TSharedPtr<SWidgetSwitcher> Switcher;
 	TSharedPtr<SPixelText> SeedText;
+	TSharedPtr<SPixelText> TimeText;
+	TSharedPtr<SPixelText> PlayedText;
+	TSharedPtr<SPixelText> WaypointsText;
 	TSharedPtr<SPixelText> StatusText;
 	TSharedPtr<SScrollBox> OtherList;
 

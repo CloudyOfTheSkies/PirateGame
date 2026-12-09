@@ -6,6 +6,7 @@
 #include "ProcTextures.h"
 #include "ProcWorldGenerator.h"
 #include "ProceduralOceanWorld.h"
+#include "ProcPirate.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Misc/PackageName.h"
@@ -62,6 +63,18 @@
 #include "Components/VolumetricCloudComponent.h"
 #include "Engine/PostProcessVolume.h"
 #include "Editor/UnrealEdTypes.h"
+
+#include "Engine/SkeletalMesh.h"
+#include "Animation/Skeleton.h"
+#include "Animation/AnimSequence.h"
+#include "PhysicsEngine/PhysicsAsset.h"
+#include "SkeletalMeshAttributes.h"
+#include "Rendering/SkeletalMeshModel.h"
+#include "Rendering/SkeletalMeshLODModel.h"
+#include "StaticToSkeletalMeshConverter.h"
+#include "BoneWeights.h"
+#include "AnimPose.h"
+#include "HAL/FileManager.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogOceanWorldBuild, Log, All);
 
@@ -420,25 +433,25 @@ float wD = smoothstep(0.3, 0.85, dry) * rest;
 rest -= wD;
 float wC = saturate(hills * 0.5 + smoothstep(0.6, 0.85, mv) * 0.35) * rest;
 float wL = max(rest - wC, 0.0);
-// Close round the viewer the 3D lawn stands on this ground (it grows wherever these grasses show), so under it the
-// ground is soil rather than painted grass: wet mud under green grass, dry earth under dry grass, gritty soil up high.
-// Out where the lawn sinks away into the ground the grass textures take over again.
+// Close round the viewer the 3D lawn stands on this ground (it grows wherever these grasses show). Under it is the
+// shaded bottom of the grass, with patches of bare earth here and there (mud under green grass, dry earth under dry
+// grass, gritty soil up high). Out where the lawn sinks away into the ground the grass textures take over again.
 float lawn = 1.0 - smoothstep(2600.0, 4200.0, dist);
 float grassW = wL + wD + wA + wC;
 float soilDry = saturate((wD + wA * 0.7) / max(grassW, 0.001));
 float3 grass = float3(0.0, 0.0, 0.0);
-[branch] if (lawn < 0.999)
-{
-	[branch] if (wL > 0.01) grass += TEX2(G0) * wL;
-	[branch] if (wD > 0.01) grass += TEX2(G1) * wD;
-	[branch] if (wA > 0.01) grass += TEX2(G3) * wA;
-	[branch] if (wC > 0.01) grass += TEX2(G4) * wC;
-}
+[branch] if (wL > 0.01) grass += TEX2(G0) * wL;
+[branch] if (wD > 0.01) grass += TEX2(G1) * wD;
+[branch] if (wA > 0.01) grass += TEX2(G3) * wA;
+[branch] if (wC > 0.01) grass += TEX2(G4) * wC;
+float patchN = dot(Texture2DSampleGrad(Macro, MacroSampler, B.xy, dBx.xy, dBy.xy).rgb, float3(0.333, 0.333, 0.334));
+float bare = smoothstep(0.58, 0.7, patchN + (mv - 0.5) * 0.3) * lawn;
 [branch] if (lawn > 0.001 && grassW > 0.01)
 {
 	float3 soil = lerp(TEX2(M0), TEX2(M1), soilDry);
 	soil = lerp(soil, dot(soil, lum) * float3(1.0, 0.97, 0.92) * 1.15, alpine * 0.6);
-	grass = lerp(grass, soil * grassW, lawn);
+	float3 grassBase = grass * 0.6;
+	grass = lerp(grass, lerp(grassBase, soil * grassW, bare / max(lawn, 0.001)), lawn);
 }
 float3 meadow = grass;
 [branch] if (wF > 0.01) meadow += TEX2(G2) * wF;
@@ -481,7 +494,7 @@ col = lerp(col, snow, snowC);
 // Up close, rock and the soil under the lawn get the bumps of the cliff texture's normal map (triplanar, added to
 // the surface normal in each projection's plane).
 float3 nOut = n;
-float bumps = (rockW + lawn * grassW * (1.0 - sandW) * 0.6) * (1.0 - snowC * 0.8) * (1.0 - saturate((dist - 6000.0) / 6000.0)) * (1.0 - under);
+float bumps = (rockW + bare * grassW * (1.0 - sandW) * 0.6) * (1.0 - snowC * 0.8) * (1.0 - saturate((dist - 6000.0) / 6000.0)) * (1.0 - under);
 [branch] if (bumps > 0.01)
 {
 	float2 bx = Texture2DSampleGrad(RockN, RockNSampler, B.yz, dBx.yz, dBy.yz).xy * 2.0 - 1.0;
@@ -520,7 +533,7 @@ if (depthM > 0.0 && depthM < 40.0 && dist < 6000.0)
 col *= exp(-depthM * float3(0.06, 0.022, 0.014));
 
 float rough = lerp(0.9, 0.95, treeCover);
-rough = lerp(rough, lerp(0.55, 0.92, soilDry), lawn * grassW); // damp mud has a little sheen
+rough = lerp(rough, 0.88, lawn * grassW); // matt earth and grass (a wet sheen made it look like a swamp)
 rough = lerp(rough, lerp(0.92, 0.45, wet), sandW);
 rough = lerp(rough, 0.32, quick);
 rough = lerp(rough, 0.78, rockW);
@@ -702,6 +715,67 @@ return lerp(Scene.rgb * absorb, fogCol, fog);
 		{ TEXT("CameraDepth"), G.Scalar(TEXT("CameraDepth"), 0.f) },
 		{ TEXT("Density"), G.Scalar(TEXT("Density"), 0.045f) },
 		{ TEXT("Brightness"), G.Scalar(TEXT("Brightness"), 1.f) },
+		{ TEXT("Exposure"), G.Add<UMaterialExpressionEyeAdaptation>() },
+	});
+	G.Data()->EmissiveColor.Connect(0, C);
+	FinishMaterial(M, false);
+	return M;
+}
+
+/**
+ * The night sky's stars, on a huge dome kept round the camera (see UOceanSkyCycle): a few bright stars and many faint
+ * ones, tinted blue-white to orange, twinkling a little, turning round the pole with the time of day. Added to the sky
+ * by the amount the Night parameter says (0 by day).
+ */
+UMaterial* BuildStarMaterial()
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_Stars"));
+	M->SetShadingModel(MSM_Unlit);
+	M->BlendMode = BLEND_Additive;
+	M->TwoSided = true;
+	FGraph G(M);
+	const FString Code = TEXT(R"(
+float3 d = -normalize(V);
+// Turn the sky round the pole (Rodrigues' rotation).
+float3 ax = normalize(Axis.xyz);
+float c = cos(Angle), s = sin(Angle);
+d = d * c + cross(ax, d) * s + ax * dot(ax, d) * (1.0 - c);
+float3 col = float3(0.0, 0.0, 0.0);
+[unroll] for (int layer = 0; layer < 3; layer++)
+{
+	float scale = layer == 0 ? 60.0 : (layer == 1 ? 140.0 : 320.0);
+	float keep = layer == 0 ? 0.08 : (layer == 1 ? 0.12 : 0.18);
+	float3 p = d * scale + layer * 17.31;
+	float3 cell = floor(p);
+	float3 f = p - cell;
+	float h = frac(sin(dot(cell, float3(127.1, 311.7, 74.7))) * 43758.5453);
+	if (h < keep)
+	{
+		float3 jit = frac(sin(cell * float3(12.9898, 78.233, 37.719) + h * 91.7) * 43758.5453) * 0.6 + 0.2;
+		float pix = max(length(fwidth(p)), 1e-4);
+		float r = max(pix * 0.9, 0.035);
+		float b = saturate(1.0 - length(f - jit) / r);
+		b = b * b * (0.035 * 0.035) / (r * r);                  // the same light however small it is drawn
+		float mag = layer == 0 ? 5.0 : (layer == 1 ? 1.8 : 0.7);
+		float tw = 0.75 + 0.25 * sin(T * (2.0 + h * 9.0) + h * 40.0);
+		float t = frac(h * 37.0);
+		float3 tint = t < 0.25 ? float3(0.75, 0.85, 1.0) : (t > 0.85 ? float3(1.0, 0.78, 0.55) : float3(1.0, 0.97, 0.92));
+		col += tint * b * mag * tw;
+	}
+}
+// A faint glow of the many stars too dim to see one by one, in a broad band across the sky.
+float band = exp(-pow(dot(d, normalize(float3(0.3, -0.5, 0.81))) / 0.22, 2.0));
+col += float3(0.10, 0.11, 0.15) * band * 0.25;
+// Stars fade into the haze towards the horizon.
+col *= smoothstep(-0.02, 0.25, -normalize(V).z);
+return col * Night / max(Exposure, 1e-6) * 0.12;
+)");
+	UMaterialExpressionCustom* C = G.Custom(TEXT("Stars"), Code, CMOT_Float3, {
+		{ TEXT("V"), G.Add<UMaterialExpressionCameraVectorWS>() },
+		{ TEXT("T"), G.Add<UMaterialExpressionTime>() },
+		{ TEXT("Night"), G.Scalar(TEXT("Night"), 0.f) },
+		{ TEXT("Angle"), G.Scalar(TEXT("Angle"), 0.f) },
+		{ TEXT("Axis"), G.Vector(TEXT("Axis"), FLinearColor(0.f, 0.f, 1.f)) },
 		{ TEXT("Exposure"), G.Add<UMaterialExpressionEyeAdaptation>() },
 	});
 	G.Data()->EmissiveColor.Connect(0, C);
@@ -1248,6 +1322,7 @@ bool BuildAll()
 	UMaterial* Water = BuildWaterMaterial(WaterNormal);
 	UMaterial* WaterUnderside = BuildWaterUndersideMaterial(WaterNormal);
 	UMaterial* Underwater = BuildUnderwaterMaterial();
+	UMaterial* Stars = BuildStarMaterial();
 	// Bark and leaf-vein detail textures, and neutral ones for everything else on the plant material.
 	TArray<UTexture2D*> BarkTex, BarkNrm, VeinTex, VeinNrm;
 	UTexture2D* NeutralDetail = nullptr;
@@ -1489,13 +1564,14 @@ bool BuildAll()
 			T.WidthVar = 0.15f; // no two trees the same shape: some wider, some narrower
 			return T;
 		};
+		// Forests are thick woods (about one tree every 7 m); elsewhere the trees are as spread out as before.
 		S = TreeSpec();
-		S.Density = 0.75f; S.MinH = 1.5f; S.MaxH = 700.f; S.VariantsPerCell = 8;
-		S.Biomes = Biomes(0, 0, 1.f, 0.06f, 0, 0.15f, 0, 0.35f);
+		S.Density = 1.35f; S.MinH = 1.5f; S.MaxH = 700.f; S.VariantsPerCell = 8;
+		S.Biomes = Biomes(0, 0, 1.f, 0.033f, 0, 0.083f, 0, 0.19f);
 		AddFoliage(Foliage, TEXT("Broadleaf trees"), TreesOf({ EProcTreeSpecies::Oak, EProcTreeSpecies::Maple, EProcTreeSpecies::Birch, EProcTreeSpecies::Beech, EProcTreeSpecies::Sapling }), S);
 		S = TreeSpec();
 		S.Density = 0.8f; S.MinH = 200.f; S.MaxH = 1450.f; S.Slope = 36.f; S.VariantsPerCell = 6;
-		S.Biomes = Biomes(0, 0, 0.6f, 0, 0, 1.f, 0, 0.12f);
+		S.Biomes = Biomes(0, 0, 1.f, 0, 0, 1.f, 0, 0.12f);
 		AddFoliage(Foliage, TEXT("Conifers"), TreesOf({ EProcTreeSpecies::Pine, EProcTreeSpecies::Spruce }), S);
 		S = TreeSpec();
 		S.Density = 0.5f; S.MinH = 1200.f; S.MaxH = 1700.f; S.Slope = 36.f; S.ScaleMin = 0.6f; S.ScaleMax = 1.1f;
@@ -1613,7 +1689,7 @@ bool BuildAll()
 		// matching the texture under it (lush, dry, alpine or clover). The ground under it is mud (see the terrain
 		// material), so it is thick enough to hide most of it. The clumps below carry the grass on further out.
 		S = FFoliageSpec();
-		S.Density = 200.f; S.ViewM = 45.f; S.CellM = 24.f; S.MinH = 0.3f; S.MaxH = 2600.f; S.Slope = 42.f;
+		S.Density = 260.f; S.ViewM = 45.f; S.CellM = 24.f; S.MinH = 0.3f; S.MaxH = 2600.f; S.Slope = 42.f;
 		S.ScaleMin = 0.8f; S.ScaleMax = 1.25f; S.Align = 0.9f; S.Tilt = 4.f; S.Sink = 0.02f; S.bShadow = false;
 		S.Ground = EProcGroundRule::Meadow; S.bMatchGrass = true;
 		AddFoliage(Foliage, TEXT("Lawn"), Turfs, S);
@@ -1748,6 +1824,7 @@ bool BuildAll()
 	Ocean->WaterMaterial = Water;
 	Ocean->WaterUndersideMaterial = WaterUnderside;
 	Ocean->UnderwaterMaterial = Underwater;
+	Ocean->StarMaterial = Stars;
 	Ocean->CaveMaterial = Cave;
 	Ocean->CaveGlowPlant = GlowPlant;
 	Ocean->Foliage = Foliage;
@@ -1819,7 +1896,7 @@ bool BuildAll()
 	{
 		GShaderCompilingManager->FinishAllCompilation();
 	}
-	for (UMaterial* M : { Terrain, Water, WaterUnderside, Underwater, Veg, Glow, Rock, Cave, WoodMat })
+	for (UMaterial* M : { Terrain, Water, WaterUnderside, Underwater, Stars, Veg, Glow, Rock, Cave, WoodMat })
 	{
 		if (const FMaterialResource* Res = M->GetMaterialResource(GMaxRHIShaderPlatform))
 		{
@@ -1829,8 +1906,285 @@ bool BuildAll()
 			}
 		}
 	}
+	// The pirate (its own step, so -run=OceanWorld -Pirate can rebuild just him).
+	BuildPirate(FString(), true);
 	UE_LOG(LogOceanWorldBuild, Display, TEXT("Ocean world assets built in %.1fs"), FPlatformTime::Seconds() - T0);
 	return bSaved;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The pirate
+// ---------------------------------------------------------------------------------------------------------
+
+namespace
+{
+const TCHAR* PiratePackage = TEXT("/Game/OceanWorld/Characters/SKM_OW_Pirate");
+
+/** Colour from the vertex colours; the alpha is a material code (below half: roughness, from half: metal). */
+UMaterial* BuildPirateMaterial()
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_Pirate"));
+	FGraph G(M);
+	auto* VC = G.Add<UMaterialExpressionVertexColor>();
+	UMaterialExpressionCustom* C = G.Custom(TEXT("PirateSurface"), TEXT(R"(
+float3 c = pow(saturate(VC), 2.2);
+float metal = A >= 0.5 ? 1.0 : 0.0;
+Roughness = saturate(metal > 0.5 ? (A - 0.5) * 2.0 : A * 2.0);
+Metallic = metal;
+return c;
+)"), CMOT_Float3, {
+		{ TEXT("VC"), VC, 0 },
+		{ TEXT("A"), VC, 4 },
+	}, { { TEXT("Roughness"), CMOT_Float1 }, { TEXT("Metallic"), CMOT_Float1 } });
+	G.Data()->BaseColor.Connect(0, C);
+	G.Data()->Roughness.Connect(1, C);
+	G.Data()->Metallic.Connect(2, C);
+	bool bNeedsRecompile = false;
+	UMaterialEditingLibrary::SetMaterialUsage(M, MATUSAGE_SkeletalMesh, bNeedsRecompile);
+	FinishMaterial(M, false);
+	return M;
+}
+
+/** The pirate's skinned mesh, made (or remade in place, so references stay valid) from the generated geometry. */
+USkeletalMesh* MakePirateMesh(const ProcPirate::FMesh& Mesh, const FReferenceSkeleton& Ref, USkeleton* Skeleton, UPhysicsAsset* Physics, UMaterialInterface* Material)
+{
+	const FString AssetName = FPackageName::GetLongPackageAssetName(PiratePackage);
+	UPackage* Package = CreatePackage(PiratePackage);
+	Package->FullyLoad();
+	USkeletalMesh* SKM = LoadObject<USkeletalMesh>(Package, *AssetName, nullptr, LOAD_NoWarn | LOAD_Quiet);
+	if (SKM)
+	{
+		// Empty it the way the modeling tools do before they rebuild a skeletal mesh.
+		SKM->PreEditChange(nullptr);
+		if (!SKM->GetMorphTargets().IsEmpty())
+		{
+			SKM->UnregisterAllMorphTarget();
+		}
+		FSkeletalMeshModel* Imported = SKM->GetImportedModel();
+		Imported->EmptyOriginalReductionSourceMeshData();
+		Imported->LODModels.Empty();
+		Imported->InlineReductionCacheDatas.Empty();
+		SKM->SetNumSourceModels(0);
+		SKM->GetMaterials().Empty();
+		SKM->GetRefSkeleton().Empty();
+		SKM->SetSkeleton(nullptr);
+		SKM->SetPhysicsAsset(nullptr);
+		SKM->ReleaseResources();
+		SKM->InvalidateDeriveDataCacheGUID();
+		SKM->ClearFlags(RF_Transient);
+		SKM->SetFlags(RF_Public | RF_Standalone);
+	}
+	else
+	{
+		SKM = NewObject<USkeletalMesh>(Package, FName(*AssetName), RF_Public | RF_Standalone);
+		FAssetRegistryModule::AssetCreated(SKM);
+	}
+
+	FMeshDescription MD;
+	FSkeletalMeshAttributes Attr(MD);
+	Attr.Register();
+	{
+		FSkeletalMeshAttributes::FBoneArray& Bones = Attr.Bones();
+		Bones.Reset(Ref.GetRawBoneNum());
+		FSkeletalMeshAttributes::FBoneNameAttributesRef BoneNames = Attr.GetBoneNames();
+		FSkeletalMeshAttributes::FBoneParentIndexAttributesRef BoneParents = Attr.GetBoneParentIndices();
+		FSkeletalMeshAttributes::FBonePoseAttributesRef BonePoses = Attr.GetBonePoses();
+		for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+		{
+			const FBoneID Bone = Attr.CreateBone();
+			BoneNames.Set(Bone, Ref.GetRawRefBoneInfo()[b].Name);
+			BoneParents.Set(Bone, Ref.GetRawRefBoneInfo()[b].ParentIndex);
+			BonePoses.Set(Bone, Ref.GetRawRefBonePose()[b]);
+		}
+	}
+	TVertexAttributesRef<FVector3f> Positions = Attr.GetVertexPositions();
+	TVertexInstanceAttributesRef<FVector3f> Normals = Attr.GetVertexInstanceNormals();
+	TVertexInstanceAttributesRef<FVector2f> UVs = Attr.GetVertexInstanceUVs();
+	TVertexInstanceAttributesRef<FVector4f> Colors = Attr.GetVertexInstanceColors();
+	UVs.SetNumChannels(1);
+	FSkinWeightsVertexAttributesRef Skin = Attr.GetVertexSkinWeights();
+	const FName Slot(TEXT("Pirate"));
+	const FPolygonGroupID Group = MD.CreatePolygonGroup();
+	Attr.GetPolygonGroupMaterialSlotNames()[Group] = Slot;
+
+	const int32 NV = Mesh.NumVertices();
+	MD.ReserveNewVertices(NV);
+	MD.ReserveNewVertexInstances(NV);
+	MD.ReserveNewTriangles(Mesh.NumTriangles());
+	TArray<FVertexInstanceID> Instances;
+	Instances.SetNum(NV);
+	FBox Bounds(ForceInit);
+	for (int32 v = 0; v < NV; ++v)
+	{
+		const FVertexID V = MD.CreateVertex();
+		const FVector3f& P = Mesh.Positions[v];
+		Positions[V] = P;
+		Bounds += FVector(P);
+		const FVertexInstanceID I = MD.CreateVertexInstance(V);
+		Normals[I] = Mesh.Normals[v];
+		// A simple projection, only so the tangents have something to work from.
+		UVs.Set(I, 0, FVector2f((P.X + P.Y) * 0.01f, -P.Z * 0.01f));
+		// Unlike the static mesh build, the skeletal mesh build keeps these values as they are (no sRGB encoding),
+		// so pass the sRGB bytes themselves; the material decodes them.
+		Colors[I] = FVector4f(Mesh.Colors[v].ReinterpretAsLinear());
+		Instances[v] = I;
+		TArray<UE::AnimationCore::FBoneWeight, TInlineAllocator<ProcPirate::FMesh::MaxInfluences>> Weights;
+		for (int32 k = 0; k < ProcPirate::FMesh::MaxInfluences; ++k)
+		{
+			const int32 Bone = Mesh.Bones[v * ProcPirate::FMesh::MaxInfluences + k];
+			const float W = Mesh.Weights[v * ProcPirate::FMesh::MaxInfluences + k];
+			if (Bone != INDEX_NONE && W > 0.f)
+			{
+				Weights.Add(UE::AnimationCore::FBoneWeight(FBoneIndexType(Bone), W));
+			}
+		}
+		Skin.Set(V, MakeArrayView(Weights.GetData(), Weights.Num()));
+	}
+	for (int32 t = 0; t + 2 < Mesh.Indices.Num(); t += 3)
+	{
+		const FVertexInstanceID Tri[3] = { Instances[Mesh.Indices[t]], Instances[Mesh.Indices[t + 1]], Instances[Mesh.Indices[t + 2]] };
+		MD.CreateTriangle(Group, MakeArrayView(Tri, 3));
+	}
+
+	TArray<FSkeletalMaterial> Materials;
+	Materials.Add(FSkeletalMaterial(Material, Slot, Slot));
+	SKM->SetHasVertexColors(true);
+	SKM->SetVertexColorGuid(FGuid::NewGuid());
+	SKM->SetImportedBounds(FBoxSphereBounds(Bounds));
+	FStaticToSkeletalMeshConverter::FInitializationParams Params;
+	Params.Materials = Materials;
+	Params.bRecomputeNormals = false;
+	Params.bRecomputeTangents = true;
+	const FMeshDescription* Descriptions[1] = { &MD };
+	if (!FStaticToSkeletalMeshConverter::InitializeSkeletalMeshFromMeshDescriptions(SKM, MakeArrayView(Descriptions, 1), Ref, Params))
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Could not build the pirate's skeletal mesh"));
+		return nullptr;
+	}
+	SKM->SetSkeleton(Skeleton);
+	SKM->SetPhysicsAsset(Physics);
+	if (!SKM->GetHasVertexColors())
+	{
+		SKM->SetHasVertexColors(true);
+		SKM->PostEditChange();
+	}
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Skeletal mesh %s: %d vertices, %d triangles, bounds %s, vertex colours %d"), PiratePackage, NV, Mesh.NumTriangles(),
+		*SKM->GetBounds().GetBox().GetSize().ToString(), SKM->GetHasVertexColors() ? 1 : 0);
+	SaveAsset(SKM);
+	return SKM;
+}
+
+/** Component-space bone transforms of a frame of an animation. */
+bool SamplePose(const TCHAR* AnimPath, float Fraction, USkeletalMesh* Mesh, const FReferenceSkeleton& Ref, ProcPirate::FPreviewPose& Out)
+{
+	UAnimSequence* Anim = LoadObject<UAnimSequence>(nullptr, AnimPath);
+	if (!Anim)
+	{
+		UE_LOG(LogOceanWorldBuild, Warning, TEXT("Missing animation %s"), AnimPath);
+		return false;
+	}
+	FAnimPoseEvaluationOptions Options;
+	Options.OptionalSkeletalMesh = Mesh;
+	FAnimPose Pose;
+	const int32 Frame = FMath::Clamp(FMath::RoundToInt(Fraction * (Anim->GetNumberOfSampledKeys() - 1)), 0, Anim->GetNumberOfSampledKeys() - 1);
+	UAnimPoseExtensions::GetAnimPoseAtFrame(Anim, Frame, Options, Pose);
+	Out.Name = FString::Printf(TEXT("%s@%d"), *Anim->GetName(), Frame);
+	Out.Bones.SetNum(Ref.GetNum());
+	for (int32 b = 0; b < Ref.GetNum(); ++b)
+	{
+		Out.Bones[b] = UAnimPoseExtensions::GetBonePose(Pose, Ref.GetBoneName(b), EAnimPoseSpaces::World);
+	}
+	return true;
+}
+} // namespace
+
+bool BuildPirate(const FString& PreviewDir, bool bSave)
+{
+	const double T0 = FPlatformTime::Seconds();
+	USkeletalMesh* Manny = LoadAsset<USkeletalMesh>(TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
+	USkeleton* Skeleton = LoadAsset<USkeleton>(TEXT("/Game/Characters/Mannequins/Meshes/SK_Mannequin.SK_Mannequin"));
+	UPhysicsAsset* Physics = LoadAsset<UPhysicsAsset>(TEXT("/Game/Characters/Mannequins/Rigs/PA_Mannequin.PA_Mannequin"));
+	if (!Manny || !Skeleton)
+	{
+		return false;
+	}
+	const FReferenceSkeleton& Ref = Manny->GetRefSkeleton();
+	if (!PreviewDir.IsEmpty())
+	{
+		// The bones of the reference pose, for working out proportions.
+		TArray<FTransform> Comp;
+		Comp.SetNum(Ref.GetNum());
+		for (int32 b = 0; b < Ref.GetNum(); ++b)
+		{
+			const int32 Parent = Ref.GetParentIndex(b);
+			Comp[b] = Parent == INDEX_NONE ? Ref.GetRefBonePose()[b] : Ref.GetRefBonePose()[b] * Comp[Parent];
+			UE_LOG(LogOceanWorldBuild, Display, TEXT("BONE %3d %-28s parent %-24s at %s"), b, *Ref.GetBoneName(b).ToString(),
+				Parent == INDEX_NONE ? TEXT("-") : *Ref.GetBoneName(Parent).ToString(), *Comp[b].GetLocation().ToString());
+		}
+	}
+
+	ProcPirate::FMesh Mesh;
+	if (!ProcPirate::Generate(Ref, Mesh))
+	{
+		return false;
+	}
+
+	if (!PreviewDir.IsEmpty())
+	{
+		TArray<ProcPirate::FPreviewPose> Poses;
+		ProcPirate::FPreviewPose Pose;
+		if (SamplePose(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Jog/MF_Unarmed_Jog_Fwd.MF_Unarmed_Jog_Fwd"), 0.f, Manny, Ref, Pose))
+		{
+			Poses.Add(Pose);
+		}
+		if (SamplePose(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Jog/MF_Unarmed_Jog_Fwd.MF_Unarmed_Jog_Fwd"), 0.5f, Manny, Ref, Pose))
+		{
+			Poses.Add(Pose);
+		}
+		if (SamplePose(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01.MM_Attack_01"), 0.35f, Manny, Ref, Pose))
+		{
+			Poses.Add(Pose);
+		}
+		// The mannequin itself, for comparison.
+		ProcPirate::FMesh RefMesh;
+		if (const FSkeletalMeshModel* Model = Manny->GetImportedModel(); Model && Model->LODModels.Num() > 0)
+		{
+			const FSkeletalMeshLODModel& LOD = Model->LODModels[0];
+			TArray<FSoftSkinVertex> Verts;
+			LOD.GetVertices(Verts);
+			for (const FSoftSkinVertex& V : Verts)
+			{
+				RefMesh.Positions.Add(V.Position);
+				RefMesh.Normals.Add(FVector3f(V.TangentZ));
+				RefMesh.Colors.Add(FColor(170, 170, 178, 60));
+			}
+			RefMesh.Indices = LOD.IndexBuffer;
+		}
+		IFileManager::Get().MakeDirectory(*PreviewDir, true);
+		ProcPirate::RenderPreview(Mesh, Ref, Poses, RefMesh.Indices.Num() > 0 ? &RefMesh : nullptr, PreviewDir / TEXT("Pirate.png"));
+	}
+
+	if (bSave)
+	{
+		UMaterial* Material = BuildPirateMaterial();
+		if (!MakePirateMesh(Mesh, Ref, Skeleton, Physics, Material))
+		{
+			return false;
+		}
+		if (GShaderCompilingManager)
+		{
+			GShaderCompilingManager->FinishAllCompilation();
+		}
+		if (const FMaterialResource* Res = Material->GetMaterialResource(GMaxRHIShaderPlatform))
+		{
+			for (const FString& Err : Res->GetCompileErrors())
+			{
+				UE_LOG(LogOceanWorldBuild, Error, TEXT("%s: %s"), *Material->GetName(), *Err);
+			}
+		}
+	}
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Pirate built in %.1fs"), FPlatformTime::Seconds() - T0);
+	return true;
 }
 
 } // namespace OceanWorldAssets

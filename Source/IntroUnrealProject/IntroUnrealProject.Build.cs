@@ -8,6 +8,8 @@ public class IntroUnrealProject : ModuleRules
 		// Windows' 260 character limit in this project folder, which stops UnrealBuildTool.
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PrivatePCHHeaderFile = "Private/IntroUnrealProjectPCH.h";
+		// Each file on its own: lumped together, file-local helpers with the same names clash.
+		bUseUnity = false;
 
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "UMG", "Slate", "SlateCore" });
 		// The blob's synthesized squish subclasses a procedural sound wave, whose base interfaces live here.
@@ -23,7 +25,9 @@ public class IntroUnrealProject : ModuleRules
 			PrivateDependencyModuleNames.AddRange(new string[] {
 				"UnrealEd", "Landscape", "Foliage", "LevelEditor", "NaniteBuilder",
 				"MaterialEditor", "BlueprintGraph", "KismetCompiler", "AssetTools",
-				"MeshDescription", "StaticMeshDescription", "UMGEditor"
+				"MeshDescription", "StaticMeshDescription", "UMGEditor",
+				// The pirate: a skeletal mesh built from a mesh description, previewed in mannequin animation poses.
+				"SkeletalMeshDescription", "SkeletalMeshUtilitiesCommon", "AnimationCore", "AnimationBlueprintLibrary"
 			});
 		}
 	}

@@ -999,6 +999,26 @@ namespace
 		return SdCircle(P, FVector2f(5.5f, 5.5f), 4.9f);
 	}
 
+	float SdSun(const FVector2f& P)
+	{
+		float D = SdCircle(P, FVector2f(5.5f, 5.5f), 2.75f);
+		for (int32 k = 0; k < 8; ++k)
+		{
+			const float A = k * PI / 4.f;
+			const FVector2f Dir(FMath::Cos(A), FMath::Sin(A));
+			const FVector2f Perp(-Dir.Y, Dir.X);
+			const FVector2f C(5.5f, 5.5f);
+			D = FMath::Min(D, SdTriangle(P, C + Dir * 5.3f, C + Dir * 3.4f + Perp * 0.9f, C + Dir * 3.4f - Perp * 0.9f));
+		}
+		return D;
+	}
+
+	float SdMoon(const FVector2f& P)
+	{
+		// A crescent: a disc with a smaller one bitten out of its upper right.
+		return FMath::Max(SdCircle(P, FVector2f(5.3f, 5.7f), 4.6f), -SdCircle(P, FVector2f(7.5f, 4.2f), 3.9f));
+	}
+
 	FImage IconImage(EIcon Icon, int32 K)
 	{
 		const FIntPoint Base = BaseIconSize(Icon);
@@ -1051,6 +1071,18 @@ namespace
 				{
 					const float D = SdCross(P);
 					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdCross(Q); }, P, Px, RedRamp, 1.1f, X, Y) : (D < Ot ? Outline : Clear);
+					break;
+				}
+				case EIcon::Sun:
+				{
+					const float D = SdSun(P);
+					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdSun(Q); }, P, Px, GoldRamp, 1.6f, X, Y) : (D < Ot ? Outline : Clear);
+					break;
+				}
+				case EIcon::Moon:
+				{
+					const float D = SdMoon(P);
+					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdMoon(Q); }, P, Px, BoneRamp, 1.2f, X, Y) : (D < Ot ? Outline : Clear);
 					break;
 				}
 				default:
@@ -1426,26 +1458,27 @@ namespace
 	/** Text drawn R times finer than the design, G local units per text pixel. */
 	void TextMetrics(float Scale, int32& OutR, float& OutG)
 	{
+		// The finest font (R) and the whole number of fine pixels per font pixel (G) that come nearest the size asked
+		// for (exactly, when they can).
 		const int32 K = Res(Scale);
-		int32 R = 1;
-		if (K % 4 == 0)
+		int32 R = 1, Gp = K, BestErr = MAX_int32;
+		for (const int32 Cand : { 4, 3, 2 })
 		{
-			R = 4;
-		}
-		else if (K % 3 == 0)
-		{
-			R = 3;
-		}
-		else if (K % 2 == 0)
-		{
-			R = 2;
-		}
-		else if (K > 1)
-		{
-			R = FMath::Min(K, 4); // a little smaller than asked, but fine pixels
+			if (Cand > K)
+			{
+				continue;
+			}
+			const int32 G = FMath::Max(1, FMath::RoundToInt32(float(K) / Cand));
+			const int32 Err = FMath::Abs(Cand * G - K);
+			if (Err < BestErr)
+			{
+				BestErr = Err;
+				R = Cand;
+				Gp = G;
+			}
 		}
 		OutR = R;
-		OutG = FinePx() * FMath::Max(1, K / R);
+		OutG = FinePx() * float(Gp);
 	}
 } // namespace
 

@@ -1,0 +1,282 @@
+#include "OceanSkyCycle.h"
+
+#include "Components/DirectionalLightComponent.h"
+#include "Components/ExponentialHeightFogComponent.h"
+#include "Components/PostProcessComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/ExponentialHeightFog.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "Materials/MaterialInstanceDynamic.h"
+
+namespace OceanSky
+{
+	FORCEINLINE double SmoothStep(double A, double B, double X)
+	{
+		const double T = FMath::Clamp((X - A) / (B - A), 0.0, 1.0);
+		return T * T * (3.0 - 2.0 * T);
+	}
+}
+
+UOceanSkyCycle::UOceanSkyCycle()
+{
+	PrimaryComponentTick.bCanEverTick = false; // the world actor drives it (after it has moved the camera)
+}
+
+void UOceanSkyCycle::BeginPlay()
+{
+	Super::BeginPlay();
+	Hour = FMath::Fmod(FMath::Max(Hour, 0.f), 24.f);
+	UWorld* W = GetWorld();
+	if (!W || !W->IsGameWorld())
+	{
+		return;
+	}
+	// The level's sun (the first directional light) and its haze, as they were built.
+	for (TActorIterator<ADirectionalLight> It(W); It; ++It)
+	{
+		if (UDirectionalLightComponent* L = Cast<UDirectionalLightComponent>(It->GetLightComponent()))
+		{
+			Sun = L;
+			SunIntensity = L->Intensity;
+			BaseToSun = -It->GetActorForwardVector();
+			bHaveBase = true;
+			break;
+		}
+	}
+	for (TActorIterator<AExponentialHeightFog> It(W); It; ++It)
+	{
+		if (UExponentialHeightFogComponent* F = It->GetComponent())
+		{
+			Fog = F;
+			FogColor = F->FogInscatteringLuminance;
+			FogDirectionalColor = F->DirectionalInscatteringLuminance;
+			break;
+		}
+	}
+	FitSunPath();
+}
+
+void UOceanSkyCycle::SetHour(float InHour)
+{
+	Hour = FMath::Fmod(FMath::Fmod(InHour, 24.f) + 24.f, 24.f);
+}
+
+bool UOceanSkyCycle::GetBaseSunDirection(FVector& OutToSun) const
+{
+	OutToSun = BaseToSun;
+	return bHaveBase;
+}
+
+FString UOceanSkyCycle::GetClockText() const
+{
+	const int32 Minutes = FMath::FloorToInt32(Hour * 60.f) % (24 * 60);
+	return FString::Printf(TEXT("%02d:%02d"), Minutes / 60, Minutes % 60);
+}
+
+FString UOceanSkyCycle::GetPartOfDay() const
+{
+	if (Hour < 5.f || Hour >= 20.5f)
+	{
+		return TEXT("night");
+	}
+	if (Hour < 7.f)
+	{
+		return TEXT("dawn");
+	}
+	if (Hour < 12.f)
+	{
+		return TEXT("morning");
+	}
+	if (Hour < 17.f)
+	{
+		return TEXT("afternoon");
+	}
+	return Hour < 19.f ? TEXT("evening") : TEXT("dusk");
+}
+
+void UOceanSkyCycle::FitSunPath()
+{
+	// The sun turns round the sky's pole (tilted by the latitude) once a day, highest due south at noon. The latitude
+	// and the south direction are worked out so the path passes exactly where the level's sun is at StartHour.
+	const double H0 = FMath::DegreesToRadians((double(StartHour) - 12.0) * 15.0);
+	const FVector B = BaseToSun.GetSafeNormal();
+	const double SinE0 = FMath::Clamp(B.Z, 0.05, 0.95);
+	CosLat = FMath::Clamp(SinE0 / FMath::Max(FMath::Cos(H0), 0.2), 0.3, 0.97);
+	SinLat = FMath::Sqrt(1.0 - CosLat * CosLat);
+	// Horizontal parts at the start hour, measured from south (towards east).
+	const double S = SinLat * FMath::Cos(H0), E = -FMath::Sin(H0);
+	const double YawB = FMath::Atan2(B.Y, B.X);
+	const double A0 = YawB + FMath::Atan2(E, S);
+	SouthDir = FVector(FMath::Cos(A0), FMath::Sin(A0), 0.0);
+	EastDir = FVector(FMath::Cos(A0 - HALF_PI), FMath::Sin(A0 - HALF_PI), 0.0);
+}
+
+FVector UOceanSkyCycle::ToSunAt(double InHour) const
+{
+	const double H = FMath::DegreesToRadians((InHour - 12.0) * 15.0);
+	return (SouthDir * (SinLat * FMath::Cos(H)) + EastDir * -FMath::Sin(H) + FVector::UpVector * (CosLat * FMath::Cos(H))).GetSafeNormal();
+}
+
+void UOceanSkyCycle::CreateNightPieces()
+{
+	bPiecesMade = true;
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return;
+	}
+	// The moon: a second, faint, blue-white light in the sky (the sky atmosphere draws its disc).
+	Moon = NewObject<UDirectionalLightComponent>(Owner, TEXT("MoonLight"));
+	Moon->SetMobility(EComponentMobility::Movable);
+	Moon->SetUsingAbsoluteRotation(true);
+	Moon->SetAtmosphereSunLight(true);
+	Moon->SetAtmosphereSunLightIndex(1);
+	Moon->SetLightColor(FLinearColor(0.62f, 0.72f, 1.f));
+	Moon->SetIntensity(0.f);
+	Moon->SetCastShadows(true);
+	Moon->SetDynamicShadowDistanceMovableLight(20000.f);
+	Moon->bCastCloudShadows = false;
+	Moon->SetVisibility(false);
+	Moon->SetupAttachment(Owner->GetRootComponent());
+	Moon->RegisterComponent();
+
+	// The stars: a huge sphere (500 km) kept round the camera, past all the land, so the land hides the stars behind it.
+	if (StarMaterial)
+	{
+		if (UStaticMesh* Sphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere")))
+		{
+			StarDome = NewObject<UStaticMeshComponent>(Owner, TEXT("StarDome"));
+			StarDome->SetStaticMesh(Sphere);
+			StarDome->SetUsingAbsoluteLocation(true);
+			StarDome->SetUsingAbsoluteRotation(true);
+			StarDome->SetUsingAbsoluteScale(true);
+			StarDome->SetWorldScale3D(FVector(1000000.0)); // the sphere is 1 m across
+			StarDome->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			StarDome->SetCastShadow(false);
+			StarDome->SetCanEverAffectNavigation(false);
+			StarDome->bAffectDistanceFieldLighting = false;
+			StarDome->bAffectDynamicIndirectLighting = false;
+			StarDome->bVisibleInRayTracing = false;
+			StarDome->bVisibleInReflectionCaptures = false;
+			StarDome->bVisibleInRealTimeSkyCaptures = false;
+			StarDome->SetVisibility(false);
+			StarMID = UMaterialInstanceDynamic::Create(StarMaterial, this);
+			StarDome->SetMaterial(0, StarMID);
+			StarDome->SetupAttachment(Owner->GetRootComponent());
+			StarDome->RegisterComponent();
+		}
+	}
+
+	// Night exposure (the underwater one, which is stronger, adds this bias itself).
+	NightPost = NewObject<UPostProcessComponent>(Owner, TEXT("NightExposure"));
+	NightPost->bUnbound = true;
+	NightPost->Priority = 1.f;
+	NightPost->BlendWeight = 1.f;
+	NightPost->Settings.bOverride_AutoExposureBias = true;
+	NightPost->Settings.AutoExposureBias = 0.f;
+	NightPost->SetupAttachment(Owner->GetRootComponent());
+	NightPost->RegisterComponent();
+}
+
+void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
+{
+	using namespace OceanSky;
+	UWorld* W = GetWorld();
+	if (!W || !W->IsGameWorld())
+	{
+		return;
+	}
+	if (!bPiecesMade)
+	{
+		CreateNightPieces();
+	}
+	if (bRunning && DayLengthMinutes > 0.f)
+	{
+		SetHour(Hour + DeltaSeconds * 24.f / (DayLengthMinutes * 60.f));
+	}
+
+	const FVector ToSun = ToSunAt(Hour);
+	// A little after sunset the moon rises in the east; it follows the sun's path half a day behind.
+	const FVector ToMoon = ToSunAt(Hour + 11.3);
+	// The sun keeps its strength a little below the horizon so the sky glows at dusk (the atmosphere takes the light off
+	// the land itself), then it is switched off.
+	const double SunZ = ToSun.Z;
+	const double SunOn = SmoothStep(-0.2, -0.12, SunZ);
+	Daylight = float(SmoothStep(-0.16, 0.18, SunZ));
+	// Deep night only once the twilight has gone (the sun well under the horizon): dusk keeps its glow.
+	const double Night = 1.0 - SmoothStep(-0.26, -0.05, SunZ);
+
+	if (UDirectionalLightComponent* S = Sun.Get())
+	{
+		S->SetWorldRotation((-ToSun).Rotation());
+		S->SetIntensity(float(SunIntensity * SunOn));
+		const bool bSunVisible = SunOn > 0.001;
+		if (S->IsVisible() != bSunVisible)
+		{
+			S->SetVisibility(bSunVisible);
+		}
+	}
+	if (Moon)
+	{
+		const double MoonUp = SmoothStep(-0.04, 0.12, ToMoon.Z) * Night;
+		Moon->SetWorldRotation((-ToMoon).Rotation());
+		Moon->SetIntensity(float(SunIntensity * MoonBrightness * MoonUp));
+		const bool bMoonVisible = MoonUp > 0.001;
+		if (Moon->IsVisible() != bMoonVisible)
+		{
+			Moon->SetVisibility(bMoonVisible);
+		}
+	}
+	if (StarDome)
+	{
+		const bool bStars = Night > 0.01;
+		if (StarDome->IsVisible() != bStars)
+		{
+			StarDome->SetVisibility(bStars);
+		}
+		if (bStars)
+		{
+			StarDome->SetWorldLocation(CameraLocation);
+			if (StarMID)
+			{
+				// The sky turns round the pole (north, raised by the latitude) once a day.
+				const FVector Pole = (-SouthDir * CosLat + FVector::UpVector * SinLat).GetSafeNormal();
+				StarMID->SetScalarParameterValue(TEXT("Night"), float(Night * Night) * StarBrightness);
+				StarMID->SetScalarParameterValue(TEXT("Angle"), float(Hour / 24.0 * 2.0 * PI));
+				StarMID->SetVectorParameterValue(TEXT("Axis"), FLinearColor(float(Pole.X), float(Pole.Y), float(Pole.Z)));
+			}
+		}
+	}
+	// Any glow of the haze's own colour has to dim with the daylight (else it shines at night). (The level's haze takes
+	// its colour from the sky, which darkens by itself.)
+	if (UExponentialHeightFogComponent* F = Fog.Get())
+	{
+		const float Glow = FMath::Lerp(0.012f, 1.f, Daylight * Daylight);
+		if (!FogColor.IsAlmostBlack())
+		{
+			F->SetFogInscatteringColor(FLinearColor(FogColor.R * Glow, FogColor.G * Glow, FogColor.B * Glow, FogColor.A));
+		}
+		if (!FogDirectionalColor.IsAlmostBlack())
+		{
+			const float Dir = float(SunOn) * Daylight;
+			F->SetDirectionalInscatteringColor(FLinearColor(FogDirectionalColor.R * Dir, FogDirectionalColor.G * Dir, FogDirectionalColor.B * Dir, FogDirectionalColor.A));
+		}
+	}
+	ExposureBias = float(NightExposureBias * Night);
+	if (NightPost)
+	{
+		NightPost->Settings.AutoExposureBias = ExposureBias;
+	}
+	static double LastLog = 0.0;
+	const double Now = FPlatformTime::Seconds();
+	if (Now - LastLog > 10.0)
+	{
+		LastLog = Now;
+		UE_LOG(LogTemp, Log, TEXT("Sky: %s (%.3f h) to sun %s sun on %.2f daylight %.2f night %.2f bias %.2f sun %s %.1f, moon %.2f, stars %d, fog %s"), *GetClockText(), Hour,
+			*ToSun.ToString(), SunOn, Daylight, Night, ExposureBias, Sun.IsValid() && Sun->IsVisible() ? TEXT("on") : TEXT("off"), Sun.IsValid() ? Sun->Intensity : -1.f,
+			Moon ? Moon->Intensity : -1.f, StarDome && StarDome->IsVisible() ? 1 : 0, Fog.IsValid() ? *Fog->FogInscatteringLuminance.ToString() : TEXT("none"));
+	}
+}

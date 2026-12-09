@@ -6,11 +6,15 @@
 #include "OceanExplorerComponent.h"
 #include "QuicksandComponent.h"
 #include "OceanWorldMenu.h"
+#include "OceanSkyCycle.h"
 #include "Kismet/GameplayStatics.h"
 #include "Engine/Engine.h"
 #include "ProceduralMeshComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Animation/AnimationAsset.h"
 #include "Components/PostProcessComponent.h"
 #include "Components/BrushComponent.h"
 #include "Components/CapsuleComponent.h"
@@ -207,6 +211,8 @@ AProceduralOceanWorld::AProceduralOceanWorld()
 	UnderwaterPostProcess->bUnbound = true;
 	UnderwaterPostProcess->BlendWeight = 0.f;
 	UnderwaterPostProcess->Priority = 10.f;
+
+	SkyCycle = CreateDefaultSubobject<UOceanSkyCycle>(TEXT("SkyCycle"));
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -273,10 +279,46 @@ void AProceduralOceanWorld::BeginPlay()
 					ContinueLocation = R->PlayerLocation;
 					ContinueYaw = R->PlayerYaw;
 				}
+				// Carrying on: the time of day it was when the player left.
+				if (bContinueWorld && R->TimeOfDay >= 0.f && SkyCycle)
+				{
+					SkyCycle->SetHour(R->TimeOfDay);
+				}
 			}
 		}
 		PlayStartTime = FPlatformTime::Seconds();
 		LastAutoSave = PlayStartTime;
+		if (SkyCycle)
+		{
+			SkyCycle->StarMaterial = StarMaterial;
+			// -OceanWorldTime=21.5 starts at that hour (for testing the night).
+			float StartAt = -1.f;
+			if (FParse::Value(FCommandLine::Get(), TEXT("OceanWorldTime="), StartAt) && StartAt >= 0.f)
+			{
+				SkyCycle->SetHour(StartAt);
+			}
+		}
+		// Our own copies of the sea's materials, so their painted sky colours can dim at night.
+		if (WaterMaterial)
+		{
+			FLinearColor Refl;
+			if (WaterMaterial->GetVectorParameterValue(FMaterialParameterInfo(TEXT("SkyReflection")), Refl))
+			{
+				WaterSkyReflection = Refl;
+			}
+			WaterMID = UMaterialInstanceDynamic::Create(WaterMaterial, this);
+			WaterSurface->SetMaterial(0, WaterMID);
+		}
+		if (WaterUndersideMaterial)
+		{
+			float Bright = 0.f;
+			if (WaterUndersideMaterial->GetScalarParameterValue(FMaterialParameterInfo(TEXT("Brightness")), Bright))
+			{
+				UndersideBrightness = Bright;
+			}
+			UndersideMID = UMaterialInstanceDynamic::Create(WaterUndersideMaterial, this);
+			WaterUnderside->SetMaterial(0, UndersideMID);
+		}
 	}
 	ResetWorld();
 	EnsureGenerator();
@@ -532,6 +574,10 @@ void AProceduralOceanWorld::SaveProgress()
 	PlayStartTime = Now;
 	LastAutoSave = Now;
 	R.Waypoints = Waypoints;
+	if (SkyCycle)
+	{
+		R.TimeOfDay = SkyCycle->GetHour();
+	}
 	Save->Save();
 }
 
@@ -721,12 +767,21 @@ void AProceduralOceanWorld::EnsureGenerator()
 	}
 	const double T0 = FPlatformTime::Seconds();
 	TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> NewGen = MakeShared<FProcWorldGenerator, ESPMode::ThreadSafe>();
-	// Sunny slopes keep less snow than shady ones: take the sun's direction from the level.
-	for (TActorIterator<ADirectionalLight> It(GetWorld()); It; ++It)
+	// Sunny slopes keep less snow than shady ones: take the sun's direction from the level (as it was built: the sun
+	// moves through the day while playing, the snow does not).
+	FVector BaseToSun;
+	if (SkyCycle && SkyCycle->GetBaseSunDirection(BaseToSun))
 	{
-		const FVector LightDir = It->GetActorForwardVector(); // the way the light travels
-		NewGen->SetSunDirection(FVector2D(-LightDir.X, -LightDir.Y));
-		break;
+		NewGen->SetSunDirection(FVector2D(BaseToSun.X, BaseToSun.Y));
+	}
+	else
+	{
+		for (TActorIterator<ADirectionalLight> It(GetWorld()); It; ++It)
+		{
+			const FVector LightDir = It->GetActorForwardVector(); // the way the light travels
+			NewGen->SetSunDirection(FVector2D(-LightDir.X, -LightDir.Y));
+			break;
+		}
 	}
 	NewGen->Initialize(World);
 	ProcNaniteTerrain::Initialize();
@@ -892,6 +947,16 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	UpdateCaves(View);
 	UpdateWrecks(View);
 	UpdateFoliage(View);
+	static const bool bNoSky = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNoSky"));
+	if (W->IsGameWorld() && SkyCycle && !bNoSky)
+	{
+		// (The screenshot tour and the performance test stand still in time; the tour sets the hour per shot.)
+		if (bTourActive || bPerfTest || bGallery)
+		{
+			SkyCycle->bRunning = false;
+		}
+		SkyCycle->Update(View, DeltaSeconds);
+	}
 	UpdateOcean(View);
 	if (W->IsGameWorld())
 	{
@@ -1509,8 +1574,14 @@ void AProceduralOceanWorld::BuildTourStops()
 		const FVector C = P + FVector(0, 0, 500.0);
 		Add(TEXT("17_DeepSea"), C, FRotator(-10.f, Yaw, 0.f));
 	}
-	// Last: the menu screens and the debug screen over the player's own view (checks they draw).
+	// The start view at dusk and at night (the player's own view, so no camera position).
+	Add(TEXT("17b_Dusk"), FVector::ZeroVector, FRotator::ZeroRotator);
+	TourStops.Last().Hour = 18.f;
+	Add(TEXT("17c_Night"), FVector::ZeroVector, FRotator::ZeroRotator);
+	TourStops.Last().Hour = 23.f;
+	// Last: the menu screens and the debug screen over the player's own view (checks they draw), back in the day.
 	Add(TEXT("18_Menu"), FVector::ZeroVector, FRotator::ZeroRotator);
+	TourStops.Last().Hour = 10.f;
 	Add(TEXT("19_MenuMain"), FVector::ZeroVector, FRotator::ZeroRotator);
 	Add(TEXT("20_MenuOtherGames"), FVector::ZeroVector, FRotator::ZeroRotator);
 	Add(TEXT("21_DebugScreen"), FVector::ZeroVector, FRotator::ZeroRotator);
@@ -1605,6 +1676,84 @@ void AProceduralOceanWorld::BuildGalleryStops()
 		++CloseUps;
 	}
 	UE_LOG(LogOceanWorldActor, Display, TEXT("Gallery: %d meshes on %d pages (%d tree close-ups)"), Meshes.Num(), TourStops.Num(), CloseUps);
+}
+
+void AProceduralOceanWorld::BuildPirateStops()
+{
+	TourStops.Reset();
+	USkeletalMesh* Pirate = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/OceanWorld/Characters/SKM_OW_Pirate.SKM_OW_Pirate"));
+	if (!Pirate)
+	{
+		UE_LOG(LogOceanWorldActor, Error, TEXT("Pirate test: no /Game/OceanWorld/Characters/SKM_OW_Pirate (run -run=OceanWorld -Pirate)"));
+		return;
+	}
+	const FProcWorldGenerator& Gen = *Generator;
+	float Yaw = 0.f;
+	const FVector Spawn = Gen.FindSpawnPoint(Yaw);
+	// Look the way the sunlight falls, so the pirates are lit from the front.
+	float ViewYaw = Yaw + FProcWorldGenerator::SpawnViewYawOffset;
+	for (TActorIterator<ADirectionalLight> It(GetWorld()); It; ++It)
+	{
+		const FVector LightDir = It->GetActorForwardVector().GetSafeNormal2D();
+		if (!LightDir.IsNearlyZero())
+		{
+			ViewYaw = LightDir.Rotation().Yaw;
+		}
+		break;
+	}
+	const FVector Fwd = FRotator(0.f, ViewYaw, 0.f).Vector();
+	const FVector Right = FRotator(0.f, ViewYaw + 90.f, 0.f).Vector();
+	const FVector Center = Spawn + Fwd * 500.0;
+	auto Ground = [&Gen](const FVector& P) { return FVector(P.X, P.Y, Gen.GetHeight(P.X, P.Y)); };
+	static const TCHAR* Anims[3] = {
+		TEXT("/Game/Characters/Mannequins/Anims/Unarmed/MM_Idle.MM_Idle"),
+		TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Jog/MF_Unarmed_Jog_Fwd.MF_Unarmed_Jog_Fwd"),
+		TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01.MM_Attack_01") };
+	for (int32 i = 0; i < 3; ++i)
+	{
+		const FVector P = Ground(Center + Right * ((i - 1) * 150.0));
+		USkeletalMeshComponent* C = NewObject<USkeletalMeshComponent>(this, NAME_None, RF_Transient);
+		C->SetSkeletalMesh(Pirate);
+		C->SetMobility(EComponentMobility::Movable);
+		C->SetUsingAbsoluteLocation(true);
+		C->SetUsingAbsoluteRotation(true);
+		C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		C->SetupAttachment(Root);
+		// The mesh faces +Y; turn it to face back along the camera's view.
+		C->SetWorldLocationAndRotation(P, FRotator(0.f, ViewYaw + 90.f, 0.f));
+		C->RegisterComponent();
+		if (UAnimationAsset* Anim = LoadObject<UAnimationAsset>(nullptr, Anims[i]))
+		{
+			C->PlayAnimation(Anim, true);
+		}
+		WreckComponents.Add(C);
+	}
+	auto Look = [](const FVector& From, const FVector& To) { return (To - From).Rotation(); };
+	const FVector Mid = Ground(Center) + FVector(0, 0, 100.0);
+	const FVector Idle = Ground(Center - Right * 150.0);
+	{
+		const FVector Cam = Ground(Center - Fwd * 430.0) + FVector(0, 0, 150.0);
+		TourStops.Add({ TEXT("P1_Pirates"), Cam, Look(Cam, Mid) });
+	}
+	{
+		const FVector Head = Idle + FVector(0, 0, 165.0);
+		const FVector Cam = Head - Fwd * 95.0 - Right * 35.0 + FVector(0, 0, 5.0);
+		TourStops.Add({ TEXT("P2_PirateFace"), Cam, Look(Cam, Head) });
+	}
+	{
+		const FVector Cam = Ground(Center - Right * 480.0 + Fwd * 60.0) + FVector(0, 0, 130.0);
+		TourStops.Add({ TEXT("P3_PiratesSide"), Cam, Look(Cam, Mid) });
+	}
+	{
+		const FVector Cam = Ground(Center + Fwd * 430.0) + FVector(0, 0, 160.0);
+		TourStops.Add({ TEXT("P4_PiratesBack"), Cam, Look(Cam, Mid) });
+	}
+	{
+		const FVector Body = Idle + FVector(0, 0, 105.0);
+		const FVector Cam = Body - Fwd * 170.0 + Right * 60.0 + FVector(0, 0, 10.0);
+		TourStops.Add({ TEXT("P5_PirateCloseUp"), Cam, Look(Cam, Body) });
+	}
+	UE_LOG(LogOceanWorldActor, Display, TEXT("Pirate test: %d stops"), TourStops.Num());
 }
 
 void AProceduralOceanWorld::ProbeTourPixels(APlayerController* PC, const FString& StopName)
@@ -1708,8 +1857,13 @@ void AProceduralOceanWorld::UpdateTour()
 	{
 		TourIndex = -1;
 		bGallery = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldGallery"));
-		bTourActive = bGallery || FParse::Param(FCommandLine::Get(), TEXT("OceanWorldTour"));
-		if (bGallery)
+		const bool bPirateTest = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldPirateTest"));
+		bTourActive = bGallery || bPirateTest || FParse::Param(FCommandLine::Get(), TEXT("OceanWorldTour"));
+		if (bPirateTest)
+		{
+			BuildPirateStops();
+		}
+		else if (bGallery)
 		{
 			BuildGalleryStops();
 			if (FParse::Param(FCommandLine::Get(), TEXT("OceanWorldCloseUps")))
@@ -1733,6 +1887,12 @@ void AProceduralOceanWorld::UpdateTour()
 			{
 				TourStops.RemoveAll([](const FTourStop& S) { return !S.Name.StartsWith(TEXT("01")) && !S.Name.StartsWith(TEXT("07")) && !S.Name.StartsWith(TEXT("08")); });
 			}
+			// -OceanWorldNightTest: dusk and night at the start, then the menu and the debug screen.
+			if (FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNightTest")))
+			{
+				TourStops.RemoveAll([](const FTourStop& S) { return !S.Name.StartsWith(TEXT("17b")) && !S.Name.StartsWith(TEXT("17c")) && !S.Name.StartsWith(TEXT("18")) &&
+					!S.Name.StartsWith(TEXT("21")); });
+			}
 		}
 		TourPhaseStart = FPlatformTime::Seconds();
 	}
@@ -1750,7 +1910,8 @@ void AProceduralOceanWorld::UpdateTour()
 	const FString Dir = FPaths::ProjectSavedDir() / (bGallery ? TEXT("Screenshots/OceanGallery") : TEXT("Screenshots/OceanTour"));
 
 	// Wait for the world to stream in around the current view, let exposure and lighting settle, then shoot.
-	const double MinWait = TourIndex < 0 ? 20.0 : (bGallery ? 4.0 : 8.0);
+	// (A shot at another time of day waits longer: the eye takes a while to get used to the dark.)
+	const double MinWait = TourIndex < 0 ? 20.0 : (bGallery ? 4.0 : (TourStops.IsValidIndex(TourIndex) && TourStops[TourIndex].Hour >= 0.f ? 22.0 : 8.0));
 	if (!bTourShotTaken)
 	{
 		// A minimized window has a tiny back buffer and the screenshot copy would fail: wait until it is back.
@@ -1806,6 +1967,15 @@ void AProceduralOceanWorld::UpdateTour()
 	}
 	// The UI stops: the three menu screens, then the debug screen (with a waypoint saved so its list shows one).
 	const FString& StopName = TourStops[TourIndex].Name;
+	if (TourStops[TourIndex].Hour >= 0.f && SkyCycle)
+	{
+		SkyCycle->SetHour(TourStops[TourIndex].Hour);
+	}
+	if (StopName.StartsWith(TEXT("17b")) || StopName.StartsWith(TEXT("17c")))
+	{
+		PC->SetViewTarget(PC->GetPawn());
+		return;
+	}
 	if (StopName == TEXT("18_Menu"))
 	{
 		PC->SetViewTarget(PC->GetPawn());
@@ -2876,11 +3046,24 @@ void AProceduralOceanWorld::UpdateOcean(const FVector& CameraLocation)
 	// Less light reaches the deep, and the eye adaptation would otherwise brighten it right back up: darken the
 	// exposure with depth so the deep sea stays dim and the glowing plants stand out.
 	const double Light = FMath::Exp(-FMath::Max(-CameraLocation.Z, 0.0) / 4500.0);
+	const UOceanSkyCycle* Sky = (GetWorld() && GetWorld()->IsGameWorld()) ? SkyCycle.Get() : nullptr;
+	const float NightBias = Sky ? Sky->GetExposureBias() : 0.f;
 	UnderwaterPostProcess->Settings.bOverride_AutoExposureBias = true;
-	UnderwaterPostProcess->Settings.AutoExposureBias = float(FMath::Log2(0.06 + 0.94 * Light) * 0.7);
+	UnderwaterPostProcess->Settings.AutoExposureBias = float(FMath::Log2(0.06 + 0.94 * Light) * 0.7) + NightBias;
+	// The water's glow and the sky seen through the surface are painted colours: they follow the daylight.
+	const float SkyLight = Sky ? FMath::Max(Sky->GetDaylight(), 0.015f) : 1.f;
 	if (UnderwaterMID)
 	{
 		UnderwaterMID->SetScalarParameterValue(TEXT("CameraDepth"), float(FMath::Max(-CameraLocation.Z, 0.0)));
+		UnderwaterMID->SetScalarParameterValue(TEXT("Brightness"), SkyLight);
+	}
+	if (WaterMID)
+	{
+		WaterMID->SetVectorParameterValue(TEXT("SkyReflection"), WaterSkyReflection * SkyLight);
+	}
+	if (UndersideMID)
+	{
+		UndersideMID->SetScalarParameterValue(TEXT("Brightness"), UndersideBrightness * SkyLight);
 	}
 }
 

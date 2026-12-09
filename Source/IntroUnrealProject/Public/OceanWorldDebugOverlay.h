@@ -23,6 +23,8 @@ public:
 	/** Show or hide (built and added to the screen on first show). */
 	void SetShown(bool bShow);
 	bool IsShown() const { return bShown; }
+	/** Whether the log is up (the message scrolls keep out of its way). */
+	static bool IsAnyShown();
 
 	/** A one-line message under the coordinates for a few seconds ("Waypoint 3 saved"). */
 	void Flash(const FString& Message);

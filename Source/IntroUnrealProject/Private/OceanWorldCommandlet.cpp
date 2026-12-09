@@ -642,6 +642,12 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	{
 		bOk &= OceanWorldAssets::BuildAll();
 	}
+	FString PiratePreviewDir;
+	const bool bPiratePreview = FParse::Value(*Params, TEXT("PiratePreview="), PiratePreviewDir);
+	if (FParse::Param(*Params, TEXT("Pirate")) || bPiratePreview)
+	{
+		bOk &= OceanWorldAssets::BuildPirate(PiratePreviewDir, FParse::Param(*Params, TEXT("Pirate")));
+	}
 	UE_LOG(LogOceanWorld, Display, TEXT("OceanWorld commandlet finished: %s"), bOk ? TEXT("OK") : TEXT("FAILED"));
 	return bOk ? 0 : 1;
 #else

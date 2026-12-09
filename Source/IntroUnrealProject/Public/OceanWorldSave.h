@@ -42,6 +42,10 @@ struct INTROUNREALPROJECT_API FOceanWorldRecord
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
 	float PlayerYaw = 0.f;
 
+	/** The hour (0-24) it was in this world when the player left (-1: not saved yet). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	float TimeOfDay = -1.f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
 	TArray<FOceanWaypoint> Waypoints;
 };

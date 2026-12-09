@@ -1,4 +1,4 @@
-﻿#include "OceanWorldDebugOverlay.h"
+#include "OceanWorldDebugOverlay.h"
 
 #include "OceanPixelUI.h"
 #include "ProceduralOceanWorld.h"
@@ -16,14 +16,21 @@
 #include "Styling/CoreStyle.h"
 #include "UnrealClient.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SSpacer.h"
+#include "OceanSkyCycle.h"
 #include "Widgets/SBoxPanel.h"
 
 namespace OceanDebug
 {
 	using namespace OceanPixelUI;
 
-	constexpr float PanelWidth = 660.f;
-	constexpr float Px = 2.f;
+	// The log fills the right part of the screen; text and art at this size (chunky pixels of the first design).
+	constexpr float ScreenShare = 0.46f;
+	constexpr float Px = 3.f;
+	constexpr float HeadingScale = 4.f;
+	constexpr float TextWrap = 800.f;
+	/** The log is up (see UOceanWorldDebugOverlay::IsAnyShown). */
+	static bool GAnyShown = false;
 
 	/** 12,345.6 style numbers. */
 	static FString Num(double Value, int32 Decimals = 0)
@@ -64,7 +71,7 @@ namespace OceanDebug
 			]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 			[
-				SNew(SPixelText).Text(Text).Scale(Px).Color(Color::Gold()).ShadowColor(Color::DarkOutline())
+				SNew(SPixelText).Text(Text).Scale(HeadingScale).Color(Color::Gold()).ShadowColor(Color::DarkOutline())
 			];
 	}
 
@@ -159,7 +166,7 @@ TSharedRef<SWidget> UOceanWorldDebugOverlay::RebuildWidget()
 	using namespace OceanDebug;
 	using namespace OceanPixelUI;
 	FrameMs.Init(0.f, GraphFrames);
-	const float Wrap = PanelWidth - 70.f;
+	const float Wrap = TextWrap;
 	auto Body = [Wrap](TSharedPtr<SPixelText>& Out, const FLinearColor& C)
 	{
 		return SAssignNew(Out, SPixelText).Scale(Px).Color(C).ShadowColor(Color::DarkOutline()).Mono(true).WrapWidth(Wrap);
@@ -168,12 +175,13 @@ TSharedRef<SWidget> UOceanWorldDebugOverlay::RebuildWidget()
 
 	// A see-through log board in the top right corner. Nothing in it takes the mouse or the keyboard.
 	return SNew(SBox)
-		.HAlign(HAlign_Right)
+		.HAlign(HAlign_Fill)
 		.VAlign(VAlign_Top)
 		.Padding(16.f)
 		[
-			SNew(SBox)
-			.WidthOverride(PanelWidth)
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(1.f - ScreenShare)[SNew(SSpacer)]
+			+ SHorizontalBox::Slot().FillWidth(ScreenShare)
 			[
 				SNew(SPixelFrame)
 				.Frame(EFrame::Log)
@@ -186,7 +194,7 @@ TSharedRef<SWidget> UOceanWorldDebugOverlay::RebuildWidget()
 					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 2.f)[SNew(SFrameGraph, TWeakObjectPtr<UOceanWorldDebugOverlay>(this))]
 					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)[Heading(EIcon::Anchor, TEXT("WHERE YOU ARE"))]
 					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)[Body(PositionText, BodyCol)]
-					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)[Heading(EIcon::XMark, TEXT("WAYPOINTS   F9 save   F7 go to the next"))]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)[Heading(EIcon::XMark, TEXT("WAYPOINTS  (F9 save, F7 go)"))]
 					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)[Body(WaypointText, BodyCol)]
 					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)[Heading(EIcon::Coin, TEXT("WORLD"))]
 					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)[Body(WorldText, DimCol)]
@@ -200,11 +208,17 @@ TSharedRef<SWidget> UOceanWorldDebugOverlay::RebuildWidget()
 void UOceanWorldDebugOverlay::ReleaseSlateResources(bool bReleaseChildren)
 {
 	Super::ReleaseSlateResources(bReleaseChildren);
+	OceanDebug::GAnyShown = false;
 	FpsText.Reset();
 	PositionText.Reset();
 	WaypointText.Reset();
 	WorldText.Reset();
 	SpecsText.Reset();
+}
+
+bool UOceanWorldDebugOverlay::IsAnyShown()
+{
+	return OceanDebug::GAnyShown;
 }
 
 void UOceanWorldDebugOverlay::SetShown(bool bShow)
@@ -214,6 +228,7 @@ void UOceanWorldDebugOverlay::SetShown(bool bShow)
 		return;
 	}
 	bShown = bShow;
+	OceanDebug::GAnyShown = bShow;
 	if (bShow)
 	{
 		if (!IsInViewport())
@@ -323,6 +338,10 @@ void UOceanWorldDebugOverlay::Refresh()
 				: FString::Printf(TEXT("%s m under the sea   floor %s m\n"), *Num(-Loc.Z * 0.01, 1), *Num(-Ground * 0.01, 1));
 			Text += FString::Printf(TEXT("Facing %3d deg %-2s  biome %s"), int32(FRotator::ClampAxis(View.Yaw)) % 360, *CompassName(View.Yaw),
 				FProcWorldGenerator::BiomeName(S.Biome));
+			if (const UOceanSkyCycle* Sky = World->GetSkyCycle())
+			{
+				Text += FString::Printf(TEXT("\nTime %s, %s (a day lasts %.0f min)"), *Sky->GetClockText(), *Sky->GetPartOfDay(), Sky->DayLengthMinutes);
+			}
 			if (Ground > 80000.0)
 			{
 				Text += FString::Printf(TEXT("\nSnow starts here at %s m"), *Num(Gen->GetSnowLineM(Loc.X, Loc.Y, Gen->GetNormal(Loc.X, Loc.Y, 300.0)), 0));
@@ -407,7 +426,7 @@ FString UOceanWorldDebugOverlay::DescribeComputer()
 	FString OsLabel, OsSub;
 	FPlatformMisc::GetOSVersions(OsLabel, OsSub);
 	const FPlatformMemoryConstants& Mem = FPlatformMemory::GetConstants();
-	return FString::Printf(TEXT("CPU %s\n    %d cores, %d threads, %d GB RAM\nGPU %s\n    %s GB video memory, driver %s\n%s %s   %s   Unreal %s"),
+	return FString::Printf(TEXT("CPU %s\n    %d cores, %d threads, %d GB RAM\nGPU %s\n    %s GB video memory, driver %s\n%s %s\n%s   Unreal %s"),
 		*Cpu, FPlatformMisc::NumberOfCores(), FPlatformMisc::NumberOfCoresIncludingHyperthreads(), int32(Mem.TotalPhysicalGB),
 		*Gpu, *Num(VramGB, 1), GRHIAdapterUserDriverVersion.IsEmpty() ? TEXT("?") : *GRHIAdapterUserDriverVersion,
 		*OsLabel, *OsSub, GDynamicRHI ? GDynamicRHI->GetName() : TEXT("?"), *FEngineVersion::Current().ToString(EVersionComponent::Patch));

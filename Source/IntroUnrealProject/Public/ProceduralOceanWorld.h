@@ -249,6 +249,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Ocean")
 	TObjectPtr<UMaterialInterface> UnderwaterMaterial;
 
+	/** The night sky's stars (see the SkyCycle component, which runs day and night). */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Sky")
+	TObjectPtr<UMaterialInterface> StarMaterial;
+
 	/** Spawn a swimmable water volume under the sea surface when play starts (if the level has none). */
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Ocean")
 	bool bCreateSwimVolume = true;
@@ -356,6 +360,8 @@ public:
 	FOceanWorldStats GetWorldStats() const;
 	const class UOceanWorldMenu* GetMenu() const { return Menu; }
 	bool IsDebugOverlayShown() const;
+	/** Day and night (the time, how light it is). */
+	const class UOceanSkyCycle* GetSkyCycle() const { return SkyCycle; }
 
 #if WITH_EDITOR
 	/**
@@ -393,6 +399,10 @@ protected:
 
 	UPROPERTY(VisibleAnywhere, Category = "Ocean World")
 	TObjectPtr<UPostProcessComponent> UnderwaterPostProcess;
+
+	/** Day and night: a whole day in two hours of play. */
+	UPROPERTY(VisibleAnywhere, Category = "Ocean World")
+	TObjectPtr<class UOceanSkyCycle> SkyCycle;
 
 private:
 	// --- shared ---
@@ -570,6 +580,13 @@ private:
 	TObjectPtr<UMaterialInstanceDynamic> UnderwaterMID;
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInstanceDynamic> TerrainMID;
+	// The sea's sky reflection and the view up through it from below are painted colours: dimmed at night.
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> WaterMID;
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> UndersideMID;
+	FLinearColor WaterSkyReflection = FLinearColor(0.25f, 0.38f, 0.6f);
+	float UndersideBrightness = 1.2f;
 	UPROPERTY(Transient)
 	TObjectPtr<APhysicsVolume> SwimVolume;
 
@@ -585,11 +602,14 @@ private:
 		FString Name;
 		FVector Location;
 		FRotator Rotation;
+		float Hour = -1.f; // the time of day for this shot (-1: leave it)
 	};
 	void ProbeTourPixels(class APlayerController* PC, const FString& StopName);
 	void UpdateTour();
 	void BuildTourStops();
 	void BuildGalleryStops();
+	/** -OceanWorldPirateTest: three pirates (standing, jogging, swinging) near the start, from several sides. */
+	void BuildPirateStops();
 	bool bGallery = false;
 	bool IsStreamingSettled() const;
 	TArray<FTourStop> TourStops;

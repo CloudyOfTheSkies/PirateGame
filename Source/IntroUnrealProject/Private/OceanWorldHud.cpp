@@ -1,7 +1,10 @@
 #include "OceanWorldHud.h"
 
 #include "OceanPixelUI.h"
+#include "ProceduralOceanWorld.h"
+#include "OceanWorldDebugOverlay.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SSpacer.h"
 #include "Widgets/SBoxPanel.h"
 
 namespace OceanHud
@@ -12,13 +15,21 @@ namespace OceanHud
 
 TSharedRef<SWidget> UOceanWorldHud::RebuildWidget()
 {
-	// Top middle of the screen, under where the debug screen sits.
+	// Top middle of the screen; while the captain's log is up (on the right), the middle of what is left of it.
 	return SNew(SBox)
-		.HAlign(HAlign_Center)
+		.HAlign(HAlign_Fill)
 		.VAlign(VAlign_Top)
-		.Padding(FMargin(0.f, 70.f, 0.f, 0.f))
+		.Padding(FMargin(0.f, 56.f, 0.f, 0.f))
 		[
-			SAssignNew(List, SVerticalBox)
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(0.54f).HAlign(HAlign_Center)
+			[
+				SAssignNew(List, SVerticalBox)
+			]
+			+ SHorizontalBox::Slot().FillWidth(0.46f)
+			[
+				SNew(SSpacer).Visibility_Lambda([]() { return UOceanWorldDebugOverlay::IsAnyShown() ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+			]
 		];
 }
 
@@ -38,12 +49,12 @@ TSharedRef<SWidget> UOceanWorldHud::MakeMessageWidget(const FString& Text, EOcea
 	using namespace OceanPixelUI;
 	EIcon Icon = EIcon::Anchor;
 	FLinearColor Ink = Color::Ink();
-	float TextScale = 2.f;
+	float TextScale = 3.f;
 	switch (Kind)
 	{
 	case EOceanMessage::Good: Icon = EIcon::Coin; Ink = Color::GreenInk(); break;
 	case EOceanMessage::Warning: Icon = EIcon::XMark; Ink = Color::Srgb(140, 70, 8); break;
-	case EOceanMessage::Danger: Icon = EIcon::Skull; Ink = Color::RedInk(); TextScale = 3.f; break;
+	case EOceanMessage::Danger: Icon = EIcon::Skull; Ink = Color::RedInk(); TextScale = 4.f; break;
 	default: break;
 	}
 	return SNew(SBox)
@@ -52,17 +63,17 @@ TSharedRef<SWidget> UOceanWorldHud::MakeMessageWidget(const FString& Text, EOcea
 		[
 			SNew(SPixelFrame)
 			.Frame(EFrame::Scroll)
-			.Scale(2.f)
+			.Scale(3.f)
 			.Padding(FMargin(4.f, 3.f))
 			[
 				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 10.f, 0.f)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 16.f, 0.f)
 				[
-					SNew(SPixelIcon).Icon(Icon).Scale(2.f)
+					SNew(SPixelIcon).Icon(Icon).Scale(3.f)
 				]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 				[
-					SAssignNew(OutText, SPixelText).Text(Text).Scale(TextScale).Color(Ink).WrapWidth(480.f) // narrow enough to stay clear of the captain's log on the right
+					SAssignNew(OutText, SPixelText).Text(Text).Scale(TextScale).Color(Ink).WrapWidth(760.f)
 				]
 			]
 		];

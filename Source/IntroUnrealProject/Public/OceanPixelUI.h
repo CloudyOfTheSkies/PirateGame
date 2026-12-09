@@ -37,6 +37,8 @@ namespace OceanPixelUI
 		Anchor,
 		XMark,  // X marks the spot
 		Coin,
+		Sun,
+		Moon,   // a crescent
 		Count
 	};
 

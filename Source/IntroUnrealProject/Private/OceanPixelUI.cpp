@@ -1,5 +1,7 @@
 #include "OceanPixelUI.h"
 
+#include "OceanTitleArt.h"
+
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
@@ -1250,8 +1252,38 @@ namespace
 		return *Glyphs;
 	}
 
-	/** Scale2x (EPX): twice the pixels, with corners rounded and diagonals smoothed. */
-	FBits Scale2x(const FBits& In)
+	/**
+	 * The corners of straight stems, which the smoothing must leave square: the left side of B, D, E, F, P and R, the
+	 * foot of L, b, d, u... Rounded, a D reads as an O and a B as an 8. A corner pixel has ink on one side across and
+	 * one side up or down, and the stem it turns from is at least 3 pixels long (shorter turns, as in 7, Z or e, are
+	 * curves and still get rounded).
+	 */
+	FBits SquareCorners(const FBits& In)
+	{
+		FBits O(In.W, In.H);
+		for (int32 Y = 0; Y < In.H; ++Y)
+		{
+			for (int32 X = 0; X < In.W; ++X)
+			{
+				const bool Up = In.Get(X, Y - 1), Down = In.Get(X, Y + 1), Left = In.Get(X - 1, Y), Right = In.Get(X + 1, Y);
+				if (!In.Get(X, Y) || Up == Down || Left == Right)
+				{
+					continue;
+				}
+				const int32 Dy = Down ? 1 : -1;
+				int32 Run = 1;
+				while (In.Get(X, Y + Run * Dy))
+				{
+					++Run;
+				}
+				O.Set(X, Y, Run >= 3);
+			}
+		}
+		return O;
+	}
+
+	/** Scale2x (EPX): twice the pixels, with corners rounded and diagonals smoothed (except the Keep pixels' corners). */
+	FBits Scale2x(const FBits& In, const FBits* Keep = nullptr)
 	{
 		FBits O(In.W * 2, In.H * 2);
 		for (int32 Y = 0; Y < In.H; ++Y)
@@ -1259,6 +1291,14 @@ namespace
 			for (int32 X = 0; X < In.W; ++X)
 			{
 				const bool E = In.Get(X, Y), A = In.Get(X, Y - 1), B = In.Get(X + 1, Y), C = In.Get(X - 1, Y), D = In.Get(X, Y + 1);
+				if (Keep && Keep->Get(X, Y))
+				{
+					O.Set(2 * X, 2 * Y, E);
+					O.Set(2 * X + 1, 2 * Y, E);
+					O.Set(2 * X, 2 * Y + 1, E);
+					O.Set(2 * X + 1, 2 * Y + 1, E);
+					continue;
+				}
 				O.Set(2 * X, 2 * Y, (C == A && C != D && A != B) ? A : E);
 				O.Set(2 * X + 1, 2 * Y, (A == B && A != C && B != D) ? B : E);
 				O.Set(2 * X, 2 * Y + 1, (D == C && D != B && C != A) ? C : E);
@@ -1268,8 +1308,8 @@ namespace
 		return O;
 	}
 
-	/** Scale3x (AdvMAME3x). */
-	FBits Scale3x(const FBits& In)
+	/** Scale3x (AdvMAME3x), except the Keep pixels' corners. */
+	FBits Scale3x(const FBits& In, const FBits* Keep = nullptr)
 	{
 		FBits O(In.W * 3, In.H * 3);
 		for (int32 Y = 0; Y < In.H; ++Y)
@@ -1280,7 +1320,7 @@ namespace
 				const bool D = In.Get(X - 1, Y), E = In.Get(X, Y), F = In.Get(X + 1, Y);
 				const bool G = In.Get(X - 1, Y + 1), H = In.Get(X, Y + 1), I = In.Get(X + 1, Y + 1);
 				bool Px[9] = { E, E, E, E, E, E, E, E, E };
-				if (B != H && D != F)
+				if (B != H && D != F && !(Keep && Keep->Get(X, Y)))
 				{
 					Px[0] = D == B ? D : E;
 					Px[1] = ((D == B && E != C) || (B == F && E != A)) ? B : E;
@@ -1302,11 +1342,14 @@ namespace
 
 	FBits Upscale(const FBits& In, int32 R)
 	{
+		// The stem corners are kept square in the design's pixels; 4x smooths the result once more, which only takes
+		// one fine pixel off those corners.
+		const FBits Keep = SquareCorners(In);
 		switch (R)
 		{
-		case 2: return Scale2x(In);
-		case 3: return Scale3x(In);
-		case 4: return Scale2x(Scale2x(In));
+		case 2: return Scale2x(In, &Keep);
+		case 3: return Scale3x(In, &Keep);
+		case 4: return Scale2x(Scale2x(In, &Keep));
 		default: return In;
 		}
 	}
@@ -1417,6 +1460,7 @@ namespace
 		TMap<int32, FFrameArt> Frames;
 		TMap<int32, FSlateBrush> Icons;
 		TMap<int32, FSlateBrush> Ropes;
+		TMap<uint32, FSlateBrush> Titles;
 	};
 
 	FShared& Shared()
@@ -1513,6 +1557,21 @@ namespace
 		}
 		const FImage Img = RopeImage(K);
 		return S.Ropes.Add(K, ImageBrush(MakeTexture(Img, FString::Printf(TEXT("OceanPixelRope%d"), K)), Img, ESlateBrushTileType::Horizontal));
+	}
+
+	/** A line of title lettering, made once for each text, size and style. */
+	const FSlateBrush& GetTitle(const FString& Text, int32 K, bool bInk)
+	{
+		FShared& S = Shared();
+		const uint32 Key = FCrc::StrCrc32(*FString::Printf(TEXT("%d %d %s"), K, bInk ? 1 : 0, *Text));
+		if (const FSlateBrush* Found = S.Titles.Find(Key))
+		{
+			return *Found;
+		}
+		OceanTitleArt::FArt Art = OceanTitleArt::Draw(Text, K, bInk ? OceanTitleArt::EStyle::Ink : OceanTitleArt::EStyle::Gold);
+		FImage Img(Art.W, Art.H);
+		Img.P = MoveTemp(Art.Pixels);
+		return S.Titles.Add(Key, ImageBrush(MakeTexture(Img, TEXT("OceanPixelTitle")), Img));
 	}
 
 	/** Local offset that puts the widget's top left corner on a whole screen pixel (so no art pixel is split). */
@@ -1937,6 +1996,37 @@ int32 SPixelText::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeome
 }
 
 // ----------------------------------------------------------------------------------------------------
+// SPixelTitle
+// ----------------------------------------------------------------------------------------------------
+
+FVector2D SPixelTitle::ComputeDesiredSize(float) const
+{
+	using namespace OceanPixelUI;
+	if (!IsInGameThread())
+	{
+		return FVector2D::ZeroVector;
+	}
+	return FVector2D(GetTitle(Text, Res(Scale), bInk).GetImageSize()) * FinePx();
+}
+
+int32 SPixelTitle::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
+	int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
+{
+	using namespace OceanPixelUI;
+	if (!IsInGameThread())
+	{
+		return LayerId;
+	}
+	NoteGeometryScale(AllottedGeometry.Scale);
+	const FSlateBrush& Brush = GetTitle(Text, Res(Scale), bInk);
+	const float F = FinePx();
+	const FVector2f Size = Brush.GetImageSize() * F;
+	DrawArt(OutDrawElements, LayerId, AllottedGeometry, Brush, SnapOffset(AllottedGeometry), 0.f, 0.f, Size.X, Size.Y, F,
+		FLinearColor(1.f, 1.f, 1.f, InWidgetStyle.GetColorAndOpacityTint().A));
+	return LayerId;
+}
+
+// ----------------------------------------------------------------------------------------------------
 // SPixelFrame, SPixelButton, SPixelIcon, SPixelRope
 // ----------------------------------------------------------------------------------------------------
 
@@ -2011,7 +2101,7 @@ int32 SPixelButton::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeo
 {
 	using namespace OceanPixelUI;
 	const EFrame F = IsButtonPressed() ? EFrame::PlankPressed : (IsButtonHovered() ? EFrame::PlankHover : EFrame::Plank);
-	FLinearColor Fill = Tint;
+	FLinearColor Fill = Tint.Get();
 	if (IsButtonPressed())
 	{
 		Fill *= 0.78f;
@@ -2020,7 +2110,7 @@ int32 SPixelButton::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeo
 	{
 		Fill *= 1.12f;
 	}
-	Fill.A = Tint.A * InWidgetStyle.GetColorAndOpacityTint().A;
+	Fill.A = Tint.Get().A * InWidgetStyle.GetColorAndOpacityTint().A;
 	PaintFrame(F, AllottedGeometry, OutDrawElements, LayerId, Scale, Fill);
 	return SCompoundWidget::OnPaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId + 2, InWidgetStyle, bParentEnabled);
 }
@@ -2058,4 +2148,217 @@ int32 SPixelRope::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeome
 FVector2D SPixelRope::ComputeDesiredSize(float) const
 {
 	return FVector2D(8.0, 5.0 * OceanPixelUI::Unit(Scale));
+}
+
+SPixelFit::SPixelFit()
+	: Versions(this)
+{
+}
+
+void SPixelFit::Construct(const FArguments& InArgs, const TArray<TSharedRef<SWidget>>& InVersions)
+{
+	bByWidth = InArgs._ByWidth;
+	for (const TSharedRef<SWidget>& V : InVersions)
+	{
+		Versions.Add(V);
+	}
+}
+
+void SPixelFit::OnArrangeChildren(const FGeometry& AllottedGeometry, FArrangedChildren& ArrangedChildren) const
+{
+	const int32 N = Versions.Num();
+	if (N == 0)
+	{
+		return;
+	}
+	// (Every version has its desired size: the prepass measures all of a panel's children.)
+	const FVector2D Size = AllottedGeometry.GetLocalSize();
+	int32 Pick = N - 1;
+	for (int32 i = 0; i < N; ++i)
+	{
+		const FVector2D Wants = Versions.GetChildAt(i)->GetDesiredSize();
+		if (bByWidth ? Wants.X <= Size.X + 0.5 : Wants.Y <= Size.Y + 0.5)
+		{
+			Pick = i;
+			break;
+		}
+	}
+	LastPick = Pick;
+	const TSharedRef<const SWidget> Chosen = Versions.GetChildAt(Pick);
+	const TSharedRef<SWidget> Child = ConstCastSharedRef<SWidget>(Chosen);
+	ArrangedChildren.AddWidget(Child->GetVisibility(),
+		AllottedGeometry.MakeChild(Child, FVector2D(0.0, 0.0), bByWidth ? Size : FVector2D(Size.X, Child->GetDesiredSize().Y)));
+}
+
+FVector2D SPixelFit::ComputeDesiredSize(float) const
+{
+	const int32 N = Versions.Num();
+	if (N == 0)
+	{
+		return FVector2D::ZeroVector;
+	}
+	// By width, the height of the version shown last time (the smaller ones are lower), and no more width than the narrowest needs.
+	return bByWidth ? FVector2D(Versions.GetChildAt(N - 1)->GetDesiredSize().X, Versions.GetChildAt(FMath::Clamp(LastPick, 0, N - 1))->GetDesiredSize().Y)
+		: Versions.GetChildAt(0)->GetDesiredSize();
+}
+
+
+// ----------------------------------------------------------------------------------------------------
+// SPixelSlider, SPixelSwatch
+// ----------------------------------------------------------------------------------------------------
+
+void SPixelSlider::Construct(const FArguments& InArgs)
+{
+	Value = InArgs._Value;
+	OnChanged = InArgs._OnChanged;
+	Scale = InArgs._Scale;
+}
+
+FVector2D SPixelSlider::ComputeDesiredSize(float) const
+{
+	return FVector2D(200.0, 14.0 * OceanPixelUI::Unit(Scale));
+}
+
+int32 SPixelSlider::OnPaint(const FPaintArgs& Args, const FGeometry& Geo, const FSlateRect& Cull, FSlateWindowElementList& Out, int32 Layer,
+	const FWidgetStyle& Style, bool bParentEnabled) const
+{
+	using namespace OceanPixelUI;
+	NoteGeometryScale(Geo.Scale);
+	const FSlateBrush* White = FCoreStyle::Get().GetBrush("WhiteBrush");
+	const FVector2f Size = FVector2f(Geo.GetLocalSize());
+	const float U = Unit(Scale);
+	const float Knob = 11.f * U;
+	const float X0 = Knob * 0.5f, X1 = Size.X - Knob * 0.5f;
+	const float V = FMath::Clamp(Value.Get(), 0.f, 1.f);
+	const float Kx = FMath::Lerp(X0, X1, V);
+	const float Ty = Size.Y * 0.5f - 2.f * U, Th = 4.f * U;
+	auto Box = [&](float X, float Y, float W, float H, const FLinearColor& C, int32 L)
+	{
+		FSlateDrawElement::MakeBox(Out, L, Geo.ToPaintGeometry(FVector2f(W, H), FSlateLayoutTransform(FVector2f(X, Y))), White, ESlateDrawEffect::None, C);
+	};
+	// The groove (dark, with a light lower lip), gold up to the coin.
+	Box(X0 - U, Ty - U, X1 - X0 + 2.f * U, Th + 2.f * U, Color::DarkOutline(), Layer);
+	Box(X0, Ty, X1 - X0, Th, Color::Srgb(70, 44, 22), Layer + 1);
+	Box(X0, Ty + Th - U, X1 - X0, U, Color::Srgb(120, 84, 48), Layer + 1);
+	Box(X0, Ty, Kx - X0, Th, Color::Srgb(236, 188, 62), Layer + 2);
+	Box(X0, Ty, Kx - X0, U, Color::Srgb(255, 236, 150), Layer + 2);
+	// Ten notches along it.
+	for (int32 i = 0; i <= 10; ++i)
+	{
+		Box(FMath::RoundToFloat(FMath::Lerp(X0, X1, i / 10.f)), Ty + Th + 2.f * U, U, (i % 5 == 0 ? 3.f : 2.f) * U, Color::FadedInk(), Layer + 1);
+	}
+	const FIntPoint Ic = IconSize(EIcon::Coin);
+	PaintIcon(EIcon::Coin, Geo, Out, Layer + 3, Scale, FVector2f(Kx - Ic.X * U * 0.5f, Size.Y * 0.5f - Ic.Y * U * 0.5f));
+	return Layer + 3;
+}
+
+FReply SPixelSlider::OnMouseButtonDown(const FGeometry& Geo, const FPointerEvent& E)
+{
+	if (E.GetEffectingButton() != EKeys::LeftMouseButton)
+	{
+		return FReply::Unhandled();
+	}
+	bDragging = true;
+	SetFrom(Geo, E);
+	return FReply::Handled().CaptureMouse(SharedThis(this));
+}
+
+FReply SPixelSlider::OnMouseMove(const FGeometry& Geo, const FPointerEvent& E)
+{
+	if (bDragging && HasMouseCapture())
+	{
+		SetFrom(Geo, E);
+		return FReply::Handled();
+	}
+	return FReply::Unhandled();
+}
+
+FReply SPixelSlider::OnMouseButtonUp(const FGeometry& Geo, const FPointerEvent& E)
+{
+	if (bDragging)
+	{
+		bDragging = false;
+		return FReply::Handled().ReleaseMouseCapture();
+	}
+	return FReply::Unhandled();
+}
+
+FCursorReply SPixelSlider::OnCursorQuery(const FGeometry&, const FPointerEvent&) const
+{
+	return FCursorReply::Cursor(EMouseCursor::Hand);
+}
+
+void SPixelSlider::SetFrom(const FGeometry& Geo, const FPointerEvent& E)
+{
+	const float U = OceanPixelUI::Unit(Scale);
+	const float Knob = 11.f * U;
+	const float W = float(Geo.GetLocalSize().X);
+	const float X = float(Geo.AbsoluteToLocal(E.GetScreenSpacePosition()).X);
+	const float V = FMath::Clamp((X - Knob * 0.5f) / FMath::Max(W - Knob, 1.f), 0.f, 1.f);
+	if (OnChanged)
+	{
+		OnChanged(V);
+	}
+}
+
+void SPixelSwatch::Construct(const FArguments& InArgs)
+{
+	Colour = InArgs._Colour;
+	Selected = InArgs._Selected;
+	OnClicked = InArgs._OnClicked;
+	Scale = InArgs._Scale;
+}
+
+FVector2D SPixelSwatch::ComputeDesiredSize(float) const
+{
+	const float U = OceanPixelUI::Unit(Scale);
+	return FVector2D(14.0 * U, 14.0 * U);
+}
+
+int32 SPixelSwatch::OnPaint(const FPaintArgs& Args, const FGeometry& Geo, const FSlateRect& Cull, FSlateWindowElementList& Out, int32 Layer,
+	const FWidgetStyle& Style, bool bParentEnabled) const
+{
+	using namespace OceanPixelUI;
+	NoteGeometryScale(Geo.Scale);
+	const FSlateBrush* White = FCoreStyle::Get().GetBrush("WhiteBrush");
+	const float U = Unit(Scale);
+	const float S = FMath::Min(float(Geo.GetLocalSize().X), float(Geo.GetLocalSize().Y));
+	auto Box = [&](float X, float Y, float W, float H, const FLinearColor& C, int32 L)
+	{
+		FSlateDrawElement::MakeBox(Out, L, Geo.ToPaintGeometry(FVector2f(W, H), FSlateLayoutTransform(FVector2f(X, Y))), White, ESlateDrawEffect::None, C);
+	};
+	const bool bOn = Selected.Get(false);
+	const bool bHover = IsHovered();
+	// Dark outline, a wooden (or gold, when chosen) frame two pixels wide, then the colour with a light top edge.
+	Box(0.f, 0.f, S, S, Color::DarkOutline(), Layer);
+	const FLinearColor Frame = bOn ? Color::Gold() : (bHover ? Color::Srgb(196, 150, 96) : Color::Srgb(132, 92, 52));
+	Box(U, U, S - 2.f * U, S - 2.f * U, Frame, Layer + 1);
+	if (bOn)
+	{
+		Box(U, U, S - 2.f * U, U, Color::Srgb(255, 236, 150), Layer + 2);
+	}
+	const float In = 3.f * U;
+	Box(In, In, S - 2.f * In, S - 2.f * In, Color::DarkOutline(), Layer + 2);
+	const FLinearColor Lin = FLinearColor::FromSRGBColor(Colour.ToFColor(false));
+	Box(In + U, In + U, S - 2.f * In - 2.f * U, S - 2.f * In - 2.f * U, Lin, Layer + 3);
+	Box(In + U, In + U, S - 2.f * In - 2.f * U, U, FMath::Lerp(Lin, FLinearColor::White, 0.35f), Layer + 4);
+	return Layer + 4;
+}
+
+FReply SPixelSwatch::OnMouseButtonDown(const FGeometry& Geo, const FPointerEvent& E)
+{
+	if (E.GetEffectingButton() != EKeys::LeftMouseButton)
+	{
+		return FReply::Unhandled();
+	}
+	if (OnClicked)
+	{
+		OnClicked();
+	}
+	return FReply::Handled();
+}
+
+FCursorReply SPixelSwatch::OnCursorQuery(const FGeometry&, const FPointerEvent&) const
+{
+	return FCursorReply::Cursor(EMouseCursor::Hand);
 }

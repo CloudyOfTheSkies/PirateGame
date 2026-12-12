@@ -319,7 +319,7 @@ void ProcTextures::Grass(int32 Style, int32 Size, TArray<FColor>& Out)
 	const float Area = Scale * Scale;
 	FPaintCanvas C(Size, FLinearColor::Black);
 	// Soil underneath, darker in hollows.
-	const FLinearColor Soil = Style == 1 ? FLinearColor(0.12f, 0.09f, 0.05f) : FLinearColor(0.055f, 0.04f, 0.025f);
+	const FLinearColor Soil = Style == 1 ? FLinearColor(0.12f, 0.09f, 0.05f) : (Style == 2 ? FLinearColor(0.034f, 0.046f, 0.018f) : FLinearColor(0.055f, 0.04f, 0.025f));
 	GrainyBase(C, Soil, 0.2f, 0.05f, Seed);
 	switch (Style)
 	{
@@ -330,7 +330,7 @@ void ProcTextures::Grass(int32 Style, int32 Size, TArray<FColor>& Out)
 		PaintBlades(C, Rng, int32(9000 * Area), 12.f, 30.f, 2.6f, FLinearColor(0.05f, 0.07f, 0.02f), FLinearColor(0.10f, 0.12f, 0.04f));
 		PaintBlades(C, Rng, int32(24000 * Area), 22.f, 60.f, 2.8f, FLinearColor(0.20f, 0.15f, 0.06f), FLinearColor(0.42f, 0.33f, 0.15f));
 		break;
-	case 2: // Forest floor: moss, fallen leaves, twigs and a few blades.
+	case 2: // Forest floor: green with moss and thin grass, with fallen leaves and twigs lying on it.
 	{
 		C.Multiply([&](float U, float V)
 		{
@@ -340,12 +340,13 @@ void ProcTextures::Grass(int32 Style, int32 Size, TArray<FColor>& Out)
 		{
 			// Moss tufts.
 			const float M = TileFbm(X / C.Size, Y / C.Size, 8, 4, Seed + 1u);
-			if (M > -0.05f)
+			if (M > -0.25f)
 			{
-				C.Disc(X, Y, Rng.Range(1.f, 2.5f) * Scale, Mix(FLinearColor(0.03f, 0.06f, 0.015f), FLinearColor(0.07f, 0.11f, 0.025f), Rng.Unit()));
+				C.Disc(X, Y, Rng.Range(1.f, 2.5f) * Scale, Mix(FLinearColor(0.03f, 0.065f, 0.015f), FLinearColor(0.07f, 0.13f, 0.025f), Rng.Unit()));
 			}
 		});
-		Scatter(C, Rng, int32(1300 * Area), [&](float X, float Y)
+		PaintBlades(C, Rng, int32(20000 * Area), 15.f, 42.f, 2.8f, FLinearColor(0.03f, 0.07f, 0.015f), FLinearColor(0.085f, 0.165f, 0.032f));
+		Scatter(C, Rng, int32(650 * Area), [&](float X, float Y)
 		{
 			const FLinearColor LeafC = Mix(FLinearColor(0.07f, 0.035f, 0.015f), FLinearColor(0.16f, 0.10f, 0.035f), Rng.Unit()) * Rng.Range(0.7f, 1.1f);
 			C.Leaf(X, Y, Rng.Range(6.f, 14.f) * Scale, Rng.Range(3.f, 6.f) * Scale, Rng.Range(0.f, 2.f * PI), LeafC);
@@ -356,7 +357,7 @@ void ProcTextures::Grass(int32 Style, int32 Size, TArray<FColor>& Out)
 			C.Blade(X, Y, FMath::Cos(A), FMath::Sin(A), Rng.Range(40.f, 130.f) * Scale, Rng.Range(3.f, 6.f) * Scale, FLinearColor(0.10f, 0.07f, 0.045f),
 				FLinearColor(0.16f, 0.11f, 0.07f));
 		});
-		PaintBlades(C, Rng, int32(7000 * Area), 15.f, 40.f, 2.6f, FLinearColor(0.03f, 0.065f, 0.015f), FLinearColor(0.08f, 0.15f, 0.03f));
+		PaintBlades(C, Rng, int32(5000 * Area), 15.f, 40.f, 2.6f, FLinearColor(0.03f, 0.065f, 0.015f), FLinearColor(0.08f, 0.15f, 0.03f));
 		break;
 	}
 	case 3: // Alpine turf: short, dense and olive-brown, with little stones.
@@ -842,9 +843,10 @@ void Equalize(TArray<float>& V)
 
 void ProcTextures::CloudCover(int32 Size, TArray<FColor>& Out)
 {
-	TArray<float> R, G;
+	TArray<float> R, G, B;
 	R.SetNumUninitialized(Size * Size);
 	G.SetNumUninitialized(Size * Size);
+	B.SetNumUninitialized(Size * Size);
 	ParallelFor(Size, [&](int32 Y)
 	{
 		for (int32 X = 0; X < Size; ++X)
@@ -856,14 +858,17 @@ void ProcTextures::CloudCover(int32 Size, TArray<FColor>& Out)
 			const float Small = TileFbm(U, V, 6, 5, 83u) + 0.5f * TileWorley3(Q * 10.f, 10, 89u) + 0.25f * TileWorley3(Q * 20.f, 20, 97u);
 			R[Y * Size + X] = Big;
 			G[Y * Size + X] = Small;
+			// Smooth and broad: how high each cloud's base sits.
+			B[Y * Size + X] = TileFbm(U, V, 2, 3, 101u);
 		}
 	});
 	Equalize(R);
 	Equalize(G);
+	Equalize(B);
 	Out.SetNumUninitialized(Size * Size);
 	for (int32 i = 0; i < Size * Size; ++i)
 	{
-		Out[i] = FColor(uint8(FMath::RoundToInt32(R[i] * 255.f)), uint8(FMath::RoundToInt32(G[i] * 255.f)), 0, 255);
+		Out[i] = FColor(uint8(FMath::RoundToInt32(R[i] * 255.f)), uint8(FMath::RoundToInt32(G[i] * 255.f)), uint8(FMath::RoundToInt32(B[i] * 255.f)), 255);
 	}
 }
 

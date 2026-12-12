@@ -1,0 +1,5 @@
+# Remade by the scripts in Scripts/
+/Work/
+/Preview/
+*.blend1
+__pycache__/

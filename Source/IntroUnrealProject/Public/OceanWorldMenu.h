@@ -14,18 +14,23 @@ class SVerticalBox;
 UENUM()
 enum class EOceanMenuPage : uint8
 {
-	Games,      // Esc while playing: New Game / Play Another Game / Esc
-	Main,       // Esc on the games screen: Quit / Games
+	Games,      // the voyage so far and the keys (what Esc opens)
+	Main,       // (no longer a page of its own: shows the voyage)
 	OtherGames, // Play Another Game: your other ocean worlds and the project's other levels
+	Settings,   // Settings: the render distance
+	Character,  // Pirate: how your pirate looks (OceanCharacterPage), with the camera in front of them
 };
 
 /**
  * The ocean world's game menu (built in code, no widget Blueprint needed), drawn in the pirate pixel-art style of
- * OceanPixelUI: a wooden frame with gold corners round a parchment filling most of the screen, big plank buttons on
- * the left and boards on the right with the voyage so far (world, time of day, time played, waypoints) and the keys.
- *  - Esc while playing opens the Games screen: New Game, Play Another Game, Esc.
- *  - Esc (the key or the button) there opens the Main menu: Quit, Games. Games goes back to the Games screen.
- *  - M (or "Back to the game") closes the menu from any screen.
+ * OceanPixelUI over the game: the title in the top left corner, a page in the middle, and a wooden rail along the
+ * bottom with every choice in one row (Continue, New Voyage, Other Games, Settings, Quit).
+ *  - Esc while playing opens it on the voyage: the voyage so far (world, time, time played, waypoints) and the keys.
+ *  - Other Games and Settings open their page on parchment in the middle (their button lit); a second click, or Esc,
+ *    goes back to the voyage. Settings: Render Distance opens a slider and buttons (100 m to 12,000 m).
+ *  - Pirate opens the Character page: the camera swings round in front of the player and a board on the right
+ *    changes how they look (the game runs on behind it, so the coat blows and the changes show).
+ *  - Esc on the voyage, M anywhere, or Continue closes the menu.
  */
 UCLASS()
 class INTROUNREALPROJECT_API UOceanWorldMenu : public UUserWidget
@@ -42,8 +47,10 @@ public:
 
 	void ShowPage(EOceanMenuPage Page);
 	EOceanMenuPage GetPage() const { return CurrentPage; }
+	/** Opens (or folds away) the slider under Render Distance on the Settings page. */
+	void SetRenderEditOpen(bool bOpenIt) { bRenderEditOpen = bOpenIt; }
 
-	/** What the Esc key does while the menu is open: Games -> Main -> Games; Play Another Game -> Games. */
+	/** What the Esc key does while the menu is open: back to the voyage, and from the voyage back to the game. */
 	void HandleEscape();
 
 	/** Start an ocean world from a seed (bContinue: put the player back where they were in it) or another level. */
@@ -58,29 +65,44 @@ protected:
 	void HandleQuit();
 
 private:
-	/** A screen: the title between two skulls, its name under it, a rope, then whatever the screen holds. */
-	TSharedRef<SVerticalBox> MakePage(const FString& Title, const FString& Subtitle);
-	/** The board on the Games screen: world, time of day, time played and waypoints, then the keys. */
-	TSharedRef<SWidget> MakeVoyageBoard();
-	/** The board on the Main menu: how to play. */
-	TSharedRef<SWidget> MakeControlsBoard();
+	/**
+	 * The board on the Games screen: world, time of day, time played and waypoints, then the keys. Step: which of
+	 * OceanMenu::BoardSizes (each board is built at every size and shows the biggest that fits the screen).
+	 */
+	TSharedRef<SWidget> MakeVoyageBoard(int32 Step);
+	/** The board beside it: how to play. */
+	TSharedRef<SWidget> MakeControlsBoard(int32 Step);
 	/** Fills in the voyage board (when the menu opens). */
 	void RefreshVoyage();
 	void FillOtherGames();
+	/** Sets the render distance (m), keeps it in the save and shows it. */
+	void SetRenderDistance(float Meters);
+	void RefreshSettings();
 	void SetStatus(const FString& Text);
 	bool IsNightNow() const;
 
 	TWeakObjectPtr<AProceduralOceanWorld> OceanWorld;
 
 	TSharedPtr<SWidgetSwitcher> Switcher;
-	TSharedPtr<SPixelText> SeedText;
-	TSharedPtr<SPixelText> TimeText;
-	TSharedPtr<SPixelText> PlayedText;
-	TSharedPtr<SPixelText> WaypointsText;
+	// The voyage board's lines, one per size the board is built at.
+	TArray<TSharedPtr<SPixelText>> SeedTexts;
+	TArray<TSharedPtr<SPixelText>> TimeTexts;
+	TArray<TSharedPtr<SPixelText>> PlayedTexts;
+	TArray<TSharedPtr<SPixelText>> WaypointsTexts;
 	TSharedPtr<SPixelText> StatusText;
+	TSharedPtr<SPixelText> PageNameText; // under the title: which page is open
 	TSharedPtr<SScrollBox> OtherList;
+	// The settings page's button and number, one per size the page is built at.
+	TArray<TSharedPtr<SPixelText>> RenderButtonTexts;
+	TArray<TSharedPtr<SPixelText>> RenderValueTexts;
+	/** The slider and buttons under Render Distance are open. */
+	bool bRenderEditOpen = false;
 
 	EOceanMenuPage CurrentPage = EOceanMenuPage::Games;
 	bool bOpen = false;
+	/** The menu paused the game when it opened (the Character page lets it run while it is up). */
+	bool bPausedGame = true;
+	/** Leaving the Character page: back to the player's own camera, and the look saved. */
+	void LeaveCharacterPage();
 	bool bLeaving = false;
 };

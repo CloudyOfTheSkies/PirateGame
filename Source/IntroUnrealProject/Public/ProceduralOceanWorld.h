@@ -20,6 +20,7 @@ class APhysicsVolume;
 struct FProcTerrainChunkData;
 struct FProcCaveBuildResult;
 struct FProcNaniteChunk;
+struct FProcFoliageCell;
 
 /** How much a plant grows in each biome, relative to its density (0 = never there). */
 USTRUCT(BlueprintType)
@@ -236,6 +237,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Terrain", meta = (ClampMin = "1"))
 	int32 MaxChunkUploadsPerFrame = 8;
 
+	/** In an endless world, the land is built this far round the player (m); further out there is only the sea. */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Terrain", meta = (ClampMin = "1000"))
+	float GenerationRadiusM = 10000.f;
+
 	// --- Ocean ---
 
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Ocean")
@@ -311,7 +316,11 @@ public:
 
 	/** What the player character looks like in this world (it must use the mannequin skeleton). Empty: keep its own mesh. */
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Player")
-	TSoftObjectPtr<class USkeletalMesh> PlayerMesh = TSoftObjectPtr<class USkeletalMesh>(FSoftObjectPath(TEXT("/Game/OceanWorld/Characters/SKM_OW_Pirate.SKM_OW_Pirate")));
+	TSoftObjectPtr<class USkeletalMesh> PlayerMesh = TSoftObjectPtr<class USkeletalMesh>(FSoftObjectPath(TEXT("/Game/OceanWorld/Characters/SKM_OW_PirateBlender.SKM_OW_PirateBlender")));
+
+	/** How hard the wind blows the player's coat (1 = as hard as the weather's wind). */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Player", meta = (ClampMin = "0"))
+	float CoatWindStrength = 1.f;
 
 	/** Rebuild everything (after changing settings). */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "Ocean World")
@@ -363,11 +372,31 @@ public:
 	const TArray<FOceanWaypoint>& GetWaypoints() const { return Waypoints; }
 	FOceanWorldStats GetWorldStats() const;
 	const class UOceanWorldMenu* GetMenu() const { return Menu; }
+
+	/** How the player's pirate looks (the menu's Character page). bSave keeps it for next time (and every world). */
+	const FPirateLook& GetPlayerLook() const { return PlayerLook; }
+	void SetPlayerLook(const FPirateLook& Look, bool bSave);
+	/** The Character page's camera: it swings round in front of the player, framed to the left of the page. */
+	void BeginCharacterView();
+	void EndCharacterView();
+	/** Walks the Character page's camera round the player (degrees). */
+	void TurnCharacterView(float DeltaYaw);
+	bool IsCharacterViewOn() const { return bCharacterView; }
 	bool IsDebugOverlayShown() const;
 	/** Day and night (the time, how light it is). */
 	const class UOceanSkyCycle* GetSkyCycle() const { return SkyCycle; }
 	/** Wind and weather. */
 	const class UOceanWeather* GetWeather() const { return Weather; }
+
+	/**
+	 * How far the land, plants, caves and wrecks are drawn (m, MinRenderDistanceM..MaxRenderDistanceM); the sea and the
+	 * sky always reach the horizon, and a short distance thickens the haze so the land fades out instead of ending.
+	 * Kept in the save (the Settings screen of the menu changes it).
+	 */
+	void SetRenderDistance(float Meters, bool bSave);
+	float GetRenderDistance() const { return RenderDistanceM; }
+	static constexpr float MinRenderDistanceM = 100.f;
+	static constexpr float MaxRenderDistanceM = 12000.f;
 
 #if WITH_EDITOR
 	/**
@@ -413,6 +442,10 @@ protected:
 	/** Wind and weather: clouds, rain, snow, fog, storms, and the wind in the trees and on the sea. */
 	UPROPERTY(VisibleAnywhere, Category = "Ocean World")
 	TObjectPtr<class UOceanWeather> Weather;
+
+	/** The wind cloth feels (the pirate's coat): the weather's wind where the player is, with a quick flutter on top. */
+	UPROPERTY(VisibleAnywhere, Category = "Ocean World")
+	TObjectPtr<class UWindDirectionalSourceComponent> CoatWind;
 
 private:
 	// --- shared ---
@@ -511,9 +544,19 @@ private:
 	};
 	void UpdateFoliage(const FVector& View);
 	class UInstancedStaticMeshComponent* AcquireFoliageComponent(int32 Type, int32 Variant);
+	/** Draws the player's camera in under the crowns of the trees around them, where it would end up in the leaves. */
+	void KeepCameraOutOfCrowns(float DeltaSeconds);
+	struct FCrown { FVector Center; FVector Radii; };
+	TArray<FCrown> NearCrowns;
+	FVector NearCrownsAt = FVector(1e30);
+	double NearCrownsTime = 0.0;
+	float CrownArmSet = -1.f;  // the camera arm's length as we last set it
+	float CrownArmFull = 0.f;  // and as it is when there is nothing in the way
+	/** True for the trees, whose roots are laid along the slope of the ground (two custom floats per instance, see M_OW_Vegetation). */
+	bool HasRoots(const FProcFoliageType& Type) const;
 	/** Per cell, one component per variant that has instances there (owned through FoliageComponents). */
 	TMap<FFoliageCellKey, TArray<class UInstancedStaticMeshComponent*>> FoliageCells;
-	TMap<FFoliageCellKey, UE::Tasks::TTask<TSharedPtr<TArray<TArray<FTransform>>>>> PendingFoliage;
+	TMap<FFoliageCellKey, UE::Tasks::TTask<TSharedPtr<FProcFoliageCell>>> PendingFoliage;
 	/** Spare components per (type << 16 | variant). */
 	TMap<uint32, TArray<class UInstancedStaticMeshComponent*>> FoliagePool;
 
@@ -522,10 +565,23 @@ private:
 
 	// --- ocean / player ---
 	void UpdateOcean(const FVector& CameraLocation);
+	/** Makes the round sea meshes (in place of the flat planes, which are too coarse to carry waves). */
+	void CreateSeaMeshes();
 	void SetupPlayer();
 	/** Puts PlayerMesh on the player's character (again after a respawn). */
 	void ApplyPlayerMesh();
 	TWeakObjectPtr<class ACharacter> PlayerMeshAppliedTo;
+	FPirateLook PlayerLook;
+	bool bPlayerLookLoaded = false;
+	/** The Character page's camera, and how far it has been walked round from the player's front. */
+	UPROPERTY(Transient)
+	TObjectPtr<class ACameraActor> CharacterCamera;
+	float CharacterViewYaw = 0.f;
+	bool bCharacterView = false;
+	void PlaceCharacterCamera(bool bJump);
+	/** Blows the coat (and any other cloth) about with the weather's wind. */
+	void UpdateCoatWind(float DeltaSeconds);
+	double CoatWindTime = 0.0;
 	void KeepPlayerAboveGround();
 	void HandleGameKeys();
 	void OnEscapePressed();
@@ -565,6 +621,15 @@ private:
 	TSharedPtr<class IInputProcessor> EscapeProcessor;
 #endif
 
+	// --- how far things are built and drawn ---
+	float RenderDistanceM = 10000.f;
+	/** The render distance (cm); unlimited in the editor preview. */
+	double RenderDistanceCm() const;
+	/** Land is built this far round the player (cm): GenerationRadiusM, or further if it is drawn further. */
+	double GenerationRadiusCm() const { return double(FMath::Max(GenerationRadiusM, RenderDistanceM)) * 100.0; }
+	/** How far a kind of plant is drawn (cm). */
+	double FoliageReachCm(const FProcFoliageType& Type) const;
+
 	// --- streaming budget ---
 	/** True while this frame still has time to hand finished pieces to the renderer. */
 	bool HasStreamingTime() const;
@@ -598,10 +663,21 @@ private:
 	TObjectPtr<UMaterialInstanceDynamic> WaterMID;
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInstanceDynamic> UndersideMID;
+	/** The sea while playing: a round mesh round the camera, fine close by and coarse far off, for the waves to move. */
+	UPROPERTY(Transient)
+	TObjectPtr<class UProceduralMeshComponent> SeaMesh;
+	UPROPERTY(Transient)
+	TObjectPtr<class UProceduralMeshComponent> SeaUnderMesh;
+	TWeakObjectPtr<class UTexture2D> SeaShoreTexSet;
 	FLinearColor WaterSkyReflection = FLinearColor(0.25f, 0.38f, 0.6f);
 	float UndersideBrightness = 1.2f;
 	UPROPERTY(Transient)
 	TObjectPtr<APhysicsVolume> SwimVolume;
+	double SwimDepthCm = 0.0;
+	FVector LastSwimAt = FVector(1e30);
+	double LastSwimSurface = 0.0;
+	/** Keeps the sea to swim in round the player, its top at the waves, and carries a swimmer up and down with them. */
+	void UpdateSwimWater();
 
 	FVector LastFoliageView = FVector(1e30);
 	FVector LastCaveView = FVector(1e30);
@@ -618,6 +694,7 @@ private:
 		float Hour = -1.f; // the time of day for this shot (-1: leave it)
 		int32 Weather = -1; // the weather for this shot (an EOceanWeather; -1: leave it)
 		bool bLog = false;  // with the captain's log (F12) up
+		float RenderM = -1.f; // the render distance for this shot (m; -1: 10 km)
 	};
 	void ProbeTourPixels(class APlayerController* PC, const FString& StopName);
 	void UpdateTour();
@@ -630,6 +707,7 @@ private:
 	TArray<FTourStop> TourStops;
 	int32 TourIndex = -2;
 	double TourPhaseStart = 0.0;
+	double TourFrameMs = 16.0;
 	bool bTourShotTaken = false;
 	bool bTourActive = false;
 

@@ -4,10 +4,12 @@
 #include "Framework/SlateDelegates.h"
 #include "Framework/Text/TextLayout.h"
 #include "Input/Reply.h"
+#include "Layout/Children.h"
 #include "Styling/SlateTypes.h"
 #include "Widgets/DeclarativeSyntaxSupport.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/SLeafWidget.h"
+#include "Widgets/SPanel.h"
 
 class SButton;
 
@@ -154,6 +156,36 @@ private:
 	bool bMono = false;
 };
 
+/**
+ * The lettering at the top of a menu: gold capitals carved out of the page, or a line of red ink in the same letters.
+ * Lower case comes out as small capitals. Letters, - ' and ! only.
+ */
+class INTROUNREALPROJECT_API SPixelTitle : public SLeafWidget
+{
+public:
+	SLATE_BEGIN_ARGS(SPixelTitle)
+		: _Scale(8.f)
+		, _Ink(false)
+	{}
+		SLATE_ARGUMENT(FString, Text)
+		/** As SPixelText's. */
+		SLATE_ARGUMENT(float, Scale)
+		/** Flat red ink instead of gold. */
+		SLATE_ARGUMENT(bool, Ink)
+	SLATE_END_ARGS()
+
+	void Construct(const FArguments& InArgs) { Text = InArgs._Text; Scale = InArgs._Scale; bInk = InArgs._Ink; }
+
+	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
+		int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;
+	virtual FVector2D ComputeDesiredSize(float) const override;
+
+private:
+	FString Text;
+	float Scale = 8.f;
+	bool bInk = false;
+};
+
 /** A pixel-art frame with its content inside (padding in art pixels, on top of the frame's own border). */
 class INTROUNREALPROJECT_API SPixelFrame : public SCompoundWidget
 {
@@ -195,8 +227,8 @@ public:
 		, _Padding(FMargin(6.f, 3.f))
 	{}
 		SLATE_ARGUMENT(float, Scale)
-		/** Paint on the planks (white = bare wood). */
-		SLATE_ARGUMENT(FLinearColor, Tint)
+		/** Paint on the planks (white = bare wood). It may change, e.g. to light up the button of the page that is open. */
+		SLATE_ATTRIBUTE(FLinearColor, Tint)
 		/** Art pixels between the frame and the content. */
 		SLATE_ARGUMENT(FMargin, Padding)
 		SLATE_EVENT(FOnClicked, OnClicked)
@@ -216,7 +248,7 @@ private:
 
 	TSharedPtr<SButton> Button;
 	float Scale = 3.f;
-	FLinearColor Tint = FLinearColor::White;
+	TAttribute<FLinearColor> Tint;
 	FMargin Padding;
 };
 
@@ -241,6 +273,91 @@ public:
 
 private:
 	OceanPixelUI::EIcon Icon = OceanPixelUI::EIcon::Skull;
+	float Scale = 3.f;
+};
+
+/**
+ * The same content built at a few sizes, biggest first: shows the first that fits the height it is given (the last
+ * when none does), so a board that would run out of room shrinks by whole pixel steps instead of spilling its text
+ * over its frame. Pixel art cannot simply be scaled down: its pixels would come out uneven. Each version is laid out
+ * at its own height, at the top; the panel asks for the first version's size. ByWidth: the first that fits the width
+ * instead (a row of buttons), laid out over the whole of the panel, which asks for the size of the one last shown.
+ */
+class INTROUNREALPROJECT_API SPixelFit : public SPanel
+{
+public:
+	SLATE_BEGIN_ARGS(SPixelFit) : _ByWidth(false) {}
+		SLATE_ARGUMENT(bool, ByWidth)
+	SLATE_END_ARGS()
+
+	SPixelFit();
+	void Construct(const FArguments& InArgs, const TArray<TSharedRef<SWidget>>& InVersions);
+
+	virtual void OnArrangeChildren(const FGeometry& AllottedGeometry, FArrangedChildren& ArrangedChildren) const override;
+	virtual FVector2D ComputeDesiredSize(float) const override;
+	virtual FChildren* GetChildren() override { return &Versions; }
+
+private:
+	TSlotlessChildren<SWidget> Versions;
+	bool bByWidth = false;
+	mutable int32 LastPick = 0;
+};
+
+/**
+ * A slider in the pixel style: a groove in the board, gold up to the value, a coin to drag. Value is 0..1; clicking
+ * or dragging anywhere on it moves the coin there.
+ */
+class INTROUNREALPROJECT_API SPixelSlider : public SLeafWidget
+{
+public:
+	SLATE_BEGIN_ARGS(SPixelSlider) : _Scale(4.f) {}
+		SLATE_ATTRIBUTE(float, Value)
+		SLATE_ARGUMENT(TFunction<void(float)>, OnChanged)
+		/** Art size (the groove is 14 art pixels tall). */
+		SLATE_ARGUMENT(float, Scale)
+	SLATE_END_ARGS()
+
+	void Construct(const FArguments& InArgs);
+	virtual FVector2D ComputeDesiredSize(float) const override;
+	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& Geo, const FSlateRect& Cull, FSlateWindowElementList& Out, int32 Layer,
+		const FWidgetStyle& Style, bool bParentEnabled) const override;
+	virtual FReply OnMouseButtonDown(const FGeometry& Geo, const FPointerEvent& E) override;
+	virtual FReply OnMouseMove(const FGeometry& Geo, const FPointerEvent& E) override;
+	virtual FReply OnMouseButtonUp(const FGeometry& Geo, const FPointerEvent& E) override;
+	virtual FCursorReply OnCursorQuery(const FGeometry&, const FPointerEvent&) const override;
+
+private:
+	void SetFrom(const FGeometry& Geo, const FPointerEvent& E);
+
+	TAttribute<float> Value;
+	TFunction<void(float)> OnChanged;
+	float Scale = 4.f;
+	bool bDragging = false;
+};
+
+/** A square of colour in a little wooden frame, to pick (gold frame when Selected, lighter under the mouse). */
+class INTROUNREALPROJECT_API SPixelSwatch : public SLeafWidget
+{
+public:
+	SLATE_BEGIN_ARGS(SPixelSwatch) : _Scale(3.f) {}
+		/** The colour as shown (sRGB values). */
+		SLATE_ARGUMENT(FLinearColor, Colour)
+		SLATE_ATTRIBUTE(bool, Selected)
+		SLATE_ARGUMENT(TFunction<void()>, OnClicked)
+		SLATE_ARGUMENT(float, Scale)
+	SLATE_END_ARGS()
+
+	void Construct(const FArguments& InArgs);
+	virtual FVector2D ComputeDesiredSize(float) const override;
+	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& Geo, const FSlateRect& Cull, FSlateWindowElementList& Out, int32 Layer,
+		const FWidgetStyle& Style, bool bParentEnabled) const override;
+	virtual FReply OnMouseButtonDown(const FGeometry& Geo, const FPointerEvent& E) override;
+	virtual FCursorReply OnCursorQuery(const FGeometry&, const FPointerEvent&) const override;
+
+private:
+	FLinearColor Colour = FLinearColor::White;
+	TAttribute<bool> Selected;
+	TFunction<void()> OnClicked;
 	float Scale = 3.f;
 };
 

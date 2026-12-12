@@ -1,4 +1,5 @@
 #include "ProcWorldGenerator.h"
+#include "Misc/ScopeRWLock.h"
 
 #include "Async/ParallelFor.h"
 
@@ -221,14 +222,53 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 	LonePeaks.Reset();
 	PeakGrid = FMath::Max(1, FMath::CeilToInt32(2.0 * HalfSizeM / PeakCellM));
 	PeakCellIndex.Init(-1, PeakGrid * PeakGrid);
+	{
+		FWriteScopeLock Lock(FarLock);
+		FarPeaks.Reset();
+		FarIslands.Reset();
+	}
 	for (int32 Cy = 0; Cy < PeakGrid; ++Cy)
 	{
 		for (int32 Cx = 0; Cx < PeakGrid; ++Cx)
 		{
+			FProcPeak P;
+			if (MakeLonePeak(Cx, Cy, P))
+			{
+				PeakCellIndex[Cy * PeakGrid + Cx] = LonePeaks.Add(P);
+			}
+		}
+	}
+
+	// Desert islands: little sandy islands out in the open sea.
+	DesertIslands.Reset();
+	IslandGrid = FMath::Max(1, FMath::CeilToInt32(2.0 * HalfSizeM / IslandCellM));
+	IslandCellIndex.Init(-1, IslandGrid * IslandGrid);
+	for (int32 Cy = 0; Cy < IslandGrid; ++Cy)
+	{
+		for (int32 Cx = 0; Cx < IslandGrid; ++Cx)
+		{
+			FProcDesertIsland I;
+			if (MakeDesertIsland(Cx, Cy, I))
+			{
+				IslandCellIndex[Cy * IslandGrid + Cx] = DesertIslands.Add(I);
+			}
+		}
+	}
+
+	BuildErosion();
+	ChooseSpawn();
+	bInitialized = true;
+}
+
+bool FProcWorldGenerator::MakeLonePeak(int32 Cx, int32 Cy, FProcPeak& Out) const
+{
+	using namespace ProcWorldGen;
+	{
+		{
 			FProcRandom Rng(FProcNoise::Hash(uint32(Settings.Seed), uint32(Cx), uint32(Cy), 0x9EA4u));
 			if (Rng.Unit() > 0.75f)
 			{
-				continue;
+				return false;
 			}
 			for (int32 Try = 0; Try < 12; ++Try)
 			{
@@ -255,60 +295,123 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 				}
 				if (bOk)
 				{
-					FProcPeak P;
-					P.Center = C;
-					P.Radius = Radius;
-					P.Ridges = Ridges;
-					P.RidgePhase = RidgePhase;
-					P.Shoulder = FVector2D(FMath::Cos(ShoulderAngle), FMath::Sin(ShoulderAngle)) * ShoulderDist;
-					PeakCellIndex[Cy * PeakGrid + Cx] = LonePeaks.Add(P);
-					break;
+					Out.Center = C;
+					Out.Radius = Radius;
+					Out.Ridges = Ridges;
+					Out.RidgePhase = RidgePhase;
+					Out.Shoulder = FVector2D(FMath::Cos(ShoulderAngle), FMath::Sin(ShoulderAngle)) * ShoulderDist;
+					return true;
 				}
 			}
 		}
 	}
+	return false;
+}
 
-	// Desert islands: little sandy islands out in the open sea.
-	DesertIslands.Reset();
-	IslandGrid = FMath::Max(1, FMath::CeilToInt32(2.0 * HalfSizeM / IslandCellM));
-	IslandCellIndex.Init(-1, IslandGrid * IslandGrid);
-	for (int32 Cy = 0; Cy < IslandGrid; ++Cy)
+bool FProcWorldGenerator::MakeDesertIsland(int32 Cx, int32 Cy, FProcDesertIsland& Out) const
+{
+	FProcRandom Rng(FProcNoise::Hash(uint32(Settings.Seed), uint32(Cx), uint32(Cy), 0xD15Eu));
+	if (Rng.Unit() > 0.38f)
 	{
-		for (int32 Cx = 0; Cx < IslandGrid; ++Cx)
+		return false;
+	}
+	const FVector2D C(-HalfSizeM + (Cx + 0.08 + 0.84 * Rng.Unit()) * IslandCellM, -HalfSizeM + (Cy + 0.08 + 0.84 * Rng.Unit()) * IslandCellM);
+	if (!Settings.bEndless && EdgeDistance(C.X, C.Y) > 0.86)
+	{
+		return false;
+	}
+	auto SeaS = [&](double X, double Y) { return (double(Threshold) - RawLandness(X, Y)) / OceanScale; };
+	bool bOpenSea = SeaS(C.X, C.Y) > 0.12;
+	for (int32 k = 0; k < 8 && bOpenSea; ++k)
+	{
+		const double A = k * PI / 4.0;
+		bOpenSea = SeaS(C.X + FMath::Cos(A) * 2500.0, C.Y + FMath::Sin(A) * 2500.0) > 0.05;
+	}
+	if (!bOpenSea)
+	{
+		return false;
+	}
+	Out.Center = C;
+	Out.Radius = Rng.Range(70.f, 210.f);
+	Out.Height = Rng.Range(2.2f, 4.5f);
+	Out.Seed = Rng.NextUInt();
+	return true;
+}
+
+bool FProcWorldGenerator::FindLonePeak(int32 Cx, int32 Cy, FProcPeak& Out) const
+{
+	if (Cx >= 0 && Cy >= 0 && Cx < PeakGrid && Cy < PeakGrid)
+	{
+		const int32 Index = PeakCellIndex[Cy * PeakGrid + Cx];
+		if (Index >= 0)
 		{
-			FProcRandom Rng(FProcNoise::Hash(uint32(Settings.Seed), uint32(Cx), uint32(Cy), 0xD15Eu));
-			if (Rng.Unit() > 0.38f)
+			Out = LonePeaks[Index];
+		}
+		return Index >= 0;
+	}
+	if (!Settings.bEndless)
+	{
+		return false;
+	}
+	const uint64 Key = (uint64(uint32(Cx)) << 32) | uint64(uint32(Cy));
+	{
+		FReadScopeLock Lock(FarLock);
+		if (const TOptional<FProcPeak>* Found = FarPeaks.Find(Key))
+		{
+			if (Found->IsSet())
 			{
-				continue;
+				Out = Found->GetValue();
 			}
-			const FVector2D C(-HalfSizeM + (Cx + 0.08 + 0.84 * Rng.Unit()) * IslandCellM, -HalfSizeM + (Cy + 0.08 + 0.84 * Rng.Unit()) * IslandCellM);
-			if (EdgeDistance(C.X, C.Y) > 0.86)
-			{
-				continue;
-			}
-			auto SeaS = [&](double X, double Y) { return (double(Threshold) - RawLandness(X, Y)) / OceanScale; };
-			bool bOpenSea = SeaS(C.X, C.Y) > 0.12;
-			for (int32 k = 0; k < 8 && bOpenSea; ++k)
-			{
-				const double A = k * PI / 4.0;
-				bOpenSea = SeaS(C.X + FMath::Cos(A) * 2500.0, C.Y + FMath::Sin(A) * 2500.0) > 0.05;
-			}
-			if (!bOpenSea)
-			{
-				continue;
-			}
-			FProcDesertIsland I;
-			I.Center = C;
-			I.Radius = Rng.Range(70.f, 210.f);
-			I.Height = Rng.Range(2.2f, 4.5f);
-			I.Seed = Rng.NextUInt();
-			IslandCellIndex[Cy * IslandGrid + Cx] = DesertIslands.Add(I);
+			return Found->IsSet();
 		}
 	}
+	FProcPeak P;
+	const bool bHas = MakeLonePeak(Cx, Cy, P);
+	FWriteScopeLock Lock(FarLock);
+	FarPeaks.Add(Key, bHas ? TOptional<FProcPeak>(P) : TOptional<FProcPeak>());
+	if (bHas)
+	{
+		Out = P;
+	}
+	return bHas;
+}
 
-	BuildErosion();
-	ChooseSpawn();
-	bInitialized = true;
+bool FProcWorldGenerator::FindDesertIsland(int32 Cx, int32 Cy, FProcDesertIsland& Out) const
+{
+	if (Cx >= 0 && Cy >= 0 && Cx < IslandGrid && Cy < IslandGrid)
+	{
+		const int32 Index = IslandCellIndex[Cy * IslandGrid + Cx];
+		if (Index >= 0)
+		{
+			Out = DesertIslands[Index];
+		}
+		return Index >= 0;
+	}
+	if (!Settings.bEndless)
+	{
+		return false;
+	}
+	const uint64 Key = (uint64(uint32(Cx)) << 32) | uint64(uint32(Cy));
+	{
+		FReadScopeLock Lock(FarLock);
+		if (const TOptional<FProcDesertIsland>* Found = FarIslands.Find(Key))
+		{
+			if (Found->IsSet())
+			{
+				Out = Found->GetValue();
+			}
+			return Found->IsSet();
+		}
+	}
+	FProcDesertIsland I;
+	const bool bHas = MakeDesertIsland(Cx, Cy, I);
+	FWriteScopeLock Lock(FarLock);
+	FarIslands.Add(Key, bHas ? TOptional<FProcDesertIsland>(I) : TOptional<FProcDesertIsland>());
+	if (bHas)
+	{
+		Out = I;
+	}
+	return bHas;
 }
 
 float FProcWorldGenerator::RawLandness(double Xm, double Ym) const
@@ -364,8 +467,12 @@ float FProcWorldGenerator::RawLandness(double Xm, double Ym) const
 	L += 0.24 * Noise.Fbm2(Wx / (5000.0 * Scale) + 5.2, Wy / (5000.0 * Scale) - 1.3, 4);
 	L += 0.09 * Noise.Fbm2(Wx / 1800.0 - 9.1, Wy / 1800.0 + 3.3, 3);
 
-	// Keep the rim of the world ocean (rounded-square falloff so the deep rim doesn't look boxy).
-	L -= SmoothStep(0.78, 0.97, EdgeDistance(Xm, Ym)) * 1.6;
+	// Keep the rim of the world ocean (rounded-square falloff so the deep rim doesn't look boxy). An endless world
+	// has no rim.
+	if (!Settings.bEndless)
+	{
+		L -= SmoothStep(0.78, 0.97, EdgeDistance(Xm, Ym)) * 1.6;
+	}
 	return float(L);
 }
 
@@ -476,7 +583,6 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 
 	// A few lone peaks stand on their own.
 	E.Peak = 0.0;
-	if (LonePeaks.Num() > 0)
 	{
 		const int32 Cx = FMath::FloorToInt32((Xm + HalfSizeM) / PeakCellM);
 		const int32 Cy = FMath::FloorToInt32((Ym + HalfSizeM) / PeakCellM);
@@ -484,17 +590,11 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 		{
 			for (int32 Dx = -1; Dx <= 1; ++Dx)
 			{
-				const int32 X = Cx + Dx, Y = Cy + Dy;
-				if (X < 0 || Y < 0 || X >= PeakGrid || Y >= PeakGrid)
+				FProcPeak P;
+				if (!FindLonePeak(Cx + Dx, Cy + Dy, P))
 				{
 					continue;
 				}
-				const int32 Index = PeakCellIndex[Y * PeakGrid + X];
-				if (Index < 0)
-				{
-					continue;
-				}
-				const FProcPeak& P = LonePeaks[Index];
 				// Irregular outline: measure the distance from a warped point.
 				const double Wf = 1.0 / (P.Radius * 0.8);
 				const double Qx = Xm + P.Radius * 0.35 * Noise.Fbm2(Xm * Wf + 3.3, Ym * Wf - 1.9, 3);
@@ -682,7 +782,12 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 		{
 			const double Wx = Xm + 340.0 * Noise.Fbm2(Xm / 1700.0 + 4.4, Ym / 1700.0 - 2.2, 2);
 			const double Wy = Ym + 340.0 * Noise.Fbm2(Xm / 1700.0 - 7.1, Ym / 1700.0 + 5.3, 2);
-			double Amp = 400.0, Lambda = 1700.0, Weight = 1.0;
+			// Where no gullies are cut (the broad top of a massif, where the range's direction can't be told, and right
+			// round a lone summit, where its grooves all meet) the slopes came out as a smooth tent, a cone from afar:
+			// the crags are bigger there, so the top is a jumble of ridges, buttresses and couloirs.
+			const double ApexShare = E.PeakRadius > 0.0 ? 1.0 - SmoothStep(0.05, 0.4, E.PeakDistM / E.PeakRadius) : 0.0;
+			const double NoGullies = Saturate((1.0 - PeakShare) * (1.0 - E.RangeSure) + PeakShare * ApexShare);
+			double Amp = 400.0 * (1.0 + 0.45 * NoGullies), Lambda = 1700.0, Weight = 1.0;
 			for (int32 k = 0; k < 5 && ShowsAt(Lambda); ++k)
 			{
 				const double N = Noise.Noise2(Wx / Lambda + k * 5.37 + 11.1, Wy / Lambda - k * 3.91 - 6.3);
@@ -875,7 +980,7 @@ double FProcWorldGenerator::SeaFloorM(double Xm, double Ym, double S) const
 bool FProcWorldGenerator::DesertIslandHeightM(double Xm, double Ym, double SeaFloor, double& OutH, float& OutCore) const
 {
 	using namespace ProcWorldGen;
-	if (DesertIslands.Num() == 0)
+	if (DesertIslands.Num() == 0 && !Settings.bEndless)
 	{
 		return false;
 	}
@@ -888,17 +993,11 @@ bool FProcWorldGenerator::DesertIslandHeightM(double Xm, double Ym, double SeaFl
 	{
 		for (int32 Dx = -1; Dx <= 1; ++Dx)
 		{
-			const int32 X = Cx + Dx, Y = Cy + Dy;
-			if (X < 0 || Y < 0 || X >= IslandGrid || Y >= IslandGrid)
+			FProcDesertIsland I;
+			if (!FindDesertIsland(Cx + Dx, Cy + Dy, I))
 			{
 				continue;
 			}
-			const int32 Index = IslandCellIndex[Y * IslandGrid + X];
-			if (Index < 0)
-			{
-				continue;
-			}
-			const FProcDesertIsland& I = DesertIslands[Index];
 			const double Ox = Xm - I.Center.X, Oy = Ym - I.Center.Y;
 			const double Reach = I.Radius + 2600.0;
 			if (Ox * Ox + Oy * Oy > Reach * Reach)
@@ -1137,8 +1236,11 @@ FProcGroundCover FProcWorldGenerator::GetGroundCover(const FProcWorldSample& S, 
 	// Rock on cliffs and steep slopes; sand holds up to its angle of repose.
 	const double Breakup = DetailNoise.Fbm2(Xm / 60.0 + 3.1, Ym / 60.0 - 7.7, 2) * 0.03;
 	const double RockN = FMath::Lerp(SmoothStep(0.17, 0.27, Slope + Breakup), SmoothStep(0.3, 0.42, Slope + Breakup), double(S.HillCountry));
-	const double RockD = SmoothStep(0.30, 0.42, Slope + Breakup);
-	double Rock = FMath::Lerp(RockN, RockD, double(S.Sand));
+	const double RockD = SmoothStep(0.19, 0.30, Slope + Breakup); // (sand slides off past about 35 degrees)
+	// Sand lies on the beaches and dunes, not up a mountainside: a few hundred metres up it gives way to rock and dry
+	// ground (desert ranges used to be dunes right up to the cliffs, with cacti on them).
+	const double SandHere = double(S.Sand) * (1.0 - SmoothStep(80.0, 260.0, Hm));
+	double Rock = FMath::Lerp(RockN, RockD, SandHere);
 	// Above the tree line: bare rock and scree in broad patches, alpine grass between them.
 	if (S.Alpine > 0.f)
 	{
@@ -1153,9 +1255,10 @@ FProcGroundCover FProcWorldGenerator::GetGroundCover(const FProcWorldSample& S, 
 		const double Line = SnowLineAtM(Xm, Ym, Hm, Normal);
 		const double SnowH = SmoothStep(Line - 80.0, Line + 80.0, Hm);
 		const double Deep = SmoothStep(Line, Line + 450.0, Hm);
-		Snow = SnowH * (1.0 - SmoothStep(0.2 + 0.12 * Deep + Breakup, 0.36 + 0.12 * Deep + Breakup, Slope));
+		// (High up it plasters steep faces too, so the summits stand out white from far off; sheer cliffs stay bare.)
+		Snow = SnowH * (1.0 - SmoothStep(0.22 + 0.18 * Deep + Breakup, 0.38 + 0.16 * Deep + Breakup, Slope));
 	}
-	const double Sand = FMath::Max(double(S.Sand) * (1.0 - Rock), double(S.Quicksand));
+	const double Sand = FMath::Max(SandHere * (1.0 - Rock), double(S.Quicksand));
 	G.Rock = float(Rock);
 	G.Snow = float(Snow);
 	G.Sand = float(Sand);
@@ -1193,6 +1296,13 @@ float FProcWorldGenerator::GetQuicksand(double Xcm, double Ycm) const
 double FProcWorldGenerator::ErosionAtM(double Xm, double Ym) const
 {
 	using namespace ProcWorldGen;
+	// (Worked out on the middle square only: past it the rivers' cutting fades out over a kilometre.)
+	const double Edge = FMath::Max(FMath::Abs(Xm), FMath::Abs(Ym)) - (HalfSizeM - 1500.0);
+	if (Edge >= 1000.0)
+	{
+		return 0.0;
+	}
+	const double EdgeFade = 1.0 - SmoothStep(0.0, 1000.0, Edge);
 	const double Gx = (Xm + HalfSizeM) / ErosionCellM - 0.5;
 	const double Gy = (Ym + HalfSizeM) / ErosionCellM - 0.5;
 	const int32 Ix = FMath::FloorToInt32(Gx);
@@ -1212,7 +1322,7 @@ double FProcWorldGenerator::ErosionAtM(double Xm, double Ym) const
 		}
 		Sum += Wy[j] * RowSum;
 	}
-	return Sum;
+	return Sum * EdgeFade;
 }
 
 void FProcWorldGenerator::BuildErosion()
@@ -1475,7 +1585,7 @@ bool FProcWorldGenerator::GetCaveSiteInCell(const FIntPoint& Cell, FProcCaveSite
 	}
 	const double X = -GetHalfSizeCm() + (Cell.X + 0.15 + 0.7 * Rng.Unit()) * CellSize;
 	const double Y = -GetHalfSizeCm() + (Cell.Y + 0.15 + 0.7 * Rng.Unit()) * CellSize;
-	if (FMath::Abs(X) > GetHalfSizeCm() * 0.95 || FMath::Abs(Y) > GetHalfSizeCm() * 0.95)
+	if (!Settings.bEndless && (FMath::Abs(X) > GetHalfSizeCm() * 0.95 || FMath::Abs(Y) > GetHalfSizeCm() * 0.95))
 	{
 		return false;
 	}
@@ -1533,7 +1643,7 @@ bool FProcWorldGenerator::GetWreckSiteInCell(const FIntPoint& Cell, FProcWreckSi
 	const float Sink = Rng.Range(60.f, 200.f);
 	Out.Seed = Rng.NextUInt();
 	Out.Scale = Rng.Range(0.85f, 1.2f);
-	if (FMath::Abs(X) > GetHalfSizeCm() * 0.95 || FMath::Abs(Y) > GetHalfSizeCm() * 0.95)
+	if (!Settings.bEndless && (FMath::Abs(X) > GetHalfSizeCm() * 0.95 || FMath::Abs(Y) > GetHalfSizeCm() * 0.95))
 	{
 		return false;
 	}

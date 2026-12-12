@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/SaveGame.h"
+#include "PirateLook.h"
 #include "OceanWorldSave.generated.h"
 
 /** A place the player marked in a world (F9 in the game, or the ocean.Waypoint console command). */
@@ -63,6 +64,14 @@ class INTROUNREALPROJECT_API UOceanWorldSaveGame : public USaveGame
 public:
 	UPROPERTY()
 	TArray<FOceanWorldRecord> Worlds;
+
+	/** Settings: how far the land is drawn (m). */
+	UPROPERTY()
+	float RenderDistanceM = 10000.f;
+
+	/** How the player's pirate looks (the menu's Character page), the same in every world. */
+	UPROPERTY()
+	FPirateLook Look;
 
 	/** Load the saved worlds (or an empty list). */
 	static UOceanWorldSaveGame* Load();

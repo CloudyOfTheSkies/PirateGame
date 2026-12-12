@@ -1,4 +1,5 @@
 #include "OceanSkyCycle.h"
+#include "Components/SkyAtmosphereComponent.h"
 
 #include "Components/DirectionalLightComponent.h"
 #include "Components/ExponentialHeightFogComponent.h"
@@ -41,10 +42,23 @@ void UOceanSkyCycle::BeginPlay()
 		{
 			Sun = L;
 			SunIntensity = L->Intensity;
+			// A passing cloud dims the land rather than turning it nearly black.
+			L->CloudShadowOnSurfaceStrength = 0.75f;
+			L->MarkRenderStateDirty();
 			BaseToSun = -It->GetActorForwardVector();
 			bHaveBase = true;
 			break;
 		}
+	}
+	// The sky's blue haze over far land: a little thinner than the default, so a mountain 10 km off keeps its snow,
+	// its crags and its colours instead of fading to a flat grey-blue cut-out.
+	for (TActorIterator<ASkyAtmosphere> It(W); It; ++It)
+	{
+		if (USkyAtmosphereComponent* A = It->GetComponent())
+		{
+			A->SetAerialPespectiveViewDistanceScale(0.6f);
+		}
+		break;
 	}
 	for (TActorIterator<AExponentialHeightFog> It(W); It; ++It)
 	{

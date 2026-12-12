@@ -41,7 +41,7 @@ namespace ProcWorldBuild
 	void BuildTerrainChunk(const FProcWorldGenerator& Gen, uint64 Key, int32 Resolution, bool bWantsCollision, FProcTerrainChunkData& Out, uint64 EdgeSignature)
 	{
 		const int32 Level = KeyLevel(Key);
-		const double Half = Gen.GetHalfSizeCm();
+		const double Half = Gen.GetTerrainHalfSizeCm();
 		const double NodeSize = (2.0 * Half) / double(1 << Level);
 		const double X0 = -Half + KeyX(Key) * NodeSize;
 		const double Y0 = -Half + KeyY(Key) * NodeSize;
@@ -547,9 +547,11 @@ namespace ProcWorldBuild
 	// ------------------------------------------------------------------------------------------------
 
 	void BuildFoliageCell(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
-		float DensityScale, TArray<TArray<FTransform>>& Out)
+		float DensityScale, FProcFoliageCell& OutCell)
 	{
+		TArray<TArray<FTransform>>& Out = OutCell.Instances;
 		Out.SetNum(FMath::Max(NumVariants, 1));
+		OutCell.Slopes.SetNum(OutCell.bWantSlopes ? Out.Num() : 0);
 		const bool bUseBiomes = Type.Biomes.Max() > 0.f;
 		const float MaxMult = bUseBiomes ? Type.Biomes.Max() : 1.f;
 		const double CellSize = Type.CellSizeM * 100.0;
@@ -563,7 +565,7 @@ namespace ProcWorldBuild
 		const int32 Grid = FMath::Max(1, FMath::CeilToInt32(FMath::Sqrt(Expected)));
 		const double Spacing = CellSize / Grid;
 		const double Keep = Expected / double(Grid * Grid);
-		const double Half = Gen.GetHalfSizeCm();
+		const double Half = Gen.GetTerrainHalfSizeCm();
 		const double MaxSlopeCos = FMath::Cos(FMath::DegreesToRadians(Type.MaxSlopeDeg));
 		const FProcNoise& Noise = Gen.GetNoise();
 		FProcRandom Rng(FProcNoise::Hash(uint32(Gen.GetSettings().Seed), uint32(Cell.X), uint32(Cell.Y), uint32(TypeIndex) * 7919u + 17u));
@@ -666,8 +668,9 @@ namespace ProcWorldBuild
 					case EProcGroundRule::Sand: Allowed = G.Sand * (1.f - G.Rock); break;
 					case EProcGroundRule::NotRock: Allowed = (1.f - G.Rock) * (1.f - G.Snow); break;
 					case EProcGroundRule::Rock: Allowed = G.Rock; break;
-					// The terrain material's forest floor takes over from the grass textures between these tree covers.
-					case EProcGroundRule::Meadow: Allowed = G.Grass * (1.f - FMath::SmoothStep(0.3f, 0.75f, Smp.TreeCover)); break;
+					// The terrain material's forest floor takes over from the grass textures between these tree covers: the
+					// grass carries on under the trees, but thinner.
+					case EProcGroundRule::Meadow: Allowed = G.Grass * (1.f - 0.45f * FMath::SmoothStep(0.3f, 0.75f, Smp.TreeCover)); break;
 					default: break;
 					}
 					if (Rg >= Allowed)
@@ -705,7 +708,13 @@ namespace ProcWorldBuild
 				}
 				// Wider or narrower than its height says, so even two copies of one tree model never match.
 				const float Wide = Scale * (1.f + (Rw * 2.f - 1.f) * Type.WidthVariation);
-				Out[Variant].Add(FTransform(Align * Tilt * Yaw, FVector(X, Y, Hc - Type.SinkM * 100.0 * Scale), FVector(Wide, Wide, Scale)));
+				const float Broad = Scale * (1.f + (FMath::Frac(Rw * 17.31f) * 2.f - 1.f) * Type.WidthVariation);
+				Out[Variant].Add(FTransform(Align * Tilt * Yaw, FVector(X, Y, Hc - Type.SinkM * 100.0 * Scale), FVector(Wide, Broad, Scale)));
+				if (OutCell.bWantSlopes)
+				{
+					OutCell.Slopes[Variant].Emplace(float((Gen.GetHeight(X + Step, Y) - Gen.GetHeight(X - Step, Y)) / (2.0 * Step)),
+						float((Gen.GetHeight(X, Y + Step) - Gen.GetHeight(X, Y - Step)) / (2.0 * Step)));
+				}
 			}
 		}
 	}

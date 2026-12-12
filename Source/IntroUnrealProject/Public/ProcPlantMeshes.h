@@ -69,6 +69,8 @@ enum class EProcTreeSpecies : uint8
 	DatePalm,
 	DeadTree,    // bare grey branches
 	Sapling,     // young broadleaf
+	Fir,         // a straight, blue-green cone of branches held out flat
+	Cedar,       // a thick trunk and wide flat storeys of needles
 	Count
 };
 
@@ -110,8 +112,6 @@ namespace ProcPlants
 {
 	/** Slot 0 bark, slot 1 leaves. */
 	INTROUNREALPROJECT_API FProcModel BroadleafTree(uint32 Seed);
-	/** Slot 0 bark, slot 1 needles (white-topped when bSnowy). */
-	INTROUNREALPROJECT_API FProcModel PineTree(uint32 Seed, bool bSnowy);
 	/** Slot 0 bark, slot 1 fronds. */
 	INTROUNREALPROJECT_API FProcModel PalmTree(uint32 Seed);
 	/** Slot 0 leaves. */

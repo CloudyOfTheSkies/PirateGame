@@ -342,6 +342,7 @@ namespace OceanDebug
 		case EOceanWeather::Rain: return TEXT("rain");
 		case EOceanWeather::Storm: return TEXT("a storm");
 		case EOceanWeather::Fog: return TEXT("fog");
+		case EOceanWeather::Thunderstorm: return TEXT("a thunderstorm");
 		default: return TEXT("?");
 		}
 	}
@@ -398,7 +399,7 @@ TSharedRef<SWidget> UOceanWorldDebugOverlay::RebuildWidget()
 	};
 	const FLinearColor BodyCol = Color::Bone(), DimCol = Color::Sand();
 
-	// The weather and the land on a second board in the bottom left corner, with a wind rose.
+	// The weather and the land on a second board in the top left corner, with a wind rose.
 	TSharedRef<SWidget> Rose = SNew(SGridPanel)
 		+ SGridPanel::Slot(1, 0).HAlign(HAlign_Center).Padding(0.f, 0.f, 0.f, 2.f)[SNew(SPixelText).Text(TEXT("N")).Scale(2.f).Color(Color::Gold()).ShadowColor(Color::DarkOutline())]
 		+ SGridPanel::Slot(0, 1).VAlign(VAlign_Center).Padding(0.f, 0.f, 4.f, 0.f)[SNew(SPixelText).Text(TEXT("W")).Scale(2.f).Color(DimCol).ShadowColor(Color::DarkOutline())]
@@ -407,7 +408,7 @@ TSharedRef<SWidget> UOceanWorldDebugOverlay::RebuildWidget()
 		+ SGridPanel::Slot(1, 2).HAlign(HAlign_Center).Padding(0.f, 2.f, 0.f, 0.f)[SNew(SPixelText).Text(TEXT("S")).Scale(2.f).Color(DimCol).ShadowColor(Color::DarkOutline())];
 	TSharedRef<SWidget> SkyBoard = SNew(SBox)
 		.HAlign(HAlign_Fill)
-		.VAlign(VAlign_Bottom)
+		.VAlign(VAlign_Top)
 		.Padding(16.f)
 		[
 			SNew(SHorizontalBox)
@@ -725,6 +726,25 @@ void UOceanWorldDebugOverlay::RefreshWeatherAndBiome(const FVector& Loc, bool bH
 				T += FString::Printf(TEXT("%s, gusts to %s m/s, force %d\n"), UOceanWeather::BeaufortName(Force), *Num(Wx->GetGustSpeed(), 0), Force);
 			}
 			T += FString::Printf(TEXT("%s\n"), UOceanWeather::BeaufortSigns(Force, Wx->IsAtSea()));
+			// The waves grow with the wind, and with the distance from the shore.
+			if (Wx->IsAtSea())
+			{
+				const float Here = Wx->GetLocalWaveHeightM();
+				T += FString::Printf(TEXT("Waves %s m (%s)"), *Num(Here, 1), *FString(UOceanWeather::SeaStateName(Here)).ToLower());
+				if (Wx->GetShoreDistanceM() >= 0.f)
+				{
+					T += FString::Printf(TEXT(", shore %s off\n"), Wx->GetShoreDistanceM() < 1000.f
+						? *FString::Printf(TEXT("%d m"), FMath::RoundToInt32(Wx->GetShoreDistanceM())) : *FString::Printf(TEXT("%s km"), *Num(Wx->GetShoreDistanceM() / 1000.f, 1)));
+				}
+				else
+				{
+					T += TEXT(", far from shore\n");
+				}
+			}
+			else
+			{
+				T += FString::Printf(TEXT("Out at sea: waves %s m (%s)\n"), *Num(Wx->GetWaveHeightM(), 1), *FString(UOceanWeather::SeaStateName(Wx->GetWaveHeightM())).ToLower());
+			}
 			FString Sky2 = FString::Printf(TEXT("Clouds %d%%"), FMath::RoundToInt32(Wx->GetCloudCover() * 100.f));
 			if (Wx->GetFogginess() > 0.3f)
 			{
@@ -733,6 +753,10 @@ void UOceanWorldDebugOverlay::RefreshWeatherAndBiome(const FVector& Loc, bool bH
 			if (Wx->GetWetness() > 0.15f)
 			{
 				Sky2 += Wx->GetWetness() > 0.6f ? TEXT("   ground soaked") : TEXT("   ground wet");
+			}
+			if (Wx->GetPuddles() > 0.3f && !Wx->IsAtSea())
+			{
+				Sky2 += TEXT("   puddles");
 			}
 			T += Sky2 + TEXT("\n");
 		}

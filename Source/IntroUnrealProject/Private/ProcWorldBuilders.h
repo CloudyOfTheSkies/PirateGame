@@ -59,6 +59,17 @@ struct FProcCaveBuildResult
 	bool bValid = false;
 };
 
+/** The plants of one foliage type in one cell. */
+struct FProcFoliageCell
+{
+	/** Set this first to have the slopes too. */
+	bool bWantSlopes = false;
+	/** World-space transforms per mesh variant. */
+	TArray<TArray<FTransform>> Instances;
+	/** How the ground slopes under each of them: its rise along world X and Y. */
+	TArray<TArray<FVector2f>> Slopes;
+};
+
 namespace ProcWorldBuild
 {
 	/** Quadtree node key helpers. Level 0 is the whole world. */
@@ -84,7 +95,7 @@ namespace ProcWorldBuild
 	/** Builds the rock formation with tunnels for one cave site. */
 	void BuildCave(const FProcWorldGenerator& Gen, const FProcCaveSite& Site, FProcCaveBuildResult& Out);
 
-	/** Scatters one foliage type over one cell: world-space transforms per mesh variant. */
+	/** Scatters one foliage type over one cell. */
 	void BuildFoliageCell(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
-		float DensityScale, TArray<TArray<FTransform>>& Out);
+		float DensityScale, FProcFoliageCell& Out);
 }

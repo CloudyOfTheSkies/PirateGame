@@ -2,6 +2,8 @@
 
 #include "CoreMinimal.h"
 #include "ProcWorldNoise.h"
+#include "HAL/CriticalSection.h"
+#include "Misc/Optional.h"
 #include "ProcWorldGenerator.generated.h"
 
 /** The eight kinds of place the world is made of. */
@@ -31,9 +33,19 @@ struct INTROUNREALPROJECT_API FProcWorldSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
 	int32 Seed = 2026;
 
-	/** Width and length of the square world, in kilometres. Sea level is Z = 0. */
+	/**
+	 * Width and length of the square world, in kilometres. Sea level is Z = 0. In an endless world this is the size of
+	 * the area the coastline, the biomes and the river erosion are worked out on; the islands go on past it.
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "2", ClampMax = "400"))
 	float WorldSizeKm = 100.f;
+
+	/**
+	 * The sea and its islands go on in every direction, built round the player as they sail (thousands of km before
+	 * anything ends). Off: a square world WorldSizeKm across with open ocean round its rim.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	bool bEndless = true;
 
 	/** Share of the world's area that is ocean (0.855 = 85.5 percent). The coastline is calibrated to hit this. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "0.05", ClampMax = "0.995"))
@@ -73,7 +85,7 @@ struct INTROUNREALPROJECT_API FProcWorldSettings
 
 	bool operator==(const FProcWorldSettings& O) const
 	{
-		return Seed == O.Seed && WorldSizeKm == O.WorldSizeKm && OceanFraction == O.OceanFraction && MountainHeightM == O.MountainHeightM &&
+		return Seed == O.Seed && WorldSizeKm == O.WorldSizeKm && bEndless == O.bEndless && OceanFraction == O.OceanFraction && MountainHeightM == O.MountainHeightM &&
 			ShelfDepthM == O.ShelfDepthM && AbyssDepthM == O.AbyssDepthM && SnowLineM == O.SnowLineM && TreeLineM == O.TreeLineM &&
 			ErosionStrength == O.ErosionStrength && CaveSpacingM == O.CaveSpacingM && WreckSpacingM == O.WreckSpacingM;
 	}
@@ -203,8 +215,16 @@ public:
 	bool GetWreckSiteInCell(const FIntPoint& Cell, FProcWreckSite& Out) const;
 	double GetWreckCellSizeCm() const { return Settings.WreckSpacingM * 100.0; }
 
+	/** The desert islands and lone peaks in the WorldSizeKm square round the middle (an endless world has more past it). */
 	const TArray<FProcDesertIsland>& GetDesertIslands() const { return DesertIslands; }
 	const TArray<FProcPeak>& GetLonePeaks() const { return LonePeaks; }
+
+	/**
+	 * Half the width (cm) of the square the terrain's quadtree covers: the world itself, or for an endless world one
+	 * 64 times wider (6,400 km for a 100 km world), with chunks only built near the player.
+	 */
+	double GetTerrainHalfSizeCm() const { return HalfSizeM * 100.0 * (Settings.bEndless ? 64.0 : 1.0); }
+	bool IsEndless() const { return Settings.bEndless; }
 
 	/** 0..1: how much a point belongs to a mountain range (not counting lone peaks). For statistics. */
 	float GetRangeWeight(double Xcm, double Ycm) const;
@@ -330,6 +350,16 @@ private:
 	double PeakCellM = 11000.0;
 	int32 PeakGrid = 0;
 	TArray<int32> PeakCellIndex;
+
+	/** The lone peak or desert island a cell gets (the same answer every time: it comes from the seed and the cell). */
+	bool MakeLonePeak(int32 Cx, int32 Cy, FProcPeak& Out) const;
+	bool MakeDesertIsland(int32 Cx, int32 Cy, FProcDesertIsland& Out) const;
+	/** The same, from the lists inside the middle square or, past it (endless world), worked out once and kept. */
+	bool FindLonePeak(int32 Cx, int32 Cy, FProcPeak& Out) const;
+	bool FindDesertIsland(int32 Cx, int32 Cy, FProcDesertIsland& Out) const;
+	mutable FRWLock FarLock;
+	mutable TMap<uint64, TOptional<FProcPeak>> FarPeaks;
+	mutable TMap<uint64, TOptional<FProcDesertIsland>> FarIslands;
 
 	// River erosion, stored as a height change (metres) on a coarse grid over the world.
 	TArray<float> Erosion;

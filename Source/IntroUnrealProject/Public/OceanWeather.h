@@ -2,6 +2,8 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "OceanWaves.h"
+#include "Async/Future.h"
 #include "OceanWeather.generated.h"
 
 class FProcWorldGenerator;
@@ -13,6 +15,7 @@ class UProceduralMeshComponent;
 class UDirectionalLightComponent;
 class UExponentialHeightFogComponent;
 class UVolumetricCloudComponent;
+class UTexture2D;
 
 /** The kinds of weather that pass over the whole world, one after another. */
 UENUM(BlueprintType, meta = (ScriptName = "OceanWeatherKind"))
@@ -23,8 +26,9 @@ enum class EOceanWeather : uint8
 	Cloudy,
 	Overcast,
 	Rain,
-	Storm,    // wind, heavy rain and lightning
+	Storm,        // a gale: driving rain, huge seas, now and then lightning
 	Fog,
+	Thunderstorm, // towering black clouds, a downpour, lightning and thunder (after Fog: saved games keep their numbers)
 	Count UMETA(Hidden)
 };
 
@@ -39,14 +43,16 @@ enum class EOceanPrecip : uint8
 };
 
 /**
- * Wind and weather for the ocean world. Spells of weather (clear, fair, cloudy, overcast, rain, storm, fog) follow
+ * Wind and weather for the ocean world. Spells of weather (clear, fair, cloudy, overcast, rain, storm, thunderstorm, fog) follow
  * each other every quarter of an hour or so, blending over a minute and a half. The wind blows mostly from one
  * side of the world (the way the desert dunes lie), veers as the weather changes and gusts; it is stronger at sea
  * and up mountains and weaker among trees. What you see:
  *  - clouds (the level's volumetric clouds get our own cloud material) that cover the sky and drift with the wind,
  *  - trees, grass and weeds that sway harder and lean further as the wind gets up, whitecaps on a rough sea,
  *  - rain streaks (snowflakes up high, blown sand in a desert gale) round the camera, wet dark ground after rain,
- *  - thicker haze in rain and a real fog, dimmer sunshine under thick cloud, lightning in a storm.
+ *  - thicker haze in rain and a real fog, dimmer sunshine under thick cloud, lightning bolts and thunder,
+ *  - waves that grow with the wind (a storm whips up a big sea) and are bigger the further out from the shore,
+ *  - puddles and wet, glossy mud after rain, sand streaming over the dunes in a sandstorm.
  * The values the materials need go through the MPC_OW_Weather parameter collection. The world actor calls Update
  * every frame while playing, after it has moved the camera (it does not run in the editor).
  */
@@ -82,12 +88,22 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Weather")
 	TSoftObjectPtr<UMaterialInterface> CloudMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/OceanWorld/Materials/M_OW_Clouds.M_OW_Clouds")));
 
+	/**
+	 * How far the land is drawn (m, set by the world actor from the settings). A short distance thickens the haze so
+	 * the land fades out before it ends.
+	 */
+	float RenderDistanceM = 10000.f;
+
+	/** The glowing lightning bolts. */
+	UPROPERTY(EditAnywhere, Category = "Weather")
+	TSoftObjectPtr<UMaterialInterface> LightningMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/OceanWorld/Materials/M_OW_Lightning.M_OW_Lightning")));
+
 	/** Rain streaks, snowflakes and blown sand. */
 	UPROPERTY(EditAnywhere, Category = "Weather")
 	TSoftObjectPtr<UMaterialInterface> PrecipMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/OceanWorld/Materials/M_OW_Precip.M_OW_Precip")));
 
 	/** Moves the weather on by DeltaSeconds and shows it round the camera. */
-	void Update(const FVector& CameraLocation, float DeltaSeconds, const FProcWorldGenerator* Generator, UOceanSkyCycle* Sky);
+	void Update(const FVector& CameraLocation, float DeltaSeconds, const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe>& Generator, UOceanSkyCycle* Sky);
 
 	/** Turns the weather to Kind (at once, or over ChangeSeconds) and keeps it for a whole spell. */
 	void SetWeather(EOceanWeather Kind, bool bInstant);
@@ -128,6 +144,30 @@ public:
 	/** The water temperature, when the player is in the sea. */
 	float GetWaterTemperatureC() const { return WaterTemperatureC; }
 
+	/** 0..1 how much water stands in the puddles. */
+	float GetPuddles() const { return Puddles; }
+	/** 0..1 how hard the sand is blowing over the dunes here. */
+	float GetSandBlow() const { return SandBlow; }
+
+	// --- The sea ---
+
+	/** The significant wave height out on the open sea (m): it builds up with the wind. */
+	float GetWaveHeightM() const { return SeaHsM; }
+	/** The significant wave height where the player is (m): smaller near the shore. */
+	float GetLocalWaveHeightM() const { return SeaHsM * float(FMath::Lerp(OceanWaves::ShoreMin, 1.0, double(ShoreHere))); }
+	/** How far the nearest shore is (m), or -1 if not known yet (or further than the map reaches). */
+	float GetShoreDistanceM() const { return ShoreDistM; }
+	/** Height of the sea surface under the camera (cm, sea level 0): a wave crest or a trough. */
+	float GetSurfaceZ() const { return SurfaceZ; }
+	/** Height of the sea surface (cm) at any point near the camera, now. */
+	float GetSurfaceAt(double X, double Y) const;
+	/** The distance-from-shore map round the camera (the sea materials read it), or null before the first one. */
+	UTexture2D* GetShoreTexture() const { return ShoreTex; }
+	/** The sailors' name for a sea of that significant height (m): "Calm", "Slight", "Rough", "High"... */
+	static const TCHAR* SeaStateName(float HsM);
+	/** Lightning strikes so far. */
+	int32 GetStrikes() const { return Strikes; }
+
 	/** The Beaufort wind force (0 calm .. 12 hurricane) and its sailors' name. */
 	static int32 Beaufort(float MetresPerSecond);
 	static const TCHAR* BeaufortName(int32 Force);
@@ -144,7 +184,8 @@ private:
 		float Wind = 0.f;    // m/s at ground level
 		float Fog = 1.f;     // haze density multiplier
 		float Dark = 0.f;    // 0..1 how grey and thick the clouds are
-		float Storm = 0.f;   // 0..1 tall storm clouds, lightning
+		float Storm = 0.f;   // 0..1 tall storm clouds
+		float Lightning = 0.f; // 0..1 how often lightning strikes
 	};
 	static FLook LookOf(EOceanWeather Kind);
 	FLook CurrentLook() const;
@@ -156,7 +197,16 @@ private:
 	/** Where the player is: biome, height, snow line... (re-sampled a few times a second). */
 	void SampleSurroundings(const FVector& Camera, const FProcWorldGenerator* Gen, float Hour);
 	void ApplyLook(const FLook& L, const FVector& Camera, float DeltaSeconds, float Daylight, float Hour);
-	void UpdateLightning(const FLook& L, float DeltaSeconds);
+	void UpdateLightning(const FLook& L, const FVector& Camera, float DeltaSeconds, const FProcWorldGenerator* Gen);
+	/** A jagged glowing bolt from the cloud base down to Strike (the ground or the sea), facing Camera. */
+	void MakeBolt(const FVector& Strike, double CloudBaseZ, const FVector& Camera);
+	/** Synthesised thunder for a strike DistanceM away (a crack close by, a long low rumble far off). */
+	void PlayThunder(float DistanceM);
+	/** The sea: its height from the wind, the waves, the shore map, all into the materials. */
+	void UpdateSea(const FVector& Camera, float DeltaSeconds, float SeaWind, float StormAmt, double WindAngle,
+		const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe>& Gen, class UMaterialParameterCollectionInstance* P);
+	/** 0..1 how far out to sea a point is by the shore map (1 off the map), and the distance to the shore (m, -1 off the map). */
+	float ShoreAt(double X, double Y, float* OutDistM = nullptr) const;
 	UMaterialParameterCollectionInstance* GetCollectionInstance() const;
 
 	EOceanWeather Current = EOceanWeather::Fair;
@@ -195,7 +245,40 @@ private:
 	double WindPhase = 0.0;
 	FVector2D CloudOffsetKm = FVector2D::ZeroVector;
 	FVector PrecipFall = FVector::ZeroVector;
-	float LightningLeft = 0.f, LightningWait = 8.f, LightningFlash = 0.f;
+	float LightningLeft = 0.f, LightningWait = 8.f, LightningFlash = 0.f, LightningPeak = 1.f;
+	float CloudGlow = 0.f;
+	FVector BoltAt = FVector::ZeroVector;
+	int32 Strikes = 0;
+	struct FThunder
+	{
+		float Delay = 0.f;
+		float DistanceM = 0.f;
+	};
+	TArray<FThunder> Thunders;
+	float Puddles = 0.f;
+	double SandDriftCm = 0.0; // how far the blown sand has streamed downwind (wraps round)
+	float SandBlow = 0.f;
+	FVector2D CloudOffset2Km = FVector2D(37.0, 11.0);
+
+	// The sea
+	float SeaHsM = 0.5f;
+	float ShoreHere = 1.f, ShoreDistM = -1.f;
+	float SurfaceZ = 0.f;
+	double WaveClock = 0.0;
+	double WaveAngle = 1e9;                         // radians the waves run towards (lags the wind)
+	FVector2D WaveOriginCm = FVector2D(1e30, 1e30); // the point the waves' phases are kept at
+	OceanWaves::FWave WaveSet[OceanWaves::Num];
+	/** The distance-from-shore map: Res x Res texels over SizeCm round Center (0 on land and at the shore .. 255 far out). */
+	struct FShoreMap
+	{
+		FVector2D Center = FVector2D::ZeroVector;
+		double SizeCm = 0.0;
+		int32 Res = 0;
+		TArray<uint8> Values;
+	};
+	FShoreMap Shore;
+	TFuture<FShoreMap> ShoreJob;
+	bool bShoreJobRunning = false;
 	bool bAnnounce = false;
 
 	float BaseFogDensity = 0.004f;
@@ -217,4 +300,10 @@ private:
 	TObjectPtr<UProceduralMeshComponent> PrecipMesh;
 	UPROPERTY(Transient)
 	TObjectPtr<UDirectionalLightComponent> Lightning;
+	UPROPERTY(Transient)
+	TObjectPtr<UProceduralMeshComponent> BoltMesh;
+	UPROPERTY(Transient)
+	TObjectPtr<class UMaterialInstanceDynamic> BoltMID;
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> ShoreTex;
 };

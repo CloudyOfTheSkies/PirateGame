@@ -4,6 +4,7 @@
 
 #include "ProcPlantMeshes.h"
 #include "ProcTextures.h"
+#include "OceanWaves.h"
 #include "ProcWorldGenerator.h"
 #include "ProceduralOceanWorld.h"
 #include "ProcPirate.h"
@@ -27,6 +28,9 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionTextureObjectParameter.h"
+#include "Materials/MaterialExpressionComponentMask.h"
+#include "Materials/MaterialExpressionSubtract.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionTextureObject.h"
@@ -43,6 +47,8 @@
 #include "Materials/MaterialExpressionCameraVectorWS.h"
 #include "Materials/MaterialExpressionEyeAdaptation.h"
 #include "Materials/MaterialExpressionPerInstanceRandom.h"
+#include "Materials/MaterialExpressionPerInstanceCustomData.h"
+#include "Materials/MaterialExpressionTwoSidedSign.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionLocalPosition.h"
 #include "Materials/MaterialExpressionTransform.h"
@@ -82,6 +88,17 @@
 #include "BoneWeights.h"
 #include "AnimPose.h"
 #include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Dom/JsonObject.h"
+#include "ImageUtils.h"
+#include "ImageCore.h"
+#include "ClothingAsset.h"
+#include "ClothConfigBase.h"
+#include "PointWeightMap.h"
+#include "ChaosCloth/ChaosClothConfig.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogOceanWorldBuild, Log, All);
 
@@ -392,6 +409,30 @@ float3 dAx = ddx(A); dAx -= round(dAx); float3 dAy = ddy(A); dAy -= round(dAy);
 float3 dBx = ddx(B); dBx -= round(dBx); float3 dBy = ddy(B); dBy -= round(dBy);
 )");
 
+/**
+ * The world position measured from a point the weather keeps near the camera. (Subtracted in the graph, where world
+ * positions keep their full precision however far from the middle of the world they are.)
+ */
+UMaterialExpression* FromPoint(FGraph& G, const TCHAR* Name)
+{
+	auto* Mask = G.Add<UMaterialExpressionComponentMask>(-1250);
+	Mask->Input.Connect(0, G.Weather(Name));
+	Mask->R = Mask->G = Mask->B = 1;
+	Mask->A = 0;
+	auto* Sub = G.Add<UMaterialExpressionSubtract>(-1100);
+	Sub->A.Connect(0, G.WorldPos(WPT_ExcludeAllShaderOffsets));
+	Sub->B.Connect(0, Mask);
+	return Sub;
+}
+
+// The same for the sea, which is seen edge on out to the horizon, where a pixel covers several tiles: from how the
+// position itself changes across the screen (the rounding above can't tell one whole tile from none).
+const TCHAR* SeaGradHelpers = TEXT(R"(
+float3 posX = float3(ddx(Cam.xy), 0.0), posY = float3(ddy(Cam.xy), 0.0);
+float3 dAx = posX / 1900.0, dAy = posY / 1900.0;
+float3 dBx = posX / 560.0, dBy = posY / 560.0;
+)");
+
 UMaterial* BuildTerrainMaterial(const TArray<UTexture2D*>& SandTex, const TArray<UTexture2D*>& GrassTex, const TArray<UTexture2D*>& SoilTex)
 {
 	UMaterial* M = BeginMaterial(TEXT("M_OW_Terrain"));
@@ -402,9 +443,15 @@ UMaterial* BuildTerrainMaterial(const TArray<UTexture2D*>& SandTex, const TArray
 	// and plants grow): colour R = tree cover, G = sand, B = rock, A = snow, UV0 = (grass dryness, quicksand),
 	// UV1 = (desert, alpine), UV2 = (desert island, hills). This material paints the matching textures: five
 	// kinds of sand, five kinds of grass, and mud and dry earth under the 3D lawn.
-	const FString Code = FString(GradHelpers) + TEXT(R"(
-float3 dCx = ddx(C); dCx -= round(dCx); float3 dCy = ddy(C); dCy -= round(dCy);
-float2 dDx = ddx(D.xy); dDx -= round(dDx); float2 dDy = ddy(D.xy); dDy -= round(dDy);
+	// (The textures' gradients come from how the position itself changes across the screen: worked out from the frac()'d
+	// tiling coordinates they could not tell one whole tile from none, which far off, where a pixel covers several,
+	// drew fine stripes across distant mountains and rows of dots across the sea.)
+	const FString Code = TEXT(R"(
+float3 relX = ddx(Rel), relY = ddy(Rel);
+float3 dAx = relX / 400.0, dAy = relY / 400.0;
+float3 dBx = relX / 1500.0, dBy = relY / 1500.0;
+float3 dCx = relX / 12000.0, dCy = relY / 12000.0;
+float2 dDx = relX.xy / 150000.0, dDy = relY.xy / 150000.0;
 float3 n = normalize(N);
 float h = WP.z;
 float dist = length(Rel);
@@ -438,6 +485,15 @@ float3 rNear = Texture2DSampleGrad(RockBC, RockBCSampler, B.yz, dBx.yz, dBy.yz).
 float3 rFar = Texture2DSampleGrad(RockBC, RockBCSampler, C.yz, dCx.yz, dCy.yz).rgb * tw.x
             + Texture2DSampleGrad(RockBC, RockBCSampler, C.xz, dCx.xz, dCy.xz).rgb * tw.y
             + Texture2DSampleGrad(RockBC, RockBCSampler, C.xy, dCx.xy, dCy.xy).rgb * tw.z;
+// Right up close the 4 m tiles, so a rock face you stand by is sharp.
+float closeUp = 1.0 - smoothstep(1500.0, 4000.0, dist);
+[branch] if (closeUp > 0.01)
+{
+	float3 rClose = Texture2DSampleGrad(RockBC, RockBCSampler, A.yz, dAx.yz, dAy.yz).rgb * tw.x
+	              + Texture2DSampleGrad(RockBC, RockBCSampler, A.xz, dAx.xz, dAy.xz).rgb * tw.y
+	              + Texture2DSampleGrad(RockBC, RockBCSampler, A.xy, dAx.xy, dAy.xy).rgb * tw.z;
+	rNear = lerp(rNear, rClose, closeUp);
+}
 float rMean = max(dot(Texture2DSampleLevel(RockBC, RockBCSampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
 float rockT = dot(lerp(rNear, rFar, far), lum) / rMean;
 float warm = saturate(mb * 1.4 - 0.2 + (mv - 0.5) * 0.6);
@@ -447,10 +503,26 @@ float rockD = clamp(lerp(pow(max(rockT, 0.01), 1.35), 1.0, vfar * 0.6), 0.25, 2.
 float sz = h / 2600.0 + (mb - 0.5) * 2.2 + (mv - 0.5) * 0.7;
 float band = 0.5 + 0.5 * sin(sz * 6.2831853);
 float rust = smoothstep(0.55, 0.85, 0.5 + 0.5 * sin(sz * 2.7 + 1.3));
+// The strata are 26 m apart: once a pixel spans a good part of one they only flicker as thin stripes across the
+// mountain, so they fade out with distance (by how much height a pixel covers), the rust bands a little later.
+float hFoot = (abs(ddx(h)) + abs(ddy(h))) / 2600.0;
+band = lerp(0.5, band, 1.0 - smoothstep(0.1, 0.35, hFoot));
+rust *= 1.0 - smoothstep(0.25, 0.8, hFoot);
 float3 rock = lerp(float3(0.135, 0.13, 0.125), float3(0.19, 0.165, 0.135), warm) * lerp(0.8, 1.14, band) * lerp(0.86, 1.1, mv) * rockD;
 rock = lerp(rock, rock * float3(0.92, 0.8, 0.66), rust * 0.6);
 float3 sandstone = lerp(float3(0.40, 0.24, 0.14), float3(0.48, 0.33, 0.20), warm) * lerp(0.85, 1.15, mv) * clamp(lerp(rockT, 1.0, vfar * 0.7), 0.3, 2.2);
 rock = lerp(rock, sandstone, desert);
+// Scree: broken, paler rock fanning out below the cliffs on slopes too steep for turf but not sheer, high on the
+// mountains; it sets the dark crags apart from a long way off.
+float slopeN = 1.0 - saturate(n.z);
+float scree = rockW * smoothstep(0.14, 0.24, slopeN) * (1.0 - smoothstep(0.36, 0.48, slopeN)) * saturate(alpine * 1.5 + (h - 50000.0) / 50000.0)
+	* (1.0 - desert) * smoothstep(0.35, 0.6, mv + (mb - 0.5) * 0.6);
+[branch] if (scree > 0.01)
+{
+	float peb = dot(TEX2(S4), lum) / max(dot(Texture2DSampleLevel(S4, S4Sampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
+	float3 screeCol = float3(0.27, 0.26, 0.245) * lerp(0.7, 1.25, saturate(peb * 0.5)) * lerp(0.9, 1.1, mv);
+	rock = lerp(rock, screeCol, scree * 0.85);
+}
 
 // Grass: lush meadow, dry gold, forest floor under the trees, alpine turf up high, clover in the hills.
 float dry = saturate(dryness + (mb - 0.5) * 0.5 + (mv - 0.5) * 0.3);
@@ -462,8 +534,8 @@ rest -= wD;
 float wC = saturate(hills * 0.5 + smoothstep(0.6, 0.85, mv) * 0.35) * rest;
 float wL = max(rest - wC, 0.0);
 // Close round the viewer the 3D lawn stands on this ground (it grows wherever these grasses show). Under it is the
-// shaded bottom of the grass, with patches of bare earth here and there (mud under green grass, dry earth under dry
-// grass, gritty soil up high). Out where the lawn sinks away into the ground the grass textures take over again.
+// shaded bottom of the grass, green all over: only rain churns the worst trodden places in it to mud (dry earth under
+// dry grass, gritty soil up high). Out where the lawn sinks away into the ground the grass textures take over again.
 float lawn = 1.0 - smoothstep(2600.0, 4200.0, dist);
 float grassW = wL + wD + wA + wC;
 float soilDry = saturate((wD + wA * 0.7) / max(grassW, 0.001));
@@ -473,17 +545,17 @@ float3 grass = float3(0.0, 0.0, 0.0);
 [branch] if (wA > 0.01) grass += TEX2(G3) * wA;
 [branch] if (wC > 0.01) grass += TEX2(G4) * wC;
 float patchN = dot(Texture2DSampleGrad(Macro, MacroSampler, B.xy, dBx.xy, dBy.xy).rgb, float3(0.333, 0.333, 0.334));
-float bare = smoothstep(0.58, 0.7, patchN + (mv - 0.5) * 0.3) * lawn;
-[branch] if (lawn > 0.001 && grassW > 0.01)
+float bare = smoothstep(0.66, 0.78, patchN + (mv - 0.5) * 0.3) * lawn * smoothstep(0.3, 0.8, saturate(RainWet));
+grass *= lerp(1.0, 0.7, lawn);
+[branch] if (bare > 0.001 && grassW > 0.01)
 {
 	float3 soil = lerp(TEX2(M0), TEX2(M1), soilDry);
 	soil = lerp(soil, dot(soil, lum) * float3(1.0, 0.97, 0.92) * 1.15, alpine * 0.6);
-	float3 grassBase = grass * 0.6;
-	grass = lerp(grass, lerp(grassBase, soil * grassW, bare / max(lawn, 0.001)), lawn);
+	grass = lerp(grass, soil * grassW, bare);
 }
 float3 meadow = grass;
 [branch] if (wF > 0.01) meadow += TEX2(G2) * wF;
-meadow *= lerp(0.85, 1.12, mb) * lerp(1.0, 0.72, wF);
+meadow *= lerp(0.85, 1.12, mb) * lerp(1.0, 0.8, wF);
 
 // Sand: beach sand, orange desert dunes, white coral sand on the desert islands, wet and dark at the
 // waterline and in quicksand, pebbles on the deeper sea floor.
@@ -516,18 +588,32 @@ col = lerp(col, seabed, under);
 // following the bumps of the rock, as real snow does.
 float sBreak = (mv - 0.5) * 0.55 + (rockT - 1.0) * 0.25 + (mb - 0.5) * 0.3;
 float snowC = saturate((snowW - 0.5 + sBreak * 0.45) * 3.2 + 0.5);
-float3 snow = float3(0.86, 0.89, 0.93) * lerp(0.92, 1.03, mv);
+float3 snow = float3(0.86, 0.89, 0.93) * lerp(0.92, 1.03, mv) * lerp(0.93, 1.03, saturate(rockT * 0.5));
+// (Close up, wind-packed grain from the white coral sand's texture, so a snowfield isn't one flat smear of white.)
+[branch] if (snowC > 0.01 && dist < 6000.0)
+{
+	float grain = dot(TEX2(S3), lum) / max(dot(Texture2DSampleLevel(S3, S3Sampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
+	snow *= lerp(1.0, lerp(0.8, 1.08, saturate(grain * 0.5)), 1.0 - smoothstep(2500.0, 6000.0, dist));
+}
 col = lerp(col, snow, snowC);
 
 // Up close, rock and the soil under the lawn get the bumps of the cliff texture's normal map (triplanar, added to
 // the surface normal in each projection's plane).
 float3 nOut = n;
-float bumps = (rockW + bare * grassW * (1.0 - sandW) * 0.6) * (1.0 - snowC * 0.8) * (1.0 - saturate((dist - 6000.0) / 6000.0)) * (1.0 - under);
+float bumps = max(rockW, snowW * 0.8) * (1.0 - sandW * 0.8) + bare * grassW * (1.0 - sandW) * 0.6;
+bumps *= (1.0 - snowC * 0.45) * (1.0 - saturate((dist - 6000.0) / 6000.0)) * (1.0 - under);
 [branch] if (bumps > 0.01)
 {
 	float2 bx = Texture2DSampleGrad(RockN, RockNSampler, B.yz, dBx.yz, dBy.yz).xy * 2.0 - 1.0;
 	float2 by = Texture2DSampleGrad(RockN, RockNSampler, B.xz, dBx.xz, dBy.xz).xy * 2.0 - 1.0;
 	float2 bz = Texture2DSampleGrad(RockN, RockNSampler, B.xy, dBx.xy, dBy.xy).xy * 2.0 - 1.0;
+	// (Right up close the 4 m tiles' bumps, like the colour.)
+	[branch] if (closeUp > 0.01)
+	{
+		bx = lerp(bx, Texture2DSampleGrad(RockN, RockNSampler, A.yz, dAx.yz, dAy.yz).xy * 2.0 - 1.0, closeUp);
+		by = lerp(by, Texture2DSampleGrad(RockN, RockNSampler, A.xz, dAx.xz, dAy.xz).xy * 2.0 - 1.0, closeUp);
+		bz = lerp(bz, Texture2DSampleGrad(RockN, RockNSampler, A.xy, dAx.xy, dAy.xy).xy * 2.0 - 1.0, closeUp);
+	}
 	float s = 0.8 * bumps;
 	float3 nd = float3(n.x, n.y + bx.x * s, n.z + bx.y * s) * tw.x
 	          + float3(n.x + by.x * s, n.y, n.z + by.y * s) * tw.y
@@ -569,8 +655,84 @@ rough = lerp(rough, 0.8, under);
 rough = lerp(rough, 0.5, snowC);
 // After rain the ground is darker and shines; flat ground stays wet longest, steep rock drains.
 float rainWet = saturate(RainWet) * (1.0 - snowC) * (1.0 - under) * lerp(0.55, 1.0, saturate(n.z * 1.4 - 0.2));
-col *= lerp(1.0, lerp(0.62, 0.8, sandW), rainWet);
-rough = lerp(rough, lerp(0.36, 0.5, treeCover), rainWet * 0.85);
+col *= lerp(1.0, lerp(0.7, 0.8, sandW), rainWet);
+rough = lerp(rough, lerp(0.5, 0.58, treeCover), rainWet * 0.85);
+// Mud: the patches of bare earth soak up the rain and stay wet longest: dark, rich and glossy.
+float mud = bare * grassW * (1.0 - sandW) * (1.0 - rockW) * (1.0 - snowC) * (1.0 - under) * (1.0 - soilDry * 0.5);
+float mudWet = saturate(saturate(RainWet) * 1.6) * mud;
+col = lerp(col, dot(col, lum) * float3(0.62, 0.45, 0.3), mudWet);
+rough = lerp(rough, 0.36, mudWet);
+// Puddles: in steady rain water gathers on flat ground in the hollows of the bare patches, the deepest first, and
+// lies dark and still, mirroring the sky, with rings where the drops land.
+float puddle = 0.0;
+float puddleOk = saturate(Puddles * 8.0) * smoothstep(0.975, 0.995, n.z) * (1.0 - sandW * 0.85) * (1.0 - rockW) * (1.0 - snowC)
+	* (1.0 - under) * (1.0 - quick) * (1.0 - smoothstep(6000.0, 12000.0, dist));
+[branch] if (puddleOk > 0.001)
+{
+	// The lie of the land, too fine for the terrain mesh: smooth hollows 5 m and 2 m across (repeating every 120 m).
+	float hollow = 0.0;
+	[unroll] for (int po = 0; po < 2; po++)
+	{
+		float cells = po == 0 ? 24.0 : 60.0;
+		float2 hg = C.xy * cells;
+		float2 hi = floor(hg);
+		float2 hf = hg - hi;
+		hf = hf * hf * hf * (hf * (hf * 6.0 - 15.0) + 10.0);
+		float4 hx = float4(hi.x, hi.x + 1.0, hi.x, hi.x + 1.0);
+		float4 hy = float4(hi.y, hi.y, hi.y + 1.0, hi.y + 1.0);
+		hx -= cells * step(cells, hx);
+		hy -= cells * step(cells, hy);
+		float4 hr = frac(sin(hx * 127.1 + hy * 311.7 + po * 74.7) * 43758.5453);
+		hollow += lerp(lerp(hr.x, hr.y, hf.x), lerp(hr.z, hr.w, hf.x), hf.y) * (po == 0 ? 0.65 : 0.35);
+	}
+	// The deepest hollows fill first; round each puddle the ground is soaked dark.
+	float puddleLevel = lerp(0.95, 0.6, saturate(Puddles));
+	puddle = smoothstep(puddleLevel, puddleLevel + 0.03, hollow) * puddleOk;
+	float damp = smoothstep(puddleLevel - 0.08, puddleLevel, hollow) * puddleOk * (1.0 - puddle);
+	col *= 1.0 - 0.35 * damp;
+	rough = lerp(rough, 0.42, damp);
+}
+[branch] if (puddle > 0.001)
+{
+	col = lerp(col, col * 0.22 + float3(0.008, 0.01, 0.012), puddle);
+	rough = lerp(rough, 0.025, puddle);
+	float2 rip = float2(0.0, 0.0);
+	[branch] if (Ripples > 0.01)
+	{
+		// Rings spreading from the drops: one drop in each 40 cm square, again and again (in two overlapping grids).
+		[unroll] for (int pk = 0; pk < 2; pk++)
+		{
+			float2 pg = A.xy * 10.0 + 0.5 * pk;
+			float2 pid = fmod(floor(pg), 10.0);
+			float rnd = frac(sin(dot(pid + 17.0 * pk, float2(12.9898, 78.233))) * 43758.5453);
+			float2 pc = (float2(frac(rnd * 13.7), frac(rnd * 71.3)) - 0.5) * 0.4;
+			float tt = frac(T * 1.3 + rnd * 7.0);
+			float2 dv = frac(pg) - 0.5 - pc;
+			float pr = length(dv) + 1e-4;
+			float ring = sin(clamp((pr - tt * 0.45) * 28.0, -3.14159, 3.14159)) * (1.0 - tt) * step(frac(rnd * 31.7), Ripples * 1.2);
+			rip += dv / pr * ring;
+		}
+	}
+	rip *= 1.0 - smoothstep(1200.0, 3000.0, dist);
+	nOut = normalize(lerp(nOut, normalize(float3(rip * 0.12, 1.0)), puddle));
+	NormalWS = nOut;
+}
+// Sandstorm: the wind picks the loose sand up off the dunes and beaches and streams it along the ground in sheets
+// and streaks that race downwind.
+[branch] if (SandBlow > 0.01 && sandW > 0.01 && dist < 80000.0)
+{
+	// (Long streamers lying along the wind, sliding down it: one set quick and fine, the other slower and broad.)
+	float2 wd = WindD.xy;
+	float al = dot(SandRel.xy, wd) - Drift.x;
+	float ac = dot(SandRel.xy, float2(-wd.y, wd.x));
+	float2 su1 = float2(al / 4400.0, ac / 900.0);
+	float2 su2 = float2((al - Drift.x) / 2200.0, ac / 330.0 + 0.37);
+	float fl1 = dot(Texture2DSampleGrad(Macro, MacroSampler, su1, ddx(su1) * 4.0 + 0.012, ddy(su1) * 4.0).rgb, float3(0.333, 0.333, 0.334));
+	float fl2 = dot(Texture2DSampleGrad(Macro, MacroSampler, su2, ddx(su2) * 4.0 + 0.012, ddy(su2) * 4.0).rgb, float3(0.333, 0.333, 0.334));
+	float flow = smoothstep(0.38, 0.66, fl1 * 0.55 + fl2 * 0.45);
+	float blow = SandBlow * sandW * (1.0 - under) * (1.0 - wet) * (1.0 - rainWet) * (1.0 - snowC) * (1.0 - smoothstep(40000.0, 80000.0, dist));
+	col = lerp(col, col * lerp(0.85, 1.28, flow) + float3(0.03, 0.022, 0.013) * flow, blow);
+}
 Roughness = rough;
 return col;
 )");
@@ -600,6 +762,12 @@ return col;
 		{ TEXT("RockN"), G.TexObject(LoadAsset<UTexture>(TEXT("/Game/SenseiMaterials/Example/Textures/T_BeachCliff_01_N.T_BeachCliff_01_N"))) },
 		{ TEXT("Macro"), G.TexObject(LoadAsset<UTexture>(TEXT("/Game/SenseiMaterials/Textures/T_MacroVariation.T_MacroVariation"))) },
 		{ TEXT("RainWet"), G.Weather(TEXT("Wetness")) },
+		{ TEXT("Puddles"), G.Weather(TEXT("Puddles")) },
+		{ TEXT("Ripples"), G.Weather(TEXT("RainRipples")) },
+		{ TEXT("SandBlow"), G.Weather(TEXT("SandBlow")) },
+		{ TEXT("Drift"), G.Weather(TEXT("SandDrift")) },
+		{ TEXT("WindD"), G.Weather(TEXT("WindDir")) },
+		{ TEXT("SandRel"), FromPoint(G, TEXT("WaveOrigin")) },
 	};
 	for (int32 i = 0; i < SandTex.Num(); ++i)
 	{
@@ -638,35 +806,151 @@ UTexture2D* BuildGroundTexture(const FString& Name, const TArray<FColor>& Pixels
 	return Tex;
 }
 
+/** A small white texture: the sea materials' distance-from-shore map until UOceanWeather has built the real one. */
+UTexture2D* BuildWhiteTexture()
+{
+	const int32 Size = 4;
+	TArray<uint8> Pixels;
+	Pixels.Init(255, Size * Size);
+	UTexture2D* Tex = CreateOrLoad<UTexture2D>(FString(TextureDir) / TEXT("T_OW_White"));
+	Tex->PreEditChange(nullptr);
+	Tex->Source.Init(Size, Size, 1, 1, TSF_G8, Pixels.GetData());
+	Tex->SRGB = false;
+	Tex->CompressionSettings = TC_Grayscale;
+	Tex->MipGenSettings = TMGS_NoMipmaps;
+	Tex->AddressX = TA_Clamp;
+	Tex->AddressY = TA_Clamp;
+	Tex->PostEditChange();
+	SaveAsset(Tex);
+	return Tex;
+}
+
+/** The inputs every wave node reads: WRel and SRel (world position from the waves' origin and from the shore map's middle). */
+TArray<FIn> WaveInputs(FGraph& G, UTexture2D* White)
+{
+	auto* Shore = G.Add<UMaterialExpressionTextureObjectParameter>();
+	Shore->ParameterName = TEXT("ShoreTex");
+	Shore->Texture = White;
+	Shore->AutoSetSampleType();
+	TArray<FIn> In = {
+		{ TEXT("WRel"), FromPoint(G, TEXT("WaveOrigin")) },
+		{ TEXT("SRel"), FromPoint(G, TEXT("ShoreOrigin")) },
+		{ TEXT("SO"), G.Weather(TEXT("ShoreOrigin")) },
+		{ TEXT("ShoreTex"), Shore },
+		{ TEXT("Cam"), G.WorldPos(WPT_CameraRelativeNoOffsets) },
+	};
+	for (int32 i = 0; i < OceanWaves::Num; ++i)
+	{
+		In.Add({ FName(*FString::Printf(TEXT("W%d"), i)), G.Weather(*FString::Printf(TEXT("Wave%d"), i)) });
+		In.Add({ FName(*FString::Printf(TEXT("P%d"), i)), G.Weather(*FString::Printf(TEXT("WaveP%d"), i)) });
+	}
+	return In;
+}
+
+/** How much of the waves there is here (smaller near the shore) and how far off the camera is: scale, dist. */
+const TCHAR* WaveSetup = TEXT(R"(
+float4 Wv[6] = { W0, W1, W2, W3, W4, W5 };
+float4 Pv[6] = { P0, P1, P2, P3, P4, P5 };
+float2 suv = SRel.xy / max(SO.z, 1.0) + 0.5;
+float inMap = SO.w * step(0.0, suv.x) * step(suv.x, 1.0) * step(0.0, suv.y) * step(suv.y, 1.0);
+float sv = Texture2DSampleLevel(ShoreTex, ShoreTexSampler, saturate(suv), 0).r;
+float waveScale = lerp(0.12, 1.0, lerp(1.0, smoothstep(0.0, 1.0, sv), inMap));
+float waveDist = length(Cam.xy);
+)");
+
+/** Gerstner waves: where the sea's surface moves to (the points of the mesh that are fine enough for each wave). */
+const TCHAR* WaveMove = TEXT(R"(
+float3 waveOff = float3(0.0, 0.0, 0.0);
+[unroll] for (int wi = 0; wi < 6; wi++)
+{
+	float wa = Wv[wi].w * waveScale * (1.0 - smoothstep(0.55, 1.0, waveDist / max(Pv[wi].z, 1.0)));
+	float wph = Wv[wi].z * dot(Wv[wi].xy, WRel.xy) + Pv[wi].x;
+	waveOff.xy += Pv[wi].y * wa * Wv[wi].xy * cos(wph);
+	waveOff.z += wa * sin(wph);
+}
+return waveOff;
+)");
+
+/** The waves' slope (ws) at this pixel, how steep (wn.z) and how far up a crest (crest, -1..1) it is. */
+const TCHAR* WaveSlope = TEXT(R"(
+float3 wn = float3(0.0, 0.0, 1.0);
+float crestZ = 0.0, crestA = 0.0, waveLost = 0.0;
+// How much sea one pixel covers (cm, along the view): a wave less than a few pixels long would only shimmer.
+float eyeDist = max(length(Cam), 1.0);
+float foot = eyeDist * 0.0012 / max(abs(Cam.z) / eyeDist, 0.08);
+[unroll] for (int wi = 0; wi < 6; wi++)
+{
+	float seen = smoothstep(4.0, 10.0, 6.2831853 / max(Wv[wi].z, 1e-6) / foot);
+	float wfull = Wv[wi].w * waveScale;
+	float wa = wfull * seen;
+	waveLost += (1.0 - seen) * wfull * wfull * Wv[wi].z * Wv[wi].z;
+	float wph = Wv[wi].z * dot(Wv[wi].xy, WRel.xy) + Pv[wi].x;
+	float wka = Wv[wi].z * wa;
+	wn.xy -= Wv[wi].xy * wka * cos(wph);
+	wn.z -= Pv[wi].y * wka * sin(wph);
+	crestZ += wa * sin(wph);
+	crestA += wa;
+}
+float2 ws = wn.xy / max(wn.z, 0.3);
+float crest = crestZ / max(crestA, 1.0);
+)");
+
+/** Moves the sea's surface with the waves. */
+void ConnectWaves(FGraph& G, UTexture2D* White)
+{
+	UMaterialExpressionCustom* Move = G.Custom(TEXT("Waves"), FString(WaveSetup) + WaveMove, CMOT_Float3, WaveInputs(G, White));
+	G.Data()->WorldPositionOffset.Connect(0, Move);
+}
+
 UMaterial* BuildWaterMaterial(UTexture2D* WaterNormal)
 {
 	UMaterial* M = BeginMaterial(TEXT("M_OW_Water"));
 	M->SetShadingModel(MSM_SingleLayerWater);
 	FGraph G(M);
-	const FString Code = FString(GradHelpers) + TEXT(R"(
+	UTexture2D* White = BuildWhiteTexture();
+	const FString Code = FString(SeaGradHelpers) + TEXT(R"(
 float2 u1 = A.xy + T * float2(0.0105, 0.0062);
 float2 u2 = B.xy + T * float2(-0.021, 0.029);
-float2 u3 = A.yx * 0.31 + T * float2(0.0036, -0.0027);
+float2 u3 = D.yx + T * float2(0.0036, -0.0027);
+float2 dDx = posX.xy / 6100.0, dDy = posY.xy / 6100.0;
 float3 n1, n2, n3;
 n1.xy = Texture2DSampleGrad(WaterN, WaterNSampler, u1, dAx.xy, dAy.xy).xy * 2.0 - 1.0;
 n2.xy = Texture2DSampleGrad(WaterN, WaterNSampler, u2, dBx.xy, dBy.xy).xy * 2.0 - 1.0;
-n3.xy = Texture2DSampleGrad(WaterN, WaterNSampler, u3, dAx.yx * 0.31, dAy.yx * 0.31).xy * 2.0 - 1.0;
-float2 s = n1.xy + n2.xy * 0.7 + n3.xy * 0.8;
+n3.xy = Texture2DSampleGrad(WaterN, WaterNSampler, u3, dDx.yx, dDy.yx).xy * 2.0 - 1.0;
+// (Each layer fades out where a pixel covers a good part of one of its tiles: it would only shimmer there.)
+float3 finer = float3(max(length(dAx.xy), length(dAy.xy)), max(length(dBx.xy), length(dBy.xy)), max(length(dDx), length(dDy)));
+float3 keep = 1.0 - smoothstep(0.12, 0.4, finer);
+float2 s = n1.xy * keep.x + n2.xy * 0.7 * keep.y + n3.xy * 0.8 * keep.z;
 // Rougher the stronger the wind; white foam on the steepest ripples in a gale.
 s *= Waves;
-float foam = saturate((length(s) - 1.05) * 2.2) * Whitecaps * (1.0 - saturate(length(Rel) / 60000.0));
+float flecks = saturate((length(n2.xy + n1.xy * 0.5) - 0.3) * 2.5);
+float foam = 0.0;
 // Calmer looking far away (the detail averages out) and up close the full ripples.
 s *= lerp(1.0, 0.3, saturate(length(Rel) / 150000.0));
+)") + WaveSetup + WaveSlope + TEXT(R"(
+// Foam on the waves' crests in a strong wind: the top of each crest and wherever it is sharp enough to break.
+// (broken up by the ripples, so it lies in streaks and patches rather than a solid white cap).
+float crestFoam = saturate((crest - 0.4) * 2.5);
+foam = saturate(crestFoam * flecks * 1.7 + saturate(crestFoam - 0.75)) * Whitecaps * (1.0 - saturate(length(Rel) / 120000.0));
+Rough = lerp(0.035, 0.16, saturate(sqrt(waveLost) * 2.5)) + foam * 0.4;
 // The sky mirrored at grazing angles (Fresnel), so the sea reads blue towards the horizon even where the
 // reflection passes find nothing to reflect.
-float3 nW = normalize(float3(s * 0.35, 1.0));
-float ndv = saturate(dot(nW, normalize(V)));
-SkyRefl = lerp(SkyReflection.rgb * (0.02 + 0.98 * pow(1.0 - ndv, 5.0)), float3(0.75, 0.78, 0.8), foam * 0.75);
-return normalize(float3(s, 1.0));
+float3 nW = normalize(float3(s * 0.35 + ws * 0.6, 1.0));
+// (Never quite edge on: on a rough sea the waves in front hide the faces that would be.)
+float ndvLow = lerp(0.2, 0.05, saturate(length(Rel) / 250000.0));
+float ndv = dot(nW, normalize(V));
+ndv = saturate(0.5 * (ndv + sqrt(ndv * ndv + 4.0 * ndvLow * ndvLow)));
+float3 deepTint = float3(0.006, 0.02, 0.028) * saturate(0.5 + 0.5 * crest + 0.5 * wn.z);
+SkyRefl = lerp(deepTint + SkyReflection.rgb * (0.02 + 0.98 * pow(1.0 - ndv, 5.0)), float3(0.66, 0.72, 0.76), foam * 0.85);
+float3 nOut = normalize(float3(s + ws, 1.0));
+float3 vOut = normalize(V);
+return normalize(nOut + vOut * max(0.07 - dot(nOut, vOut), 0.0));
 )");
-	UMaterialExpressionCustom* Normal = G.Custom(TEXT("Water ripples"), Code, CMOT_Float3, {
+	TArray<FIn> NormalIn = WaveInputs(G, White);
+	NormalIn.Append({
 		{ TEXT("A"), G.FracWorld(1900.0) },
 		{ TEXT("B"), G.FracWorld(560.0) },
+		{ TEXT("D"), G.FracWorld(6100.0) },
 		{ TEXT("Rel"), G.WorldPos(WPT_CameraRelative) },
 		{ TEXT("V"), G.Add<UMaterialExpressionCameraVectorWS>() },
 		{ TEXT("T"), G.Add<UMaterialExpressionTime>() },
@@ -674,12 +958,15 @@ return normalize(float3(s, 1.0));
 		{ TEXT("SkyReflection"), G.Vector(TEXT("SkyReflection"), FLinearColor(0.25f, 0.38f, 0.6f)) },
 		{ TEXT("Waves"), G.Weather(TEXT("Waves")) },
 		{ TEXT("Whitecaps"), G.Weather(TEXT("Whitecaps")) },
-	}, { { TEXT("SkyRefl"), CMOT_Float3 } });
+	});
+	UMaterialExpressionCustom* Normal = G.Custom(TEXT("Water ripples"), Code, CMOT_Float3, NormalIn,
+		{ { TEXT("SkyRefl"), CMOT_Float3 }, { TEXT("Rough"), CMOT_Float1 } });
 	G.Data()->Normal.Connect(0, Normal);
+	ConnectWaves(G, White);
 	// Through the surface colour (lit like foam would be), not Emissive: with Substrate, an emissive input on a
 	// single layer water material makes a second water node and the material fails to compile.
 	G.Data()->BaseColor.Connect(1, Normal);
-	G.Data()->Roughness.Connect(0, G.Scalar(TEXT("Roughness"), 0.035f));
+	G.Data()->Roughness.Connect(2, Normal);
 	G.Data()->Specular.Connect(0, G.Scalar(TEXT("Specular"), 0.5f));
 
 	auto* Out = G.Add<UMaterialExpressionSingleLayerWaterMaterialOutput>(-200);
@@ -746,6 +1033,21 @@ UMaterialParameterCollection* BuildWeatherCollection()
 	Vector(TEXT("PrecipBox"), FLinearColor(3600.f, 3600.f, 2400.f, 0.f));
 	Scalar(TEXT("PrecipAmount"), 0.f);
 	Scalar(TEXT("PrecipLight"), 0.4f);
+	// Water standing in puddles (0..1), raindrops landing in them (0..1); how far (cm) and how hard (0..1) sand has blown.
+	Scalar(TEXT("Puddles"), 0.f);
+	Scalar(TEXT("RainRipples"), 0.f);
+	Vector(TEXT("SandDrift"), FLinearColor(0.f, 0.f, 0.f, 0.f));
+	Scalar(TEXT("SandBlow"), 0.f);
+	// The sea's waves (see OceanWaves.h): the point their phases are kept at, then for each wave its direction (xy),
+	// wave number and height (cm), and its phase there, how sharp its crests are and how far the mesh can carry it.
+	// ShoreOrigin: the middle of the distance-from-shore map (xy), its width (cm), and 1 once there is one.
+	Vector(TEXT("WaveOrigin"), FLinearColor(0.f, 0.f, 0.f, 0.f));
+	Vector(TEXT("ShoreOrigin"), FLinearColor(0.f, 0.f, 1.f, 0.f));
+	for (int32 i = 0; i < OceanWaves::Num; ++i)
+	{
+		Vector(*FString::Printf(TEXT("Wave%d"), i), FLinearColor(1.f, 0.f, float(2.0 * PI / OceanWaves::Lengths[i]), 0.f));
+		Vector(*FString::Printf(TEXT("WaveP%d"), i), FLinearColor(0.f, 0.f, float(OceanWaves::MeshReach(i)), 0.f));
+	}
 	C->PostEditChange();
 	SaveAsset(C);
 	return C;
@@ -806,48 +1108,96 @@ UMaterial* BuildCloudMaterial(UTexture2D* Cover, UVolumeTexture* Noise)
 	// pass does not see material parameter collections.
 	UMaterialExpression* CoverP = G.Scalar(TEXT("CloudCover"), 0.3f);
 	UMaterialExpression* OffsetP = G.Vector(TEXT("CloudOffset"), FLinearColor(0.f, 0.f, 0.f, 0.f));
+	UMaterialExpression* Offset2P = G.Vector(TEXT("CloudOffset2"), FLinearColor(37.f, 11.f, 0.f, 0.f));
 	UMaterialExpression* StormP = G.Scalar(TEXT("CloudStorm"), 0.f);
 	// Where clouds can be at all (cheap: the cloud map and the height profile). The renderer skips the full
 	// material wherever this is 0.
 	const TCHAR* Presence = TEXT(R"(
 float3 km = P * 0.00001;
-float2 w = km.xy - Offset.xy;
-float h = saturate(Alt);
-// (The big fields' values are spread evenly over 0..1, so the clouds cover about Cover of the sky; the smaller ones
-// only nudge them, which keeps that spread.)
-float field = saturate(Texture2DSampleLevel(CoverTex, CoverTexSampler, w / 41.0, 0).r + (Texture2DSampleLevel(CoverTex, CoverTexSampler, w / 11.3 + 0.31, 0).g - 0.5) * 0.3);
+float hk = saturate(Alt) * 6.0; // km above the bottom of the cloud layer (the layer is 6 km deep)
 float cov = saturate(Cover);
-float pres = smoothstep(1.0 - cov - 0.22, 1.0 - cov + 0.22, field);
-pres = max(pres, smoothstep(0.82, 1.0, cov));
-// Fair-weather clouds are low heaps; taller where the field is strong, towering in a storm. The density thins
-// towards each cloud's own top, which rounds the heaps off.
-float top = saturate(0.15 + 0.45 * pres + Storm * 0.4 * pres);
-float profile = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(top * 0.3, top, h));
+// Two families of clouds: low ones, and higher ones that drift faster and a little across the low ones' track. Each
+// covers part of the sky, so that together they cover about Cover of it.
+float cEach = 1.0 - sqrt(1.0 - cov);
+float2 wA = km.xy - Offset.xy;
+float2 wB = km.xy - Offset2.xy;
+// (The big fields' values are spread evenly over 0..1; the smaller ones only nudge them, which keeps that spread.)
+// Only their broad shapes are used, bent this way and that by 3D noise: fine detail on a flat map would be drawn out
+// into tall spires and curtains.
+float2 bend = (Texture3DSampleLevel(NoiseTex, NoiseTexSampler, float3(km.xy - Offset.xy, km.z) / 5.5, 1).bg - 0.5) * 2.2;
+wA += bend;
+wB -= bend.yx;
+float fA = Texture2DSampleLevel(CoverTex, CoverTexSampler, wA / 19.0, 3.0).r;
+float4 tB4 = Texture2DSampleLevel(CoverTex, CoverTexSampler, wB / 23.0 + 0.53, 2.7);
+float fB = tB4.r;
+// How far into a cloud of each family this is (below 0: outside it). The two run together smoothly, so where a low
+// cloud and a high one drift close they bulge towards each other, touch, and grow into one bigger cloud.
+float inA = fA - (1.0 - cEach) + 0.06;
+float inB = fB - (1.0 - cEach) + 0.06;
+float mix = saturate(0.5 + 0.5 * (inA - inB) / 0.16);
+float merge = 4.0 * mix * (1.0 - mix);
+float inside = lerp(inB, inA, mix) + 0.04 * merge;
+// 0 at a cloud's edge .. 1 in its middle.
+float m = inside / max(cEach * 0.8, 0.22);
+// An overcast sky is one solid deck.
+float deck = smoothstep(0.72, 0.97, cov);
+m = saturate(lerp(m, max(m, 0.72 + 0.28 * fA), deck));
+// Every cloud has its own base: the low family 100 to 600 m up the layer, the high one 0.7 to 1.4 km; merged clouds
+// settle in between, and a deck hangs low and uneven.
+float bA = Texture2DSampleLevel(CoverTex, CoverTexSampler, wA / 14.0 + 0.17, 0).b;
+float cloudBase = lerp(0.7 + 0.7 * tB4.b, 0.1 + 0.5 * bA, mix);
+cloudBase = lerp(cloudBase, 0.1 + 0.4 * bA, deck * 0.8);
+// Each cloud is a round heap with a flat bottom: as tall as it is deep inside, taller where clouds have merged,
+// towering in a storm.
+float tall = (1.3 + 0.6 * cov + 0.6 * merge) * (0.7 + 0.6 * bA) + 2.6 * Storm * (0.4 + 0.6 * fA);
+float up = hk - cloudBase;
+float heap = up > 0.0 ? up / tall : up / 0.15;
+float body = saturate((m - heap * heap) * 2.0) * smoothstep(6.0, 5.4, hk);
 )");
-	UMaterialExpressionCustom* Conservative = G.Custom(TEXT("Where clouds can be"), FString(Presence) + TEXT("return pres * profile;"), CMOT_Float1, {
+	UMaterialExpressionCustom* Conservative = G.Custom(TEXT("Where clouds can be"), FString(Presence) + TEXT("return body;"), CMOT_Float1, {
 		{ TEXT("P"), G.WorldPos() },
 		{ TEXT("Alt"), Attr, 2 },
 		{ TEXT("CoverTex"), G.TexObject(Cover) },
+		{ TEXT("NoiseTex"), G.TexObject(Noise) },
 		{ TEXT("Cover"), CoverP },
 		{ TEXT("Offset"), OffsetP },
+		{ TEXT("Offset2"), Offset2P },
 		{ TEXT("Storm"), StormP },
 	});
 	UMaterialExpressionCustom* Density = G.Custom(TEXT("Clouds"), FString(Presence) + TEXT(R"(
 Albedo = float3(0.0, 0.0, 0.0);
-if (pres * profile <= 0.001)
+Glow = float3(0.0, 0.0, 0.0);
+if (body <= 0.001)
 {
 	return float3(0.0, 0.0, 0.0);
 }
-// Billows: Perlin-Worley noise shaped by the height profile, then cut off where the cover is thin (so the edges
-// and tops come out as round heaps), the thin parts frayed by finer Worley noise.
-float3 q = float3(w / 9.0, km.z / 4.0);
-float n = Texture3DSampleLevel(NoiseTex, NoiseTexSampler, q, 0).r;
-float d = saturate((n * profile - (1.0 - pres)) / max(pres, 0.05));
-float e = Texture3DSampleLevel(NoiseTex, NoiseTexSampler, float3(w / 2.3, km.z / 1.7) + float3(0.0, 0.0, Offset.x * 0.02), 0).g;
-d = saturate(d - (1.0 - e) * 0.35 * (1.0 - d));
+// Billows: Perlin-Worley noise the same size in every direction (so the clouds are round heaps, not stretched
+// up and down) eats into the heap from outside, and finer noise frays its edges. Each family carries its own billows
+// along; merging clouds blend them.
+float tB = 1.0 - mix;
+float3 qA = float3(wA, km.z);
+float3 qB = float3(wB + float2(1.3, 0.4), km.z);
+float n = 0.0, e = 0.0;
+[branch] if (mix > 0.02)
+{
+	n += mix * Texture3DSampleLevel(NoiseTex, NoiseTexSampler, qA / 4.6, 0).r;
+	e += mix * Texture3DSampleLevel(NoiseTex, NoiseTexSampler, qA / 1.9 + float3(0.0, 0.0, Offset.x * 0.02), 0).g;
+}
+[branch] if (tB > 0.02)
+{
+	n += tB * Texture3DSampleLevel(NoiseTex, NoiseTexSampler, qB / 4.6, 0).r;
+	e += tB * Texture3DSampleLevel(NoiseTex, NoiseTexSampler, qB / 1.9 + float3(0.0, 0.0, Offset.x * 0.02), 0).g;
+}
+// (Big round billows with smaller ones on them, like a cauliflower.)
+n = saturate((n - 0.5) / 0.4) * 0.65 + e * 0.5;
+float d = saturate((n - (1.0 - body)) / max(body, 0.05));
+d = saturate(d - (1.0 - e) * 0.25 * (1.0 - d));
 // White and soft in fair weather, greyer and thicker under a storm.
-float alb = lerp(0.98, 0.8, Dark) * lerp(1.0 - 0.2 * Dark, 1.0, h);
+float alb = lerp(0.98, 0.8, Dark) * lerp(1.0 - 0.2 * Dark, 1.0, saturate(heap));
 Albedo = float3(alb, alb, alb);
+// Lightning lights the clouds round the bolt from inside.
+float2 fd = km.xy - Flash.xy;
+Glow = d * Ext * FlashGlow * exp(-dot(fd, fd) / max(Flash.z * Flash.z, 0.01)) * float3(0.8, 0.83, 1.0);
 return d * Ext * lerp(1.0, 1.6, Dark) * float3(1.0, 1.0, 1.0);
 )"), CMOT_Float3, {
 		{ TEXT("P"), G.WorldPos() },
@@ -856,12 +1206,16 @@ return d * Ext * lerp(1.0, 1.6, Dark) * float3(1.0, 1.0, 1.0);
 		{ TEXT("NoiseTex"), G.TexObject(Noise) },
 		{ TEXT("Cover"), CoverP },
 		{ TEXT("Offset"), OffsetP },
+		{ TEXT("Offset2"), Offset2P },
 		{ TEXT("Storm"), StormP },
 		{ TEXT("Dark"), G.Scalar(TEXT("CloudDark"), 0.f) },
-		{ TEXT("Ext"), G.Scalar(TEXT("Extinction"), 0.02f) },
-	}, { { TEXT("Albedo"), CMOT_Float3 } });
+		{ TEXT("Ext"), G.Scalar(TEXT("Extinction"), 0.013f) },
+		{ TEXT("Flash"), G.Vector(TEXT("Flash"), FLinearColor(0.f, 0.f, 3.5f, 0.f)) },
+		{ TEXT("FlashGlow"), G.Scalar(TEXT("FlashGlow"), 0.f) },
+	}, { { TEXT("Albedo"), CMOT_Float3 }, { TEXT("Glow"), CMOT_Float3 } });
 	G.Data()->SubsurfaceColor.Connect(0, Density); // a volume material's extinction (per metre)
 	G.Data()->BaseColor.Connect(1, Density);       // its albedo
+	G.Data()->EmissiveColor.Connect(2, Density);   // lit from inside by lightning
 	auto* Out = G.Add<UMaterialExpressionVolumetricAdvancedMaterialOutput>(-200);
 	Out->ConservativeDensity.Connect(0, Conservative);
 	// Bright silver linings looking towards the sun, a softer glow looking away; light bouncing inside the clouds.
@@ -988,18 +1342,45 @@ return col * Light / max(Exposure, 1e-6);
 	return M;
 }
 
+/** A lightning bolt (a ribbon UOceanWeather makes for each strike): a white-hot core in a violet glow, as bright as Glow. */
+UMaterial* BuildLightningMaterial()
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_Lightning"));
+	M->BlendMode = BLEND_Additive;
+	M->SetShadingModel(MSM_Unlit);
+	M->TwoSided = true;
+	M->bUseTranslucencyVertexFog = false; // it shines through the rain
+	M->bEnableResponsiveAA = true;
+	FGraph G(M);
+	UMaterialExpressionCustom* C = G.Custom(TEXT("Lightning"), TEXT(R"(
+float c = abs(UV.x * 2.0 - 1.0);
+float core = 1.0 - smoothstep(0.06, 0.3, c);
+float halo = pow(saturate(1.0 - c), 2.5) * 0.5;
+return (float3(0.95, 0.92, 1.0) * core * 12.0 + float3(0.5, 0.52, 1.0) * halo * 2.5) * UV.y * Glow / max(Exposure, 1e-6);
+)"), CMOT_Float3, {
+		{ TEXT("UV"), G.Add<UMaterialExpressionTextureCoordinate>() },
+		{ TEXT("Glow"), G.Scalar(TEXT("Glow"), 0.f) },
+		{ TEXT("Exposure"), G.Add<UMaterialExpressionEyeAdaptation>() },
+	});
+	G.Data()->EmissiveColor.Connect(0, C);
+	FinishMaterial(M, false);
+	return M;
+}
+
 /** The sea surface seen from below: Snell's window of bright sky overhead, the dark sea mirrored around it. */
 UMaterial* BuildWaterUndersideMaterial(UTexture2D* WaterNormal)
 {
 	UMaterial* M = BeginMaterial(TEXT("M_OW_WaterUnderside"));
 	M->SetShadingModel(MSM_Unlit);
 	FGraph G(M);
-	const FString Code = FString(GradHelpers) + TEXT(R"(
+	UTexture2D* White = BuildWhiteTexture();
+	const FString Code = FString(SeaGradHelpers) + TEXT(R"(
 float2 u1 = A.xy + T * float2(0.0105, 0.0062);
 float2 u2 = B.xy + T * float2(-0.021, 0.029);
 float2 s = (Texture2DSampleGrad(WaterN, WaterNSampler, u1, dAx.xy, dAy.xy).xy * 2.0 - 1.0)
          + (Texture2DSampleGrad(WaterN, WaterNSampler, u2, dBx.xy, dBy.xy).xy * 2.0 - 1.0) * 0.7;
-float3 nrm = normalize(float3(s * 0.5, 1.0));
+)") + WaveSetup + WaveSlope + TEXT(R"(
+float3 nrm = normalize(float3(s * 0.5 + ws * 0.6, 1.0));
 float3 ray = -normalize(V);                 // from the camera up to the surface
 float c = saturate(dot(ray, nrm));
 // Past about 49 degrees from straight up, light can't get out: the surface mirrors the water below.
@@ -1007,7 +1388,8 @@ float window = smoothstep(0.58, 0.72, c);
 float3 sky = SkyColor.rgb * lerp(0.7, 1.3, saturate(s.x * 0.35 + 0.5));
 return lerp(DeepColor.rgb, sky, window) * Brightness;
 )");
-	UMaterialExpressionCustom* C = G.Custom(TEXT("Underside of the sea surface"), Code, CMOT_Float3, {
+	TArray<FIn> In = WaveInputs(G, White);
+	In.Append({
 		{ TEXT("A"), G.FracWorld(1900.0) },
 		{ TEXT("B"), G.FracWorld(560.0) },
 		{ TEXT("V"), G.Add<UMaterialExpressionCameraVectorWS>() },
@@ -1017,6 +1399,8 @@ return lerp(DeepColor.rgb, sky, window) * Brightness;
 		{ TEXT("DeepColor"), G.Vector(TEXT("DeepColor"), FLinearColor(0.012f, 0.06f, 0.07f)) },
 		{ TEXT("Brightness"), G.Scalar(TEXT("Brightness"), 1.2f) },
 	});
+	UMaterialExpressionCustom* C = G.Custom(TEXT("Underside of the sea surface"), Code, CMOT_Float3, In);
+	ConnectWaves(G, White);
 	G.Data()->EmissiveColor.Connect(0, C);
 	FinishMaterial(M, false);
 	return M;
@@ -1154,6 +1538,7 @@ c *= lerp(1.0, Detail.r * 2.0, DetailStrength);
 float3 warm = c * float3(1.22, 1.06, 0.72);
 float3 cool = c * float3(0.86, 0.98, 1.14);
 c = lerp(c, r2 > 0.5 ? warm : cool, abs(r2 - 0.5) * 2.0 * HueVar);
+c *= lerp(1.0, lerp(0.8, 1.2, r3), HueVar);
 float autumn = step(1.0 - Autumn, r4);
 c = lerp(c, dot(c, float3(0.3, 0.59, 0.11)) * float3(2.3, 1.15, 0.3), autumn * (0.55 + 0.35 * r3));
 // Under the sea, sunlight loses its red, then its green, on the way down.
@@ -1172,11 +1557,14 @@ return c;
 		{ TEXT("Autumn"), G.Scalar(TEXT("Autumn"), 0.f) },
 	}, { { TEXT("Subsurface"), CMOT_Float3 } });
 
+	// (Tree leaves are drawn from both sides, and light the same from either: turning the normal over here undoes the
+	// engine turning it over on the far side.)
 	UMaterialExpressionCustom* NormalBlend = G.Custom(TEXT("Detail normal"), TEXT(R"(
-return normalize(lerp(float3(0.0, 0.0, 1.0), N, DetailStrength));
+return normalize(lerp(float3(0.0, 0.0, 1.0), N, DetailStrength)) * Sided;
 )"), CMOT_Float3, {
 		{ TEXT("N"), DetailN },
 		{ TEXT("DetailStrength"), Strength },
+		{ TEXT("Sided"), G.Add<UMaterialExpressionTwoSidedSign>() },
 	});
 
 	// The vertex's height above its mesh's base, turned into world space with the instance (its scale, tilt and turn).
@@ -1186,6 +1574,18 @@ return normalize(lerp(float3(0.0, 0.0, 1.0), N, DetailStrength));
 	LocalUpWS->TransformSourceType = TRANSFORMSOURCE_Local;
 	LocalUpWS->TransformType = TRANSFORM_World;
 	LocalUpWS->Input.Connect(0, LocalUp);
+
+	// The vertex from its instance's base, in world space, and how the ground slopes there (its rise along world X and
+	// Y, which only trees are given: see AProceduralOceanWorld::UpdateFoliage). (From "instance" space: under Nanite,
+	// "local" is the whole component's, without the instance's own turn and scale.)
+	auto* LocalWS = G.Add<UMaterialExpressionTransform>();
+	LocalWS->TransformSourceType = TRANSFORMSOURCE_Instance;
+	LocalWS->TransformType = TRANSFORM_World;
+	LocalWS->Input.Connect(0, LocalPos);
+	auto* SlopeX = G.Add<UMaterialExpressionPerInstanceCustomData>();
+	SlopeX->DataIndex = 0;
+	auto* SlopeY = G.Add<UMaterialExpressionPerInstanceCustomData>();
+	SlopeY->DataIndex = 1;
 
 	UMaterialExpressionCustom* Wind = G.Custom(TEXT("Wind and current sway, per-tree bend"), TEXT(R"(
 float ph = (P.x * 3.0 + P.y * 2.0) * 6.2831853;
@@ -1210,6 +1610,26 @@ float3 offset = (dir * sway + side * flutter + float3(0.0, 0.0, flutter * 0.6)) 
 // Grass and small plants sink into the ground over the last stretch before they stop being drawn, instead of
 // vanishing all at once in a ring round the viewer (LZ is the vertex's height above the instance's base, in world space).
 float shrink = ShrinkEnd > ShrinkStart ? saturate((length(Rel) - ShrinkStart) / (ShrinkEnd - ShrinkStart)) : 0.0;
+// Every tree is a shape of its own, though several share a model: each turns on its way up, and its crown is pulled out
+// one way and pressed in another, by its own random amounts. None of it near the ground (the roots, and what you bump
+// into) nor far away, where the plants stop moving.
+if (Warp > 0.0)
+{
+	float wh = smoothstep(230.0, 1100.0, LW.z);
+	float3 rr = frac(R * float3(5.17, 11.31, 23.9));
+	float tw = (rr.x - 0.5) * 1.1 * wh;
+	float2 q = LW.xy;
+	float2 turned = float2(q.x * cos(tw) - q.y * sin(tw), q.x * sin(tw) + q.y * cos(tw));
+	float wa = rr.y * 6.2831853;
+	float2 wdv = float2(cos(wa), sin(wa));
+	float3 warp = float3(turned - q + wdv * dot(q, wdv) * (rr.z - 0.45) * 0.55 * wh, LW.z * (frac(R * 41.7) - 0.5) * 0.14 * wh);
+	warp *= min(1.0, 200.0 / max(length(warp), 1.0));
+	offset += warp * Warp * (1.0 - smoothstep(5000.0, 8500.0, length(Rel)));
+}
+// On a slope the foot of a tree leans to the lie of the land, so its roots lie along the ground all the way round it
+// (the bark near the ground only: A, the sway, is nothing there).
+float foot = saturate(1.0 - A * 8.0) * (1.0 - smoothstep(80.0, 260.0, LW.z));
+offset.z += clamp(LW.x * SlopeX + LW.y * SlopeY, -220.0, 220.0) * foot;
 return offset * (1.0 - shrink) - LZ * shrink;
 )"), CMOT_Float3, {
 		{ TEXT("P"), G.FracWorld(5000.0, WPT_ExcludeAllShaderOffsets) },
@@ -1218,6 +1638,10 @@ return offset * (1.0 - shrink) - LZ * shrink;
 		{ TEXT("R"), Random },
 		{ TEXT("LP"), LocalPos },
 		{ TEXT("LZ"), LocalUpWS },
+		{ TEXT("LW"), LocalWS },
+		{ TEXT("Warp"), G.Scalar(TEXT("Warp"), 0.f) },
+		{ TEXT("SlopeX"), SlopeX },
+		{ TEXT("SlopeY"), SlopeY },
 		{ TEXT("Rel"), G.WorldPos(WPT_CameraRelativeNoOffsets) },
 		{ TEXT("ShrinkStart"), G.Scalar(TEXT("ShrinkStart"), 0.f) },
 		{ TEXT("ShrinkEnd"), G.Scalar(TEXT("ShrinkEnd"), 0.f) },
@@ -1522,6 +1946,171 @@ UStaticMesh* MakeMesh(const FString& Name, const FProcModel& Model, const TArray
 	return SM;
 }
 
+/**
+ * The materials only trees have: leaves and needles that are single sheets drawn from both sides, and bark that gives
+ * each tree its own shape along with them (see M_OW_Vegetation).
+ */
+void BuildTreeMaterials(UMaterial* Veg)
+{
+	using ProcTextures::EVeins;
+	auto Leaf = [Veg](const TCHAR* Name, EVeins Type, float Autumn, float Detail)
+	{
+		const FString Veins = FString(TEXT("T_OW_Leaf_")) + ProcTextures::VeinsName(Type);
+		auto Tex = [](const FString& TexName) { return LoadAsset<UTexture2D>(*(FString(TextureDir) / TexName + TEXT(".") + TexName)); };
+		UMaterialInstanceConstant* MI = MakeInstance(Name, Veg,
+			{ { TEXT("Subsurface"), 0.75f }, { TEXT("Roughness"), 0.7f }, { TEXT("Specular"), 0.15f }, { TEXT("WindStrength"), 25.f }, { TEXT("Flutter"), 0.12f },
+			  { TEXT("DetailStrength"), Detail }, { TEXT("HueVariation"), 0.8f }, { TEXT("Autumn"), Autumn }, { TEXT("Bend"), 45.f }, { TEXT("Warp"), 1.f } },
+			{},
+			{ { TEXT("DetailTex"), Tex(Veins) }, { TEXT("DetailNormal"), Tex(Veins + TEXT("_N")) } });
+		MI->PreEditChange(nullptr);
+		MI->BasePropertyOverrides.bOverride_TwoSided = true;
+		MI->BasePropertyOverrides.TwoSided = true;
+		MI->PostEditChange();
+		SaveAsset(MI);
+	};
+	Leaf(TEXT("MI_OW_TreeLeaves"), EVeins::Pinnate, 0.07f, 0.6f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Palmate"), EVeins::Palmate, 0.1f, 0.6f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Narrow"), EVeins::Narrow, 0.04f, 0.5f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Scale"), EVeins::Narrow, 0.f, 0.5f);
+	Leaf(TEXT("MI_OW_TreeNeedles"), EVeins::Needle, 0.f, 0.25f);
+	for (const TCHAR* Name : { TEXT("MI_OW_Bark"), TEXT("MI_OW_Bark_Birch"), TEXT("MI_OW_Bark_Smooth"), TEXT("MI_OW_Bark_Plated"), TEXT("MI_OW_Bark_Scaly"),
+		TEXT("MI_OW_Bark_Fibrous"), TEXT("MI_OW_Bark_Dead"), TEXT("MI_OW_Bark_Palm"), TEXT("MI_OW_Fronds") })
+	{
+		if (UMaterialInstanceConstant* MI = LoadAsset<UMaterialInstanceConstant>(*(FString(MaterialDir) / Name + TEXT(".") + Name)))
+		{
+			MI->PreEditChange(nullptr);
+			MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("Warp")), 1.f);
+			if (FString(Name) == TEXT("MI_OW_Fronds"))
+			{
+				// Palm leaflets are single sheets too now.
+				MI->BasePropertyOverrides.bOverride_TwoSided = true;
+				MI->BasePropertyOverrides.TwoSided = true;
+			}
+			MI->PostEditChange();
+			SaveAsset(MI);
+		}
+	}
+}
+
+/** The generated material (instance) of that name. */
+UMaterialInterface* NamedMaterial(const TCHAR* Name)
+{
+	return LoadAsset<UMaterialInterface>(*(FString(MaterialDir) / Name + TEXT(".") + Name));
+}
+
+/**
+ * All the tree models (their bark and leaf materials must exist already), or only the kinds named in Only, as Oak+Birch
+ * (and only the first so many of each). With bForget nothing is kept in memory, or returned.
+ */
+TMap<EProcTreeSpecies, TArray<UStaticMesh*>> BuildTrees(const FString& Only = FString(), int32 First = MAX_int32, bool bForget = false)
+{
+	FMeshOptions TreeOpt;
+	TreeOpt.bPreserveArea = true;
+	// 17 kinds of tree, each variant grown from its own seed. (No two trees of one model look alike either: see TreeSpec
+	// and M_OW_Vegetation. With half a million triangles or so to a tree, more models would take hours to build.)
+	struct FSpeciesCount { EProcTreeSpecies Species; const TCHAR* Name; int32 Count; };
+	const FSpeciesCount SpeciesList[] = {
+		{ EProcTreeSpecies::Oak, TEXT("Oak"), 8 }, { EProcTreeSpecies::Maple, TEXT("Maple"), 8 }, { EProcTreeSpecies::Birch, TEXT("Birch"), 8 },
+		{ EProcTreeSpecies::Beech, TEXT("Beech"), 8 }, { EProcTreeSpecies::Willow, TEXT("Willow"), 4 }, { EProcTreeSpecies::Poplar, TEXT("Poplar"), 3 },
+		{ EProcTreeSpecies::Cypress, TEXT("Cypress"), 3 }, { EProcTreeSpecies::Acacia, TEXT("Acacia"), 5 }, { EProcTreeSpecies::Pine, TEXT("Pine"), 8 },
+		{ EProcTreeSpecies::Spruce, TEXT("Spruce"), 8 }, { EProcTreeSpecies::Fir, TEXT("Fir"), 8 }, { EProcTreeSpecies::Cedar, TEXT("Cedar"), 4 },
+		{ EProcTreeSpecies::SnowySpruce, TEXT("SnowySpruce"), 5 }, { EProcTreeSpecies::CoconutPalm, TEXT("CoconutPalm"), 8 },
+		{ EProcTreeSpecies::DatePalm, TEXT("DatePalm"), 4 }, { EProcTreeSpecies::DeadTree, TEXT("DeadTree"), 5 }, { EProcTreeSpecies::Sapling, TEXT("Sapling"), 4 } };
+	TArray<FString> Kinds;
+	Only.ParseIntoArray(Kinds, TEXT("+"));
+	TMap<EProcTreeSpecies, TArray<UStaticMesh*>> Trees;
+	int32 TreeCount = 0;
+	for (const FSpeciesCount& Sp : SpeciesList)
+	{
+		const int32 Build = Kinds.Num() > 0 && !Kinds.Contains(Sp.Name) ? 0 : FMath::Min(First, Sp.Count);
+		// Each species' own bark and leaves.
+		UMaterialInterface* BarkMat = NamedMaterial(TEXT("MI_OW_Bark"));
+		UMaterialInterface* LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves"));
+		switch (Sp.Species)
+		{
+		case EProcTreeSpecies::Birch: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Birch")); break;
+		case EProcTreeSpecies::Beech: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Smooth")); break;
+		case EProcTreeSpecies::Maple: LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Palmate")); break;
+		case EProcTreeSpecies::Willow: LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Narrow")); break;
+		case EProcTreeSpecies::Acacia: LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Narrow")); break;
+		case EProcTreeSpecies::Poplar: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Fibrous")); break;
+		case EProcTreeSpecies::Cypress: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Fibrous")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Scale")); break;
+		case EProcTreeSpecies::Pine: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Plated")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
+		case EProcTreeSpecies::Fir: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Smooth")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
+		case EProcTreeSpecies::Cedar: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Fibrous")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
+		case EProcTreeSpecies::Spruce:
+		case EProcTreeSpecies::SnowySpruce: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Scaly")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
+		case EProcTreeSpecies::CoconutPalm:
+		case EProcTreeSpecies::DatePalm: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Palm")); LeafMat = NamedMaterial(TEXT("MI_OW_Fronds")); break;
+		case EProcTreeSpecies::DeadTree: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Dead")); break;
+		default: break;
+		}
+		for (int32 i = 0; i < Sp.Count; ++i)
+		{
+			const uint32 Seed = 2000u + uint32(Sp.Species) * 101u + uint32(i) * 17u;
+			const FString Name = FString::Printf(TEXT("SM_OW_Tree_%s_%02d"), Sp.Name, i);
+			if (i >= Build)
+			{
+				// (One there is already, for the foliage table.)
+				UStaticMesh* Mesh = bForget ? nullptr : LoadObject<UStaticMesh>(nullptr, *(FString(MeshDir) / Name + TEXT(".") + Name), nullptr, LOAD_NoWarn | LOAD_Quiet);
+				if (Mesh)
+				{
+					Trees.FindOrAdd(Sp.Species).Add(Mesh);
+				}
+				continue;
+			}
+			UStaticMesh* Mesh = MakeMesh(Name, ProcPlants::Tree(Sp.Species, Seed), { BarkMat, LeafMat }, TreeOpt);
+			++TreeCount;
+			if (bForget)
+			{
+				Mesh->ClearFlags(RF_Standalone);
+				CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+			}
+			else
+			{
+				Trees.FindOrAdd(Sp.Species).Add(Mesh);
+			}
+		}
+	}
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Built %d tree models"), TreeCount);
+	return Trees;
+}
+
+/** Bushes, with the trees' leaves. */
+TArray<UStaticMesh*> BuildBushes()
+{
+	FMeshOptions Opt;
+	Opt.bPreserveArea = true;
+	Opt.DistanceFieldScale = 0.f;
+	TArray<UStaticMesh*> Bushes;
+	for (int32 i = 0; i < 6; ++i)
+	{
+		Bushes.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Bush_%d"), i), ProcPlants::Bush(501 + i * 5), { NamedMaterial(TEXT("MI_OW_TreeLeaves")) }, Opt));
+	}
+	return Bushes;
+}
+
+/**
+ * The lawn: patches of dense grass in the styles of the four grass textures (lush, dry, alpine, clover), three of each in
+ * that order (the foliage type picks the group from the ground).
+ */
+TArray<UStaticMesh*> BuildTurfs()
+{
+	FMeshOptions Opt;
+	Opt.bPreserveArea = true;
+	Opt.DistanceFieldScale = 0.f; // out of Lumen's distance fields
+	TArray<UStaticMesh*> Turfs;
+	for (int32 Style = 0; Style < 4; ++Style)
+	{
+		for (int32 i = 0; i < 3; ++i)
+		{
+			Turfs.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Turf_S%d_%d"), Style, i), ProcPlants::GrassTurf(1501 + i * 7 + Style * 53, Style),
+				{ NamedMaterial(TEXT("MI_OW_GrassTurf")) }, Opt));
+		}
+	}
+	return Turfs;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Foliage table
 // ---------------------------------------------------------------------------------------------------------
@@ -1614,6 +2203,151 @@ void AddFoliage(TArray<FProcFoliageType>& Out, const FString& Name, const TArray
 	T.bMatchGrassTexture = S.bMatchGrass;
 }
 
+/** The models of those kinds of tree. */
+TArray<UStaticMesh*> TreesOfKinds(const TMap<EProcTreeSpecies, TArray<UStaticMesh*>>& Trees, std::initializer_list<EProcTreeSpecies> List)
+{
+	TArray<UStaticMesh*> Out;
+	for (EProcTreeSpecies S : List)
+	{
+		Out.Append(Trees.FindRef(S));
+	}
+	return Out;
+}
+
+FFoliageSpec TreeSpec()
+{
+	FFoliageSpec T;
+	T.ViewM = 1500.f; T.CellM = 300.f; T.Slope = 32.f; T.ScaleMin = 0.75f; T.ScaleMax = 1.25f; T.Tilt = 6.f; T.Sink = 0.4f;
+	T.bCollision = true; T.Ground = EProcGroundRule::NotRock;
+	T.WidthVar = 0.2f; // no two trees the same shape: some wider, some narrower, some broader one way than the other
+	return T;
+}
+
+/** The trees, first in the foliage table. (Biomes: Ocean, Beach, Forest, Grassland, Desert, Mountain, DesertIsland, Hills.) */
+TArray<FProcFoliageType> TreeFoliage(const TMap<EProcTreeSpecies, TArray<UStaticMesh*>>& Trees)
+{
+	TArray<FProcFoliageType> Foliage;
+	FFoliageSpec S;
+	auto TreesOf = [&Trees](std::initializer_list<EProcTreeSpecies> List) { return TreesOfKinds(Trees, List); };
+	// Forests are thick woods (about one tree every 7 m); elsewhere the trees are as spread out as before.
+	S = TreeSpec();
+	S.Density = 1.15f; S.MinH = 1.5f; S.MaxH = 700.f; S.VariantsPerCell = 14;
+	S.Biomes = Biomes(0, 0, 1.f, 0.038f, 0, 0.083f, 0, 0.22f);
+	AddFoliage(Foliage, TEXT("Broadleaf trees"), TreesOf({ EProcTreeSpecies::Oak, EProcTreeSpecies::Maple, EProcTreeSpecies::Birch, EProcTreeSpecies::Beech, EProcTreeSpecies::Sapling }), S);
+	S = TreeSpec();
+	S.Density = 0.8f; S.MinH = 180.f; S.MaxH = 1450.f; S.Slope = 36.f; S.VariantsPerCell = 10;
+	S.Biomes = Biomes(0, 0, 1.f, 0, 0, 1.f, 0, 0.2f);
+	AddFoliage(Foliage, TEXT("Conifers"), TreesOf({ EProcTreeSpecies::Pine, EProcTreeSpecies::Spruce, EProcTreeSpecies::Fir }), S);
+	S = TreeSpec();
+	S.Density = 0.5f; S.MinH = 1200.f; S.MaxH = 1700.f; S.Slope = 36.f; S.ScaleMin = 0.6f; S.ScaleMax = 1.1f;
+	S.Biomes = Biomes(0, 0, 0.3f, 0, 0, 1.f, 0, 0);
+	AddFoliage(Foliage, TEXT("Snowy spruces"), TreesOf({ EProcTreeSpecies::SnowySpruce }), S);
+	S = TreeSpec();
+	S.Density = 0.04f; S.MaxH = 80.f; S.PatchM = 60.f; S.PatchCover = 0.35f;
+	S.Biomes = Biomes(0, 0, 0.3f, 1.f, 0, 0, 0, 0.5f);
+	AddFoliage(Foliage, TEXT("Willows"), TreesOf({ EProcTreeSpecies::Willow }), S);
+	S = TreeSpec();
+	S.Density = 0.06f; S.MaxH = 500.f; S.PatchM = 80.f; S.PatchCover = 0.35f;
+	S.Biomes = Biomes(0, 0, 0, 0.3f, 0, 0, 0, 1.f);
+	AddFoliage(Foliage, TEXT("Poplars and cypresses"), TreesOf({ EProcTreeSpecies::Poplar, EProcTreeSpecies::Cypress }), S);
+	S = TreeSpec();
+	S.Density = 0.03f; S.MaxH = 600.f; S.DryMin = 0.45f;
+	S.Biomes = Biomes(0, 0, 0, 1.f, 0.15f, 0, 0, 0.3f);
+	AddFoliage(Foliage, TEXT("Acacias"), TreesOf({ EProcTreeSpecies::Acacia }), S);
+	S = TreeSpec();
+	S.Density = 0.012f; S.MaxH = 1500.f;
+	S.Biomes = Biomes(0, 0, 1.f, 0.2f, 0.2f, 0.6f, 0, 0.2f);
+	AddFoliage(Foliage, TEXT("Dead trees"), TreesOf({ EProcTreeSpecies::DeadTree }), S);
+	// Palms along the beaches and a few on each desert island; date palms in oases in the desert.
+	S = TreeSpec();
+	S.Density = 0.28f; S.MinH = 0.8f; S.MaxH = 25.f; S.Slope = 22.f; S.PatchM = 70.f; S.PatchCover = 0.6f; S.Tilt = 6.f; S.Sink = 0.3f; S.Ground = EProcGroundRule::Any;
+	S.Biomes = Biomes(0, 1.f, 0, 0, 0, 0, 0, 0);
+	AddFoliage(Foliage, TEXT("Coconut palms"), TreesOf({ EProcTreeSpecies::CoconutPalm }), S);
+	S.Density = 0.025f; S.PatchM = 0.f; S.MinH = 0.6f;
+	S.Biomes = Biomes(0, 0, 0, 0, 0, 0, 1.f, 0);
+	AddFoliage(Foliage, TEXT("Desert island palms"), TreesOf({ EProcTreeSpecies::CoconutPalm }), S);
+	S = TreeSpec();
+	S.Density = 0.03f; S.MaxH = 400.f; S.PatchM = 120.f; S.PatchCover = 0.15f; S.Ground = EProcGroundRule::Any;
+	S.Biomes = Biomes(0, 0.1f, 0, 0, 1.f, 0, 0, 0);
+	AddFoliage(Foliage, TEXT("Date palms"), TreesOf({ EProcTreeSpecies::DatePalm }), S);
+	return Foliage;
+}
+
+/** The evergreens of the lower country, last in the foliage table. */
+TArray<FProcFoliageType> EvergreenFoliage(const TMap<EProcTreeSpecies, TArray<UStaticMesh*>>& Trees)
+{
+	TArray<FProcFoliageType> Foliage;
+	// Stands of pines, spruces and firs among the broad-leaved woods, and the odd one out in the open.
+	FFoliageSpec S = TreeSpec();
+	S.Density = 0.85f; S.MinH = 3.f; S.MaxH = 260.f; S.Slope = 34.f; S.PatchM = 130.f; S.PatchCover = 0.5f; S.VariantsPerCell = 8;
+	S.Biomes = Biomes(0, 0, 1.f, 0.022f, 0, 0.6f, 0, 0.2f);
+	AddFoliage(Foliage, TEXT("Lowland evergreens"), TreesOfKinds(Trees, { EProcTreeSpecies::Pine, EProcTreeSpecies::Spruce, EProcTreeSpecies::Fir }), S);
+	S = TreeSpec();
+	S.Density = 0.02f; S.MinH = 4.f; S.MaxH = 700.f;
+	S.Biomes = Biomes(0, 0, 0.6f, 0.6f, 0, 0.2f, 0, 1.f);
+	AddFoliage(Foliage, TEXT("Cedars"), TreesOfKinds(Trees, { EProcTreeSpecies::Cedar }), S);
+	return Foliage;
+}
+
+/** Brings the trees and bushes in the saved level's foliage table up to date, and leaves the rest of the level as it is. */
+bool UpdateLevelFoliage(const TMap<EProcTreeSpecies, TArray<UStaticMesh*>>& Trees, const TArray<UStaticMesh*>& Bushes)
+{
+	UPackage* Package = LoadPackage(nullptr, LevelPackage, LOAD_None);
+	UWorld* World = Package ? UWorld::FindWorldInPackage(Package) : nullptr;
+	if (!World)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("No level %s (run -Build once first)"), LevelPackage);
+		return false;
+	}
+	TArray<FProcFoliageType> Types = TreeFoliage(Trees);
+	Types.Append(EvergreenFoliage(Trees));
+	AProceduralOceanWorld* Ocean = nullptr;
+	for (AActor* A : World->PersistentLevel->Actors)
+	{
+		Ocean = Ocean ? Ocean : Cast<AProceduralOceanWorld>(A);
+	}
+	if (!Ocean)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("No ocean world in %s"), LevelPackage);
+		return false;
+	}
+	for (const FProcFoliageType& Type : Types)
+	{
+		FProcFoliageType* Old = Ocean->Foliage.FindByPredicate([&Type](const FProcFoliageType& X) { return X.Name == Type.Name; });
+		if (Old)
+		{
+			*Old = Type;
+		}
+		else
+		{
+			Ocean->Foliage.Add(Type);
+		}
+	}
+	if (FProcFoliageType* Bush = Ocean->Foliage.FindByPredicate([](const FProcFoliageType& X) { return X.Name == TEXT("Bushes"); }))
+	{
+		Bush->Meshes.Reset();
+		for (UStaticMesh* M : Bushes)
+		{
+			Bush->Meshes.Add(M);
+		}
+	}
+	// (A level has to be running, after a fashion, to be saved.)
+	World->WorldType = EWorldType::Editor;
+	World->AddToRoot();
+	if (!World->bIsWorldInitialized)
+	{
+		World->InitWorld(UWorld::InitializationValues().RequiresHitProxies(false).ShouldSimulatePhysics(false).EnableTraceCollision(false)
+			.CreateNavigation(false).CreateAISystem(false).AllowAudioPlayback(false).CreatePhysicsScene(true));
+		World->UpdateWorldComponents(true, false);
+	}
+	Ocean->MarkPackageDirty();
+	const bool bSaved = SaveAsset(World);
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Level %s: %d foliage types"), LevelPackage, Ocean->Foliage.Num());
+	World->CleanupWorld();
+	World->RemoveFromRoot();
+	return bSaved;
+}
+
 /** The Megascans foliage master may not have instanced/Nanite usage flags set; ask for them so -game runs draw it. */
 void EnsureInstancedUsage(UStaticMesh* Mesh)
 {
@@ -1636,6 +2370,37 @@ void EnsureInstancedUsage(UStaticMesh* Mesh)
 }
 
 } // namespace
+
+bool BuildGround()
+{
+	// Only the ground's material, over the one there is (it reads the weather collection that is already built).
+	GWeather = LoadAsset<UMaterialParameterCollection>(*(FString(MaterialDir) / TEXT("MPC_OW_Weather.MPC_OW_Weather")));
+	auto Tex = [](const FString& Name) { return LoadAsset<UTexture2D>(*(FString(TextureDir) / Name + TEXT(".") + Name)); };
+	TArray<UTexture2D*> SandTex, GrassTex, SoilTex;
+	for (int32 i = 0; i < ProcTextures::NumSand; ++i)
+	{
+		SandTex.Add(Tex(FString::Printf(TEXT("T_OW_Sand_%s"), ProcTextures::SandName(i))));
+	}
+	for (int32 i = 0; i < ProcTextures::NumGrass; ++i)
+	{
+		GrassTex.Add(Tex(FString::Printf(TEXT("T_OW_Grass_%s"), ProcTextures::GrassName(i))));
+	}
+	for (int32 i = 0; i < ProcTextures::NumSoil; ++i)
+	{
+		SoilTex.Add(Tex(FString::Printf(TEXT("T_OW_Soil_%s"), ProcTextures::SoilName(i))));
+	}
+	if (!GWeather || SandTex.Contains(nullptr) || GrassTex.Contains(nullptr) || SoilTex.Contains(nullptr))
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Ground build: the weather collection or some textures are missing (run -Build once first)"));
+		return false;
+	}
+	BuildTerrainMaterial(SandTex, GrassTex, SoilTex);
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	return true;
+}
 
 bool BuildWeather()
 {
@@ -1668,12 +2433,64 @@ bool BuildWeather()
 	}
 	BuildTerrainMaterial(SandTex, GrassTex, SoilTex);
 	BuildWaterMaterial(WaterNormal);
+	BuildWaterUndersideMaterial(WaterNormal);
+	BuildLightningMaterial();
 	BuildVegetationMaterial(NeutralDetail, FlatNormal);
 	if (GShaderCompilingManager)
 	{
 		GShaderCompilingManager->FinishAllCompilation();
 	}
 	return true;
+}
+
+bool BuildTreeModels(const FString& OnlyTrees, int32 First)
+{
+	BuildTrees(OnlyTrees, First, true);
+	return true;
+}
+
+bool BuildGrassAndTrees(const FString& OnlyTrees)
+{
+	GWeather = LoadAsset<UMaterialParameterCollection>(*(FString(MaterialDir) / TEXT("MPC_OW_Weather.MPC_OW_Weather")));
+	{
+		TArray<FColor> Pixels;
+		for (int32 i = 0; i < ProcTextures::NumGrass; ++i)
+		{
+			ProcTextures::Grass(i, 1024, Pixels);
+			BuildGroundTexture(FString::Printf(TEXT("T_OW_Grass_%s"), ProcTextures::GrassName(i)), Pixels, 1024);
+		}
+	}
+	auto Tex = [](const FString& Name) { return LoadAsset<UTexture2D>(*(FString(TextureDir) / Name + TEXT(".") + Name)); };
+	TArray<UTexture2D*> SandTex, GrassTex, SoilTex;
+	for (int32 i = 0; i < ProcTextures::NumSand; ++i)
+	{
+		SandTex.Add(Tex(FString::Printf(TEXT("T_OW_Sand_%s"), ProcTextures::SandName(i))));
+	}
+	for (int32 i = 0; i < ProcTextures::NumGrass; ++i)
+	{
+		GrassTex.Add(Tex(FString::Printf(TEXT("T_OW_Grass_%s"), ProcTextures::GrassName(i))));
+	}
+	for (int32 i = 0; i < ProcTextures::NumSoil; ++i)
+	{
+		SoilTex.Add(Tex(FString::Printf(TEXT("T_OW_Soil_%s"), ProcTextures::SoilName(i))));
+	}
+	UTexture2D* NeutralDetail = Tex(TEXT("T_OW_DetailNeutral"));
+	UTexture2D* FlatNormal = Tex(TEXT("T_OW_FlatNormal"));
+	if (SandTex.Contains(nullptr) || GrassTex.Contains(nullptr) || SoilTex.Contains(nullptr) || !GWeather || !NeutralDetail || !FlatNormal)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Grass build: some textures are missing (run -Build once first)"));
+		return false;
+	}
+	BuildTerrainMaterial(SandTex, GrassTex, SoilTex);
+	BuildTreeMaterials(BuildVegetationMaterial(NeutralDetail, FlatNormal));
+	BuildTurfs();
+	const TArray<UStaticMesh*> Bushes = BuildBushes();
+	const bool bOk = UpdateLevelFoliage(BuildTrees(OnlyTrees), Bushes);
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	return bOk;
 }
 
 bool BuildAll()
@@ -1711,6 +2528,7 @@ bool BuildAll()
 	UMaterial* Stars = BuildStarMaterial();
 	UMaterial* Clouds = BuildCloudMaterial(BuildCloudCoverTexture(), BuildCloudNoiseTexture());
 	BuildPrecipMaterial();
+	BuildLightningMaterial();
 	// Bark and leaf-vein detail textures, and neutral ones for everything else on the plant material.
 	TArray<UTexture2D*> BarkTex, BarkNrm, VeinTex, VeinNrm;
 	UTexture2D* NeutralDetail = nullptr;
@@ -1783,7 +2601,7 @@ bool BuildAll()
 	// Grass and weeds sink into the ground over the last stretch before they stop being drawn (see the foliage below).
 	UMaterialInstanceConstant* Grass = MakeInstance(TEXT("MI_OW_Grass"), Veg, { { TEXT("Subsurface"), 0.6f }, { TEXT("Roughness"), 0.7f }, { TEXT("WindStrength"), 9.f }, { TEXT("WindSpeed"), 1.6f }, { TEXT("Flutter"), 0.2f }, { TEXT("HueVariation"), 0.3f },
 		{ TEXT("ShrinkStart"), 12000.f }, { TEXT("ShrinkEnd"), 15600.f } });
-	UMaterialInstanceConstant* TurfMat = MakeInstance(TEXT("MI_OW_GrassTurf"), Veg, { { TEXT("Subsurface"), 0.6f }, { TEXT("Roughness"), 0.7f }, { TEXT("WindStrength"), 6.f }, { TEXT("WindSpeed"), 1.6f }, { TEXT("Flutter"), 0.15f }, { TEXT("HueVariation"), 0.3f },
+	MakeInstance(TEXT("MI_OW_GrassTurf"), Veg, { { TEXT("Subsurface"), 0.6f }, { TEXT("Roughness"), 0.7f }, { TEXT("WindStrength"), 6.f }, { TEXT("WindSpeed"), 1.6f }, { TEXT("Flutter"), 0.15f }, { TEXT("HueVariation"), 0.3f },
 		{ TEXT("ShrinkStart"), 3000.f }, { TEXT("ShrinkEnd"), 4400.f } });
 	UMaterialInstanceConstant* WeedMat = MakeInstance(TEXT("MI_OW_Weeds"), Veg, { { TEXT("Subsurface"), 0.45f }, { TEXT("Roughness"), 0.65f }, { TEXT("WindStrength"), 7.f }, { TEXT("WindSpeed"), 1.4f }, { TEXT("Flutter"), 0.12f }, { TEXT("HueVariation"), 0.25f },
 		{ TEXT("ShrinkStart"), 5500.f }, { TEXT("ShrinkEnd"), 6900.f } });
@@ -1793,8 +2611,6 @@ bool BuildAll()
 	UMaterial* WoodMat = BuildWoodMaterial(BuildWoodGrainTexture());
 
 	// --- Meshes ---
-	FMeshOptions TreeOpt;
-	TreeOpt.bPreserveArea = true;
 	FMeshOptions SmallOpt;
 	SmallOpt.bPreserveArea = true;
 	SmallOpt.DistanceFieldScale = 0.f; // grass and flowers stay out of Lumen's distance fields
@@ -1803,55 +2619,8 @@ bool BuildAll()
 	WreckOpt.bNanite = false; // the full mesh is the collision too, so a diver can swim in and out of the holes
 	WreckOpt.bComplexCollision = true;
 
-	// 100 trees: 15 species, each variant grown from its own seed.
-	struct FSpeciesCount { EProcTreeSpecies Species; const TCHAR* Name; int32 Count; };
-	const FSpeciesCount SpeciesList[] = {
-		{ EProcTreeSpecies::Oak, TEXT("Oak"), 12 }, { EProcTreeSpecies::Maple, TEXT("Maple"), 10 }, { EProcTreeSpecies::Birch, TEXT("Birch"), 10 },
-		{ EProcTreeSpecies::Beech, TEXT("Beech"), 8 }, { EProcTreeSpecies::Willow, TEXT("Willow"), 4 }, { EProcTreeSpecies::Poplar, TEXT("Poplar"), 3 },
-		{ EProcTreeSpecies::Cypress, TEXT("Cypress"), 3 }, { EProcTreeSpecies::Acacia, TEXT("Acacia"), 6 }, { EProcTreeSpecies::Pine, TEXT("Pine"), 10 },
-		{ EProcTreeSpecies::Spruce, TEXT("Spruce"), 10 }, { EProcTreeSpecies::SnowySpruce, TEXT("SnowySpruce"), 6 }, { EProcTreeSpecies::CoconutPalm, TEXT("CoconutPalm"), 8 },
-		{ EProcTreeSpecies::DatePalm, TEXT("DatePalm"), 4 }, { EProcTreeSpecies::DeadTree, TEXT("DeadTree"), 4 }, { EProcTreeSpecies::Sapling, TEXT("Sapling"), 2 } };
-	TMap<EProcTreeSpecies, TArray<UStaticMesh*>> Trees;
-	int32 TreeCount = 0;
-	for (const FSpeciesCount& Sp : SpeciesList)
-	{
-		// Each species' own bark and leaves.
-		UMaterialInterface* BarkMat = Bark;
-		UMaterialInterface* LeafMat = Leaves;
-		switch (Sp.Species)
-		{
-		case EProcTreeSpecies::Birch: BarkMat = BarkBirch; break;
-		case EProcTreeSpecies::Beech: BarkMat = BarkSmooth; break;
-		case EProcTreeSpecies::Maple: LeafMat = LeavesMaple; break;
-		case EProcTreeSpecies::Willow: LeafMat = LeavesNarrow; break;
-		case EProcTreeSpecies::Acacia: LeafMat = LeavesNarrow; break;
-		case EProcTreeSpecies::Poplar: BarkMat = BarkFibrous; break;
-		case EProcTreeSpecies::Cypress: BarkMat = BarkFibrous; LeafMat = LeavesScale; break;
-		case EProcTreeSpecies::Pine: BarkMat = BarkPlated; LeafMat = Needles; break;
-		case EProcTreeSpecies::Spruce:
-		case EProcTreeSpecies::SnowySpruce: BarkMat = BarkScaly; LeafMat = Needles; break;
-		case EProcTreeSpecies::CoconutPalm:
-		case EProcTreeSpecies::DatePalm: BarkMat = BarkPalm; LeafMat = Fronds; break;
-		case EProcTreeSpecies::DeadTree: BarkMat = BarkDead; break;
-		default: break;
-		}
-		for (int32 i = 0; i < Sp.Count; ++i)
-		{
-			const uint32 Seed = 2000u + uint32(Sp.Species) * 101u + uint32(i) * 17u;
-			Trees.FindOrAdd(Sp.Species).Add(MakeMesh(FString::Printf(TEXT("SM_OW_Tree_%s_%02d"), Sp.Name, i), ProcPlants::Tree(Sp.Species, Seed), { BarkMat, LeafMat }, TreeOpt));
-			++TreeCount;
-		}
-	}
-	UE_LOG(LogOceanWorldBuild, Display, TEXT("Built %d tree models"), TreeCount);
-	auto TreesOf = [&Trees](std::initializer_list<EProcTreeSpecies> List)
-	{
-		TArray<UStaticMesh*> Out;
-		for (EProcTreeSpecies S : List)
-		{
-			Out.Append(Trees.FindRef(S));
-		}
-		return Out;
-	};
+	BuildTreeMaterials(Veg);
+	TMap<EProcTreeSpecies, TArray<UStaticMesh*>> Trees = BuildTrees();
 
 	// Five kinds of stone, three of each.
 	const TCHAR* StoneNames[] = { TEXT("Granite"), TEXT("Slate"), TEXT("Sandstone"), TEXT("Basalt"), TEXT("MossyLimestone") };
@@ -1878,9 +2647,9 @@ bool BuildAll()
 	Wrecks.Add(MakeMesh(TEXT("SM_OW_Wreck_Boat_0"), ProcPlants::Shipwreck(5003, 1), { WoodMat }, WreckOpt));
 	Wrecks.Add(MakeMesh(TEXT("SM_OW_Wreck_Bow_0"), ProcPlants::Shipwreck(5004, 2), { WoodMat }, WreckOpt));
 
-	TArray<UStaticMesh*> Bushes, Grasses[4], Flowers, Rocks, Kelps, Seagrasses, BranchCorals, BrainCorals, TableCorals;
+	TArray<UStaticMesh*> Bushes = BuildBushes();
+	TArray<UStaticMesh*> Grasses[4], Flowers, Rocks, Kelps, Seagrasses, BranchCorals, BrainCorals, TableCorals;
 	const int32 GrassCounts[4] = { 3, 2, 2, 2 };
-	for (int32 i = 0; i < 3; ++i) Bushes.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Bush_%d"), i), ProcPlants::Bush(501 + i * 5), { Leaves }, SmallOpt));
 	for (int32 Style = 0; Style < 4; ++Style)
 	{
 		for (int32 i = 0; i < GrassCounts[Style]; ++i)
@@ -1889,16 +2658,7 @@ bool BuildAll()
 		}
 	}
 	for (int32 i = 0; i < 4; ++i) Flowers.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Flowers_%d"), i), ProcPlants::FlowerClump(701 + i, i), { Grass }, SmallOpt));
-	// The lawn: patches of dense grass in the styles of the four grass textures (lush, dry, alpine, clover), three of each
-	// in that order (the foliage type picks the group from the ground).
-	TArray<UStaticMesh*> Turfs;
-	for (int32 Style = 0; Style < 4; ++Style)
-	{
-		for (int32 i = 0; i < 3; ++i)
-		{
-			Turfs.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Turf_S%d_%d"), Style, i), ProcPlants::GrassTurf(1501 + i * 7 + Style * 53, Style), { TurfMat }, SmallOpt));
-		}
-	}
+	TArray<UStaticMesh*> Turfs = BuildTurfs();
 	// Weeds, three of each kind.
 	const TCHAR* WeedNames[] = { TEXT("Dandelion"), TEXT("Clover"), TEXT("Plantain"), TEXT("Thistle"), TEXT("Dock") };
 	TArray<UStaticMesh*> Weeds[int32(EProcWeedType::Count)];
@@ -1943,56 +2703,7 @@ bool BuildAll()
 	TArray<FProcFoliageType> Foliage;
 	{
 		FFoliageSpec S;
-		// Trees.
-		auto TreeSpec = []()
-		{
-			FFoliageSpec T;
-			T.ViewM = 1500.f; T.CellM = 300.f; T.Slope = 32.f; T.ScaleMin = 0.75f; T.ScaleMax = 1.25f; T.Tilt = 4.f; T.Sink = 0.4f;
-			T.bCollision = true; T.Ground = EProcGroundRule::NotRock;
-			T.WidthVar = 0.15f; // no two trees the same shape: some wider, some narrower
-			return T;
-		};
-		// Forests are thick woods (about one tree every 7 m); elsewhere the trees are as spread out as before.
-		S = TreeSpec();
-		S.Density = 1.35f; S.MinH = 1.5f; S.MaxH = 700.f; S.VariantsPerCell = 8;
-		S.Biomes = Biomes(0, 0, 1.f, 0.033f, 0, 0.083f, 0, 0.19f);
-		AddFoliage(Foliage, TEXT("Broadleaf trees"), TreesOf({ EProcTreeSpecies::Oak, EProcTreeSpecies::Maple, EProcTreeSpecies::Birch, EProcTreeSpecies::Beech, EProcTreeSpecies::Sapling }), S);
-		S = TreeSpec();
-		S.Density = 0.8f; S.MinH = 200.f; S.MaxH = 1450.f; S.Slope = 36.f; S.VariantsPerCell = 6;
-		S.Biomes = Biomes(0, 0, 1.f, 0, 0, 1.f, 0, 0.12f);
-		AddFoliage(Foliage, TEXT("Conifers"), TreesOf({ EProcTreeSpecies::Pine, EProcTreeSpecies::Spruce }), S);
-		S = TreeSpec();
-		S.Density = 0.5f; S.MinH = 1200.f; S.MaxH = 1700.f; S.Slope = 36.f; S.ScaleMin = 0.6f; S.ScaleMax = 1.1f;
-		S.Biomes = Biomes(0, 0, 0.3f, 0, 0, 1.f, 0, 0);
-		AddFoliage(Foliage, TEXT("Snowy spruces"), TreesOf({ EProcTreeSpecies::SnowySpruce }), S);
-		S = TreeSpec();
-		S.Density = 0.04f; S.MaxH = 80.f; S.PatchM = 60.f; S.PatchCover = 0.35f;
-		S.Biomes = Biomes(0, 0, 0.3f, 1.f, 0, 0, 0, 0.5f);
-		AddFoliage(Foliage, TEXT("Willows"), TreesOf({ EProcTreeSpecies::Willow }), S);
-		S = TreeSpec();
-		S.Density = 0.06f; S.MaxH = 500.f; S.PatchM = 80.f; S.PatchCover = 0.35f;
-		S.Biomes = Biomes(0, 0, 0, 0.3f, 0, 0, 0, 1.f);
-		AddFoliage(Foliage, TEXT("Poplars and cypresses"), TreesOf({ EProcTreeSpecies::Poplar, EProcTreeSpecies::Cypress }), S);
-		S = TreeSpec();
-		S.Density = 0.03f; S.MaxH = 600.f; S.DryMin = 0.45f;
-		S.Biomes = Biomes(0, 0, 0, 1.f, 0.15f, 0, 0, 0.3f);
-		AddFoliage(Foliage, TEXT("Acacias"), TreesOf({ EProcTreeSpecies::Acacia }), S);
-		S = TreeSpec();
-		S.Density = 0.012f; S.MaxH = 1500.f;
-		S.Biomes = Biomes(0, 0, 1.f, 0.2f, 0.2f, 0.6f, 0, 0.2f);
-		AddFoliage(Foliage, TEXT("Dead trees"), TreesOf({ EProcTreeSpecies::DeadTree }), S);
-		// Palms along the beaches and a few on each desert island; date palms in oases in the desert.
-		S = TreeSpec();
-		S.Density = 0.28f; S.MinH = 0.8f; S.MaxH = 25.f; S.Slope = 22.f; S.PatchM = 70.f; S.PatchCover = 0.6f; S.Tilt = 6.f; S.Sink = 0.3f; S.Ground = EProcGroundRule::Any;
-		S.Biomes = Biomes(0, 1.f, 0, 0, 0, 0, 0, 0);
-		AddFoliage(Foliage, TEXT("Coconut palms"), TreesOf({ EProcTreeSpecies::CoconutPalm }), S);
-		S.Density = 0.025f; S.PatchM = 0.f; S.MinH = 0.6f;
-		S.Biomes = Biomes(0, 0, 0, 0, 0, 0, 1.f, 0);
-		AddFoliage(Foliage, TEXT("Desert island palms"), TreesOf({ EProcTreeSpecies::CoconutPalm }), S);
-		S = TreeSpec();
-		S.Density = 0.03f; S.MaxH = 400.f; S.PatchM = 120.f; S.PatchCover = 0.15f; S.Ground = EProcGroundRule::Any;
-		S.Biomes = Biomes(0, 0.1f, 0, 0, 1.f, 0, 0, 0);
-		AddFoliage(Foliage, TEXT("Date palms"), TreesOf({ EProcTreeSpecies::DatePalm }), S);
+		Foliage = TreeFoliage(Trees);
 
 		// Undergrowth.
 		S = FFoliageSpec();
@@ -2074,8 +2785,8 @@ bool BuildAll()
 		AddFoliage(Foliage, TEXT("Organ pipe cacti"), OrganPipes, S);
 
 		// The lawn: dense patches of grass close round the viewer wherever the ground shows a grass texture, each
-		// matching the texture under it (lush, dry, alpine or clover). The ground under it is mud (see the terrain
-		// material), so it is thick enough to hide most of it. The clumps below carry the grass on further out.
+		// matching the texture under it (lush, dry, alpine or clover), and shorter and thinner on the forest floor. It is
+		// thick enough to hide the ground even looking straight down. The clumps below carry the grass on further out.
 		S = FFoliageSpec();
 		S.Density = 260.f; S.ViewM = 45.f; S.CellM = 24.f; S.MinH = 0.3f; S.MaxH = 2600.f; S.Slope = 42.f;
 		S.ScaleMin = 0.8f; S.ScaleMax = 1.25f; S.Align = 0.9f; S.Tilt = 4.f; S.Sink = 0.02f; S.bShadow = false;
@@ -2178,6 +2889,7 @@ bool BuildAll()
 		S.Density = 0.25f; S.ViewM = 160.f; S.CellM = 64.f; S.MinH = -700.f; S.MaxH = -70.f; S.Slope = 35.f;
 		S.PatchM = 40.f; S.PatchCover = 0.3f; S.ScaleMin = 0.8f; S.ScaleMax = 1.6f; S.Align = 0.7f; S.bShadow = false;
 		AddFoliage(Foliage, TEXT("Deep glow plants"), { DeepGlow }, S);
+		Foliage.Append(EvergreenFoliage(Trees));
 	}
 
 	// --- The level ---
@@ -2305,6 +3017,10 @@ bool BuildAll()
 	}
 	// The pirate (its own step, so -run=OceanWorld -Pirate can rebuild just him).
 	BuildPirate(FString(), true);
+	if (FPaths::FileExists(FPaths::ProjectDir() / TEXT("SourceArt/Pirate/ToUnreal/Pirate.json")))
+	{
+		ImportBlenderPirate();
+	}
 	UE_LOG(LogOceanWorldBuild, Display, TEXT("Ocean world assets built in %.1fs"), FPlatformTime::Seconds() - T0);
 	return bSaved;
 }
@@ -2318,23 +3034,10 @@ namespace
 const TCHAR* PiratePackage = TEXT("/Game/OceanWorld/Characters/SKM_OW_Pirate");
 
 /**
- * Colour from the vertex colours; the alpha is a material code (below half: roughness, from half: metal). UV0.x holds
- * what the surface is made of (ProcPirate's surface classes), which picks a fine relief drawn on the pre-skinned
- * position, so it stays on the cloth as he moves: wool twill, cotton weave, leather grain, felt, skin pores, hair
- * strands, a twisted cord for the braid, wood grain. The relief bends the normal by its screen-space slope (surface
- * gradient bump mapping), so it needs no tangents, and fades out where it would be smaller than a pixel.
+ * Fine relief for what a pirate surface is made of (ProcPirate's surface classes), drawn on the pre-skinned position so
+ * it stays on the cloth as he moves; it fades out where it would be smaller than a pixel.
  */
-UMaterial* BuildPirateMaterial()
-{
-	UMaterial* M = BeginMaterial(TEXT("M_OW_Pirate"));
-	FGraph G(M);
-	auto* VC = G.Add<UMaterialExpressionVertexColor>();
-	auto* UV = G.Add<UMaterialExpressionTextureCoordinate>();
-	auto* PreSkinned = G.Add<UMaterialExpressionPreSkinnedPosition>();
-	auto* Interp = G.Add<UMaterialExpressionVertexInterpolator>(-1250);
-	Interp->Input.Connect(0, PreSkinned);
-	auto* Normal = G.Add<UMaterialExpressionVertexNormalWS>();
-	UMaterialExpressionCustom* C = G.Custom(TEXT("PirateSurface"), TEXT(R"(
+const TCHAR* PirateDetailHLSL = TEXT(R"(
 struct FPirateDetail
 {
 	float Hash(float3 p)
@@ -2401,6 +3104,26 @@ struct FPirateDetail
 		return h;
 	}
 };
+)");
+
+/**
+ * Colour from the vertex colours; the alpha is a material code (below half: roughness, from half: metal). UV0.x holds
+ * what the surface is made of (ProcPirate's surface classes), which picks a fine relief drawn on the pre-skinned
+ * position, so it stays on the cloth as he moves: wool twill, cotton weave, leather grain, felt, skin pores, hair
+ * strands, a twisted cord for the braid, wood grain. The relief bends the normal by its screen-space slope (surface
+ * gradient bump mapping), so it needs no tangents, and fades out where it would be smaller than a pixel.
+ */
+UMaterial* BuildPirateMaterial()
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_Pirate"));
+	FGraph G(M);
+	auto* VC = G.Add<UMaterialExpressionVertexColor>();
+	auto* UV = G.Add<UMaterialExpressionTextureCoordinate>();
+	auto* PreSkinned = G.Add<UMaterialExpressionPreSkinnedPosition>();
+	auto* Interp = G.Add<UMaterialExpressionVertexInterpolator>(-1250);
+	Interp->Input.Connect(0, PreSkinned);
+	auto* Normal = G.Add<UMaterialExpressionVertexNormalWS>();
+	UMaterialExpressionCustom* C = G.Custom(TEXT("PirateSurface"), FString(PirateDetailHLSL) + TEXT(R"(
 FPirateDetail Detail;
 int c = (int)floor(UV.x * 16.0 + 0.01);
 float3 dpdx = ddx(WP);
@@ -2699,6 +3422,870 @@ bool BuildPirate(const FString& PreviewDir, bool bSave)
 	}
 	UE_LOG(LogOceanWorldBuild, Display, TEXT("Pirate built in %.1fs"), FPlatformTime::Seconds() - T0);
 	return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The pirate made in Blender (SourceArt/Pirate): textures, material, skeletal mesh and the coat's cloth
+// ---------------------------------------------------------------------------------------------------------
+
+namespace
+{
+const TCHAR* BlenderPiratePackage = TEXT("/Game/OceanWorld/Characters/SKM_OW_PirateBlender");
+const TCHAR* BlenderPirateTextures = TEXT("/Game/OceanWorld/Characters/Textures");
+/** How far (cm) the hem of the coat may swing from where the skeleton puts it. */
+constexpr float CoatMaxDistanceCm = 32.f;
+
+/** One section of one LOD written by SourceArt/Pirate/Scripts/export_unreal.py. */
+struct FBlenderSection
+{
+	FString Name;
+	TArray<FVector3f> Positions;
+	TArray<int32> Bones;      // 4 per vertex, reference skeleton indices (INDEX_NONE: unused)
+	TArray<float> Weights;    // 4 per vertex
+	TArray<float> MaxDistance; // 0..1, the coat's simulation mesh only
+	TArray<int32> Triangles;  // vertex indices
+	TArray<FVector3f> Normals; // per triangle corner
+	TArray<FVector2f> UVs;    // per triangle corner
+	/** Morph targets (stage5_looks.py's shape keys), one per name in FBlenderLod::MorphNames: the vertices each moves. */
+	struct FMorph
+	{
+		TArray<int32> Vertices;
+		TArray<FVector3f> Positions; // cm
+		TArray<FVector3f> Normals;
+	};
+	TArray<FMorph> Morphs;
+
+	int32 NumTriangles() const { return Triangles.Num() / 3; }
+};
+
+struct FBlenderLod
+{
+	TArray<FBlenderSection> Sections;
+	TArray<FName> MorphNames;
+	const FBlenderSection* Find(const TCHAR* Name) const
+	{
+		return Sections.FindByPredicate([Name](const FBlenderSection& S) { return S.Name == Name; });
+	}
+};
+
+template <typename T>
+bool ReadBinary(const TArray<uint8>& Data, int64& Cursor, TArray<T>& Out, int64 Count)
+{
+	const int64 Bytes = Count * int64(sizeof(T));
+	if (Count < 0 || Cursor + Bytes > Data.Num())
+	{
+		return false;
+	}
+	Out.SetNumUninitialized(Count);
+	FMemory::Memcpy(Out.GetData(), Data.GetData() + Cursor, Bytes);
+	Cursor += Bytes;
+	return true;
+}
+
+bool LoadBlenderPirate(const FString& Dir, const FReferenceSkeleton& Ref, TArray<FBlenderLod>& Lods)
+{
+	FString Text;
+	TSharedPtr<FJsonObject> Meta;
+	if (!FFileHelper::LoadFileToString(Text, *(Dir / TEXT("Pirate.json"))) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Meta) || !Meta)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Blender pirate: can't read %s"), *(Dir / TEXT("Pirate.json")));
+		return false;
+	}
+	TArray<int32> BoneMap;
+	for (const TSharedPtr<FJsonValue>& B : Meta->GetArrayField(TEXT("bones")))
+	{
+		BoneMap.Add(Ref.FindBoneIndex(FName(*B->AsString())));
+	}
+	// (older exports have no morph targets)
+	TArray<FName> MorphNames;
+	const TArray<TSharedPtr<FJsonValue>>* Morphs = nullptr;
+	if (Meta->TryGetArrayField(TEXT("morphs"), Morphs))
+	{
+		for (const TSharedPtr<FJsonValue>& M : *Morphs)
+		{
+			MorphNames.Add(FName(*M->AsString()));
+		}
+	}
+	for (const TSharedPtr<FJsonValue>& LodValue : Meta->GetArrayField(TEXT("lods")))
+	{
+		const TSharedPtr<FJsonObject>& LodObj = LodValue->AsObject();
+		const FString File = Dir / LodObj->GetStringField(TEXT("file"));
+		TArray<uint8> Data;
+		if (!FFileHelper::LoadFileToArray(Data, *File))
+		{
+			UE_LOG(LogOceanWorldBuild, Error, TEXT("Blender pirate: can't read %s"), *File);
+			return false;
+		}
+		int64 Cursor = 0;
+		FBlenderLod& Lod = Lods.AddDefaulted_GetRef();
+		Lod.MorphNames = MorphNames;
+		for (const TSharedPtr<FJsonValue>& SectionValue : LodObj->GetArrayField(TEXT("sections")))
+		{
+			FBlenderSection& S = Lod.Sections.AddDefaulted_GetRef();
+			S.Name = SectionValue->AsObject()->GetStringField(TEXT("name"));
+			TArray<int32> Header;
+			TArray<FVector3f> Normals;
+			bool bOk = ReadBinary(Data, Cursor, Header, 2);
+			const int32 NV = bOk ? Header[0] : 0;
+			const int32 NT = bOk ? Header[1] : 0;
+			bOk = bOk && ReadBinary(Data, Cursor, S.Positions, NV) && ReadBinary(Data, Cursor, S.Bones, NV * 4) && ReadBinary(Data, Cursor, S.Weights, NV * 4)
+				&& ReadBinary(Data, Cursor, S.MaxDistance, NV) && ReadBinary(Data, Cursor, S.Triangles, int64(NT) * 3)
+				&& ReadBinary(Data, Cursor, S.Normals, int64(NT) * 3) && ReadBinary(Data, Cursor, S.UVs, int64(NT) * 3);
+			for (int32 m = 0; bOk && m < MorphNames.Num(); ++m)
+			{
+				FBlenderSection::FMorph& Morph = S.Morphs.AddDefaulted_GetRef();
+				TArray<int32> Count;
+				bOk = ReadBinary(Data, Cursor, Count, 1) && ReadBinary(Data, Cursor, Morph.Vertices, Count[0]) && ReadBinary(Data, Cursor, Morph.Positions, Count[0])
+					&& ReadBinary(Data, Cursor, Morph.Normals, Count[0]);
+			}
+			if (!bOk)
+			{
+				UE_LOG(LogOceanWorldBuild, Error, TEXT("Blender pirate: %s ends early in section %s"), *File, *S.Name);
+				return false;
+			}
+			for (int32& Bone : S.Bones)
+			{
+				Bone = BoneMap.IsValidIndex(Bone) ? BoneMap[Bone] : INDEX_NONE;
+			}
+			for (FVector3f& N : S.Normals)
+			{
+				N = N.GetSafeNormal();
+			}
+		}
+	}
+	return Lods.Num() > 0;
+}
+
+/** Imports a PNG from SourceArt as a texture (over the existing one, so references stay valid). */
+UTexture2D* ImportPirateTexture(const FString& File, const TCHAR* Name, TextureCompressionSettings Compression, bool bSRGB, bool bFlipGreen, TextureGroup Group)
+{
+	FImage Image;
+	if (!FImageUtils::LoadImage(*File, Image))
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Blender pirate: can't read texture %s"), *File);
+		return nullptr;
+	}
+	if (Image.Format != ERawImageFormat::BGRA8)
+	{
+		Image.ChangeFormat(ERawImageFormat::BGRA8, Image.GammaSpace);
+	}
+	UTexture2D* Tex = CreateOrLoad<UTexture2D>(FString(BlenderPirateTextures) / Name);
+	Tex->PreEditChange(nullptr);
+	Tex->Source.Init(Image.SizeX, Image.SizeY, 1, 1, TSF_BGRA8, Image.RawData.GetData());
+	Tex->SRGB = bSRGB;
+	Tex->CompressionSettings = Compression;
+	Tex->bFlipGreenChannel = bFlipGreen;
+	Tex->LODGroup = Group;
+	Tex->MipGenSettings = TMGS_FromTextureGroup;
+	Tex->PostEditChange();
+	SaveAsset(Tex);
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Texture %s %dx%d"), Name, Image.SizeX, Image.SizeY);
+	return Tex;
+}
+
+/**
+ * Creases in the pirate's clothes, in cm of depth on the pre-skinned position (he faces +Y, his left is +X). How far
+ * each joint is bent, and where its pattern has got to, come from UPirateCreaseComponent (all zero without it, which
+ * leaves the resting creases). A joint's creases fan out from the side it bends towards.
+ */
+const TCHAR* PirateCreaseHLSL = TEXT(R"(
+struct FPirateCrease
+{
+	FPirateDetail D;
+	float4 Arms, Legs, Trunk, ArmPhase, LegPhase, TrunkPhase;
+
+	/** A crease (1 at its bottom) at every multiple of pi, rounded hills between. */
+	float Valley(float x)
+	{
+		float s = sin(x);
+		return pow(max(1.0 - sqrt(s * s + 0.03), 0.0), 2.4);
+	}
+	float3 Drift(float Phase)
+	{
+		return float3(0.9, 1.7, -1.3) * Phase;
+	}
+	/** Joint at C on a limb along A with radius R, bending towards I; the creases reach L along the limb. */
+	float Fan(float3 p, float3 C, float3 A, float3 I, float R, float L, float Amount, float Phase)
+	{
+		float3 d = p - C;
+		float t = dot(d, A);
+		float3 r = d - A * t;
+		float Reach = max(R - dot(r, I), 0.0);
+		float m = Amount * exp(-t * t / (L * L)) * exp(-Reach * Reach / (2.4 * R * R)) * smoothstep(R * 2.1, R * 1.3, length(r));
+		float n = D.Noise(p * 0.21 + Drift(Phase)) - 0.5;
+		float n2 = D.Noise(p * 0.55 - Drift(Phase)) - 0.5;
+		float Fade = smoothstep(0.22, 0.7, D.Noise(p * 0.12 + Drift(Phase) * 0.6 + 11.0)); // creases peter out along their length
+		float x = atan2(t, Reach + 3.0) * 3.9 + n * 2.3 + n2 * 0.6 + Phase * 0.9;
+		return Valley(x) * m * Fade * 0.285 * min(Reach + 3.0, 8.0);
+	}
+	float Depth(float3 P)
+	{
+		bool L = P.x >= 0.0;
+		float3 q = float3(abs(P.x), P.y, P.z);
+		float Other = L ? 0.0 : 3.7; // his two sides crease differently
+		float Elbow = L ? Arms.x : Arms.y, Shoulder = L ? Arms.z : Arms.w;
+		float Hip = L ? Legs.x : Legs.y, Knee = L ? Legs.z : Legs.w;
+		float pe = (L ? ArmPhase.x : ArmPhase.y) + Other, ps = (L ? ArmPhase.z : ArmPhase.w) + Other;
+		float ph = (L ? LegPhase.x : LegPhase.y) + Other, pk = (L ? LegPhase.z : LegPhase.w) + Other;
+		float h = 0.0;
+
+		// Sleeves: the crook of the elbow, under the arm when it hangs, over the shoulder when it is raised, and rings.
+		float3 Sh = float3(19.0, -2.6, 143.6);
+		h += Fan(q, float3(35.0, -1.9, 120.9), float3(0.554, 0.355, -0.752), float3(-0.161, 0.932, 0.325), 6.5, 13.0, 0.3 + 0.9 * Elbow, pe);
+		h += Fan(q, Sh, float3(0.995, 0.0, 0.1), float3(0.1, 0.0, -0.995), 9.0, 15.0, 0.25 + 0.8 * saturate(-Shoulder), ps);
+		h += Fan(q, Sh, float3(0.954, 0.0, 0.3), float3(-0.3, 0.0, 0.954), 6.5, 11.0, 0.9 * saturate(Shoulder), ps + 5.0);
+		float3 U = float3(0.576, 0.025, -0.817);
+		float t = dot(q - Sh, U);
+		float3 r = q - Sh - U * t;
+		float Sleeve = smoothstep(11.0, 8.0, length(r)) * smoothstep(5.0, 10.0, t) * smoothstep(30.0, 24.0, t);
+		float Fade = smoothstep(0.3, 0.75, D.Noise(q * 0.14 + Drift(ps) * 0.6 + 5.0));
+		h += Valley(t * 0.5 + q.y * 0.16 + (D.Noise(q * 0.15 + Drift(ps)) - 0.5) * 2.6) * Sleeve * Fade * 0.95 * (0.4 + 0.6 * saturate(Elbow + abs(Shoulder)));
+
+		// Waist: across the belly, pulled into diagonals as he twists, deeper on the side he bends towards.
+		float Front = clamp(P.y / 9.0, -1.0, 1.0);
+		float Waist = exp(-(P.z - 106.0) * (P.z - 106.0) / 130.0) * smoothstep(27.0, 22.0, q.x);
+		float s = P.z + Trunk.x * 0.5 * P.x * Front;
+		Fade = smoothstep(0.25, 0.7, D.Noise(P * float3(0.09, 0.09, 0.14) + Drift(TrunkPhase.x) * 0.6 + 3.0));
+		h += Valley(s * 0.46 + (D.Noise(P * float3(0.08, 0.08, 0.1) + Drift(TrunkPhase.x)) - 0.5) * 3.2 + TrunkPhase.x) * Waist * Fade * 1.1
+			* (0.4 + 0.65 * abs(Trunk.x) + 0.8 * saturate(Trunk.y * Front));
+
+		// Trousers: the front of the hips and the backs of the knees.
+		h += Fan(q, float3(10.0, 3.0, 90.0), float3(0.0, 0.0, -1.0), float3(0.0, 1.0, 0.0), 9.0, 12.0, (0.25 + 0.9 * Hip) * smoothstep(1.0, 6.0, q.x), ph);
+		h += Fan(q, float3(12.2, 2.0, 57.0), float3(0.0, 0.0, -1.0), float3(0.0, -1.0, 0.0), 8.0, 12.0, 0.35 + 0.9 * Knee, pk);
+
+		// A loose rumple everywhere, livelier as he runs.
+		float3 w = Drift(TrunkPhase.y);
+		Fade = smoothstep(0.42, 0.8, D.Noise(P * 0.075 + w * 0.6)) * lerp(1.0, 0.3, smoothstep(93.0, 72.0, P.z));
+		h += Valley((P.z + 0.5 * q.x + 0.3 * P.y) * 0.34 + (D.Noise(P * 0.1 + w) - 0.5) * 3.5) * Fade * (0.45 + 0.65 * Trunk.z);
+		return h / (1.0 + 0.5 * h); // where several meet, not a pit
+	}
+	/** The hanging folds of the coat's skirt. */
+	float Skirt(float3 P)
+	{
+		float Around = atan2(P.x, -P.y - 2.0) * 20.0; // cm from the middle of the back (it is open in front)
+		float3 w = Drift(TrunkPhase.y);
+		float x = Around * 0.5 + (D.Noise(P * float3(0.06, 0.06, 0.022) + w) - 0.5) * 3.5;
+		float Fade = smoothstep(0.2, 0.65, D.Noise(P * float3(0.06, 0.06, 0.02) + w + 9.0));
+		return Valley(x) * Fade * smoothstep(93.0, 72.0, P.z) * 1.3 * (0.5 + 0.5 * Trunk.z);
+	}
+};
+)");
+
+/**
+ * The Blender pirate's material: the baked textures, plus the procedural fine relief of M_OW_Pirate (what the surface is made
+ * of is in the mask's blue) and, on cloth, creases that follow his joints.
+ */
+UMaterial* BuildBlenderPirateMaterial(UTexture2D* BaseColor, UTexture2D* NormalMap, UTexture2D* Mask)
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_PirateBlender"));
+	FGraph G(M);
+	auto* UV = G.Add<UMaterialExpressionTextureCoordinate>(-1700);
+	auto TexParam = [&G, UV](const TCHAR* Name, UTexture2D* Tex)
+	{
+		auto* T = G.Add<UMaterialExpressionTextureSampleParameter2D>(-1400);
+		T->ParameterName = Name;
+		T->Texture = Tex;
+		T->AutoSetSampleType();
+		T->Coordinates.Connect(0, UV);
+		return T;
+	};
+	auto* BC = TexParam(TEXT("BaseColorTex"), BaseColor);
+	auto* NM = TexParam(TEXT("NormalTex"), NormalMap);
+	auto* MK = TexParam(TEXT("MaskTex"), Mask);
+	auto* ToWorld = G.Add<UMaterialExpressionTransform>(-1000);
+	ToWorld->Input.Connect(0, NM);
+	ToWorld->TransformSourceType = TRANSFORMSOURCE_Tangent;
+	ToWorld->TransformType = TRANSFORM_World;
+	auto* PreSkinned = G.Add<UMaterialExpressionPreSkinnedPosition>(-1700);
+	auto* Interp = G.Add<UMaterialExpressionVertexInterpolator>(-1500);
+	Interp->Input.Connect(0, PreSkinned);
+	// The look chosen on the Character page: plain parameters, set on the mesh's own instances (UPirateLookComponent;
+	// custom primitive data only has 36 floats and the creases use most of them).
+	auto LookParam = [&G](const TCHAR* Name, FLinearColor Default)
+	{
+		auto* V = G.Add<UMaterialExpressionVectorParameter>(-1700);
+		V->ParameterName = Name;
+		V->DefaultValue = Default;
+		return V;
+	};
+	auto Data = [&G](const TCHAR* Name, uint8 Index, FLinearColor Default = FLinearColor(0.f, 0.f, 0.f, 0.f))
+	{
+		auto* V = G.Add<UMaterialExpressionVectorParameter>(-1700);
+		V->ParameterName = Name;
+		V->DefaultValue = Default;
+		V->bUseCustomPrimitiveData = true;
+		V->PrimitiveDataIndex = Index;
+		return V;
+	};
+	constexpr int32 RGBA = 5; // a vector parameter's four-channel output
+	UMaterialExpressionCustom* C = G.Custom(TEXT("PirateBlenderSurface"), FString(PirateDetailHLSL) + PirateCreaseHLSL + TEXT(R"(
+FPirateDetail Detail;
+int c = (int)floor(saturate(Mask.b) * 16.0);
+// The look chosen on the Character page (UPirateLookComponent): skin tone, hair and coat colour, stubble, a woman.
+float female = Skin.a;
+bool skinlike = c == 1 || c == 11;
+// A woman's shirt is closed over her chest (pre-skinned position P, cm; he faces +Y).
+bool chest = skinlike && female > 0.5 && P.y > 8.0 && P.z > 108.0 && P.z < 150.0 && abs(P.x) < 14.0;
+float3 col = BC;
+if (chest)
+{
+	col = float3(0.62, 0.57, 0.47) * (0.88 + 0.24 * Detail.Noise(P * 0.4));
+	c = 3;
+}
+else if (skinlike)
+{
+	col *= Skin.rgb;
+	// Stubble where the beard grows (the mask's alpha), darkest under a full beard, dotted when short.
+	float stub = Mask.a * (0.55 * saturate(Hair.a * 4.0) + 0.35 * Hair.a);
+	float dots = 0.5 + Detail.Noise(P * 9.0);
+	col = lerp(col, float3(0.010, 0.006, 0.0045) * lerp(float3(1, 1, 1), Hair.rgb, HairOn), saturate(stub * dots));
+	if (c == 11)
+	{
+		col = lerp(col, col * float3(1.4, 0.6, 0.65), female * 0.75);
+	}
+}
+else if (c == 6)
+{
+	col *= lerp(float3(1, 1, 1), Hair.rgb, HairOn);
+}
+else if (c == 2 && Coat.a > 0.0)
+{
+	// Only the red cloth takes the coat's colour (not the navy cuffs), keeping its light and shade.
+	float sat = (col.r - max(col.g, col.b)) / max(col.r, 1e-4);
+	float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+	col = lerp(col, Coat.rgb * (lum / 0.0463), saturate((sat - 0.6) / 0.2) * Coat.a);
+}
+float3 dpdx = ddx(WP);
+float3 dpdy = ddy(WP);
+float px = max(length(dpdx), length(dpdy));
+float h = Detail.Height(c, P, px) * (skinlike ? 1.0 - 0.6 * female : 1.0);
+float3 n = normalize(skinlike ? lerp(N, VN, 0.6 * female) : N);
+float3 r1 = cross(dpdy, n);
+float3 r2 = cross(n, dpdx);
+float det = dot(dpdx, r1);
+float3 g = sign(det) * (ddx(h) * r1 + ddy(h) * r2);
+// Creases: on wool, cotton, braid and the lining, and a little on the boots. Their slope is weighted rather than their
+// depth, so nothing jumps where cloth meets something else.
+float wool = c == 2 ? 1.0 : 0.0;
+float cloth = c == 2 ? 1.0 : c == 3 ? 0.9 : c == 9 ? 0.6 : c == 7 ? 0.6 : (c == 4 && P.z < 60.0) ? 0.35 : 0.0;
+cloth *= Creases * saturate(1.7 - 0.7 * px);
+FPirateCrease Crease;
+Crease.Arms = Data0;
+Crease.Legs = Data1;
+Crease.Trunk = Data2;
+Crease.ArmPhase = Data3;
+Crease.LegPhase = Data4;
+Crease.TrunkPhase = Data5;
+float folds = Crease.Depth(P);
+float hang = Crease.Skirt(P);
+float3 cg = ddx(folds) * r1 + ddy(folds) * r2 + wool * (ddx(hang) * r1 + ddy(hang) * r2);
+Normal = normalize(abs(det) * n - g * Strength + sign(det) * cloth * cg);
+Roughness = saturate(Mask.r);
+Metallic = Mask.g > 0.5 ? 1.0 : 0.0;
+return col * (1.0 - 0.6 * cloth * saturate((folds + wool * hang) * 1.5));
+)"), CMOT_Float3, {
+		{ TEXT("BC"), BC, 0 },
+		{ TEXT("Mask"), MK, RGBA },
+		{ TEXT("N"), ToWorld, 0 },
+		{ TEXT("VN"), G.Add<UMaterialExpressionVertexNormalWS>(-1700), 0 },
+		{ TEXT("Skin"), LookParam(TEXT("LookSkin"), FLinearColor(1.f, 1.f, 1.f, 0.f)), RGBA },
+		{ TEXT("Hair"), LookParam(TEXT("LookHair"), FLinearColor(1.f, 1.f, 1.f, 1.f)), RGBA },
+		{ TEXT("Coat"), LookParam(TEXT("LookCoat"), FLinearColor(0.f, 0.f, 0.f, 0.f)), RGBA },
+		{ TEXT("HairOn"), G.Scalar(TEXT("HairTint"), 1.f), 0 },
+		{ TEXT("P"), Interp, 0 },
+		{ TEXT("WP"), G.WorldPos(WPT_CameraRelative), 0 },
+		{ TEXT("Strength"), G.Scalar(TEXT("DetailStrength"), 0.8f), 0 },
+		{ TEXT("Creases"), G.Scalar(TEXT("CreaseStrength"), 1.f), 0 },
+		{ TEXT("Data0"), Data(TEXT("CreaseArms"), 0), RGBA },
+		{ TEXT("Data1"), Data(TEXT("CreaseLegs"), 4), RGBA },
+		{ TEXT("Data2"), Data(TEXT("CreaseTrunk"), 8), RGBA },
+		{ TEXT("Data3"), Data(TEXT("CreaseArmPhase"), 12), RGBA },
+		{ TEXT("Data4"), Data(TEXT("CreaseLegPhase"), 16), RGBA },
+		{ TEXT("Data5"), Data(TEXT("CreaseTrunkPhase"), 20), RGBA },
+	}, { { TEXT("Roughness"), CMOT_Float1 }, { TEXT("Metallic"), CMOT_Float1 }, { TEXT("Normal"), CMOT_Float3 } });
+	G.Data()->BaseColor.Connect(0, C);
+	G.Data()->Roughness.Connect(1, C);
+	G.Data()->Metallic.Connect(2, C);
+	G.Data()->Normal.Connect(3, C);
+	M->bTangentSpaceNormal = false;
+	bool bNeedsRecompile = false;
+	UMaterialEditingLibrary::SetMaterialUsage(M, MATUSAGE_SkeletalMesh, bNeedsRecompile);
+	UMaterialEditingLibrary::SetMaterialUsage(M, MATUSAGE_Clothing, bNeedsRecompile);
+	UMaterialEditingLibrary::SetMaterialUsage(M, MATUSAGE_MorphTargets, bNeedsRecompile); // (the Character page's shapes)
+	FinishMaterial(M, false);
+	return M;
+}
+
+/**
+ * The pirate's beard, hair and eyebrows, made of separate hairs (SourceArt/Pirate/Scripts/stage4_hair.py). Each hair is a
+ * ribbon: its normal is the direction the hair runs, UV.x is the side (0 or 1) plus a random number of its own, UV.y runs
+ * from the root (0) to the tip (1), plus 2 on hair that is combed tight and hardly swings. The ribbons turn to face the camera and never get thinner than a pixel or so, which is what
+ * makes them read as hairs at any distance. UPirateCreaseComponent swings them (custom primitive data 24..26, cm).
+ */
+UMaterial* BuildPirateBeardMaterial()
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_PirateBeard"));
+	M->SetShadingModel(MSM_Hair);
+	M->TwoSided = true;
+	M->bTangentSpaceNormal = false; // (hair shading takes the direction of the hair)
+	FGraph G(M);
+	auto* UV = G.Add<UMaterialExpressionTextureCoordinate>(-1700);
+	auto* Along = G.Add<UMaterialExpressionVertexNormalWS>(-1700);
+
+	auto* Sway = G.Add<UMaterialExpressionVectorParameter>(-1700);
+	Sway->ParameterName = TEXT("BeardSway");
+	Sway->DefaultValue = FLinearColor(0.f, 0.f, 0.f, 0.f);
+	Sway->bUseCustomPrimitiveData = true;
+	Sway->PrimitiveDataIndex = 24;
+	UMaterialExpressionCustom* Ribbon = G.Custom(TEXT("Hair ribbon"), TEXT(R"(
+float side = UV.x >= 1.0 ? 1.0 : -1.0;
+bool tight = UV.y > 1.5;
+float t = tight ? UV.y - 2.0 : UV.y;
+// Half a pixel, in cm, at this distance (capped, so a shadow or a far view can't blow the hairs up).
+float px = length(WP) / max(ResolvedView.ViewToClip[0][0] * ResolvedView.ViewSizeAndInvSize.x * 0.5, 1.0);
+float w = Width * (1.0 - 0.8 * t * t);
+w = max(w, min(0.55 * px * (1.0 - 0.5 * t), 0.14));
+float3 s = cross(normalize(T), -normalize(WP)); // (across the hair and the line of sight)
+s /= max(length(s), 0.05);
+return s * side * w * 0.9 + Sway * t * t * (tight ? 0.06 : 1.0);
+)"), CMOT_Float3, {
+		{ TEXT("UV"), UV, 0 },
+		{ TEXT("T"), Along, 0 },
+		{ TEXT("WP"), G.WorldPos(WPT_CameraRelativeNoOffsets), 0 },
+		{ TEXT("Width"), G.Scalar(TEXT("HairHalfWidth"), 0.034f), 0 },
+		{ TEXT("Sway"), Sway, 0 },
+	});
+	G.Data()->WorldPositionOffset.Connect(0, Ribbon);
+
+	// Which hair it is, worked out at the vertices (both edges of a ribbon have the same number).
+	UMaterialExpressionCustom* Hair = G.Custom(TEXT("Hair number"), TEXT("return float2(frac(UV.x) / 0.98, UV.y > 1.5 ? UV.y - 2.0 : UV.y);"), CMOT_Float2, { { TEXT("UV"), UV, 0 } });
+	auto* Interp = G.Add<UMaterialExpressionVertexInterpolator>(-900);
+	Interp->Input.Connect(0, Hair);
+	// The colour chosen on the Character page (UPirateLookComponent): a tint of the brown, and the share of grey hairs.
+	auto LookData = [&G](const TCHAR* Name, FLinearColor Default)
+	{
+		auto* V = G.Add<UMaterialExpressionVectorParameter>(-1700);
+		V->ParameterName = Name;
+		V->DefaultValue = Default;
+		return V;
+	};
+	UMaterialExpressionCustom* Colour = G.Custom(TEXT("Hair colour"), TEXT(R"(
+float seed = H.x;
+float t = saturate(H.y);
+float3 brown = float3(0.052, 0.030, 0.019) * Tint.rgb * (0.35 + 1.6 * frac(seed * 7.31));
+float3 grey = float3(0.40, 0.375, 0.34) * (0.5 + 0.7 * frac(seed * 13.7));
+return (frac(seed * 3.17 + 0.41) < Extra.r ? grey : brown) * (0.25 + 0.75 * saturate(t / 0.4) + 0.5 * t * t);
+)"), CMOT_Float3, { { TEXT("H"), Interp, 0 }, { TEXT("Tint"), LookData(TEXT("LookHair"), FLinearColor(1.f, 1.f, 1.f, 1.f)), 5 },
+		{ TEXT("Extra"), LookData(TEXT("LookExtra"), FLinearColor(0.14f, 0.f, 0.f, 0.f)), 5 } });
+	G.Data()->BaseColor.Connect(0, Colour);
+	G.Data()->Normal.Connect(0, Along);
+	G.Data()->Roughness.Connect(0, G.Scalar(TEXT("Roughness"), 0.42f));
+	G.Data()->Specular.Connect(0, G.Scalar(TEXT("Specular"), 0.4f));
+	G.Data()->Metallic.Connect(0, G.Scalar(TEXT("Scatter"), 0.2f));      // what hair shading calls this input
+	G.Data()->ClearCoat.Connect(0, G.Scalar(TEXT("Backlit"), 0.5f));     // and this one
+	bool bNeedsRecompile = false;
+	UMaterialEditingLibrary::SetMaterialUsage(M, MATUSAGE_SkeletalMesh, bNeedsRecompile);
+	UMaterialEditingLibrary::SetMaterialUsage(M, MATUSAGE_MorphTargets, bNeedsRecompile);
+	FinishMaterial(M, false);
+	return M;
+}
+
+/** Puts one LOD's sections (not the simulation mesh) into a skeletal mesh description. */
+void MakeBlenderDescription(const FBlenderLod& Lod, const FReferenceSkeleton& Ref, FMeshDescription& MD, FBox& Bounds)
+{
+	FSkeletalMeshAttributes Attr(MD);
+	Attr.Register();
+	{
+		FSkeletalMeshAttributes::FBoneArray& Bones = Attr.Bones();
+		Bones.Reset(Ref.GetRawBoneNum());
+		FSkeletalMeshAttributes::FBoneNameAttributesRef BoneNames = Attr.GetBoneNames();
+		FSkeletalMeshAttributes::FBoneParentIndexAttributesRef BoneParents = Attr.GetBoneParentIndices();
+		FSkeletalMeshAttributes::FBonePoseAttributesRef BonePoses = Attr.GetBonePoses();
+		for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+		{
+			const FBoneID Bone = Attr.CreateBone();
+			BoneNames.Set(Bone, Ref.GetRawRefBoneInfo()[b].Name);
+			BoneParents.Set(Bone, Ref.GetRawRefBoneInfo()[b].ParentIndex);
+			BonePoses.Set(Bone, Ref.GetRawRefBonePose()[b]);
+		}
+	}
+	TVertexAttributesRef<FVector3f> Positions = Attr.GetVertexPositions();
+	TVertexInstanceAttributesRef<FVector3f> Normals = Attr.GetVertexInstanceNormals();
+	TVertexInstanceAttributesRef<FVector2f> UVs = Attr.GetVertexInstanceUVs();
+	TVertexInstanceAttributesRef<FVector4f> Colors = Attr.GetVertexInstanceColors();
+	UVs.SetNumChannels(1);
+	FSkinWeightsVertexAttributesRef Skin = Attr.GetVertexSkinWeights();
+	// Morph targets: position deltas per vertex, normal deltas per vertex instance (given, so hairs keep their own).
+	for (const FName& Morph : Lod.MorphNames)
+	{
+		Attr.RegisterMorphTargetAttribute(Morph, true);
+	}
+	for (const FBlenderSection& S : Lod.Sections)
+	{
+		if (S.Name == TEXT("CoatSim"))
+		{
+			continue;
+		}
+		const FPolygonGroupID Group = MD.CreatePolygonGroup();
+		Attr.GetPolygonGroupMaterialSlotNames()[Group] = FName(*S.Name);
+		TArray<FVertexID> Verts;
+		Verts.SetNum(S.Positions.Num());
+		for (int32 v = 0; v < S.Positions.Num(); ++v)
+		{
+			const FVertexID V = MD.CreateVertex();
+			Verts[v] = V;
+			Positions[V] = S.Positions[v];
+			Bounds += FVector(S.Positions[v]);
+			TArray<UE::AnimationCore::FBoneWeight, TInlineAllocator<4>> Weights;
+			for (int32 k = 0; k < 4; ++k)
+			{
+				const int32 Bone = S.Bones[v * 4 + k];
+				if (Bone != INDEX_NONE && S.Weights[v * 4 + k] > 0.f)
+				{
+					Weights.Add(UE::AnimationCore::FBoneWeight(FBoneIndexType(Bone), S.Weights[v * 4 + k]));
+				}
+			}
+			Skin.Set(V, MakeArrayView(Weights.GetData(), Weights.Num()));
+		}
+		for (int32 t = 0; t < S.NumTriangles(); ++t)
+		{
+			FVertexInstanceID Tri[3];
+			for (int32 k = 0; k < 3; ++k)
+			{
+				const int32 Corner = t * 3 + k;
+				Tri[k] = MD.CreateVertexInstance(Verts[S.Triangles[Corner]]);
+				Normals[Tri[k]] = S.Normals[Corner];
+				UVs.Set(Tri[k], 0, S.UVs[Corner]);
+				Colors[Tri[k]] = FVector4f(1.f, 1.f, 1.f, 1.f);
+			}
+			MD.CreateTriangle(Group, MakeArrayView(Tri, 3));
+		}
+		for (int32 m = 0; m < S.Morphs.Num() && m < Lod.MorphNames.Num(); ++m)
+		{
+			const FBlenderSection::FMorph& Morph = S.Morphs[m];
+			TVertexAttributesRef<FVector3f> Delta = Attr.GetVertexMorphPositionDelta(Lod.MorphNames[m]);
+			TVertexInstanceAttributesRef<FVector3f> NormalDelta = Attr.GetVertexInstanceMorphNormalDelta(Lod.MorphNames[m]);
+			for (int32 i = 0; i < Morph.Vertices.Num(); ++i)
+			{
+				if (!Verts.IsValidIndex(Morph.Vertices[i]))
+				{
+					continue;
+				}
+				const FVertexID V = Verts[Morph.Vertices[i]];
+				Delta[V] = Morph.Positions[i];
+				for (const FVertexInstanceID VI : MD.GetVertexVertexInstanceIDs(V))
+				{
+					NormalDelta[VI] = Morph.Normals[i];
+				}
+			}
+		}
+	}
+}
+
+/** Opens a skeletal mesh asset for building: the existing one emptied (so references stay valid), or a new one. */
+USkeletalMesh* OpenSkeletalMesh(const TCHAR* PackageName)
+{
+	const FString AssetName = FPackageName::GetLongPackageAssetName(PackageName);
+	UPackage* Package = CreatePackage(PackageName);
+	Package->FullyLoad();
+	USkeletalMesh* SKM = LoadObject<USkeletalMesh>(Package, *AssetName, nullptr, LOAD_NoWarn | LOAD_Quiet);
+	if (SKM)
+	{
+		SKM->PreEditChange(nullptr);
+		SKM->SetMeshClothingAssets(TArray<UClothingAssetBase*>());
+		// The old cloth and its settings live inside the mesh: move them out, or new ones can't take their names.
+		TArray<UObject*> Inner;
+		GetObjectsWithOuter(SKM, Inner, EGetObjectsFlags::None);
+		for (UObject* O : Inner)
+		{
+			if (O->IsA<UClothingAssetBase>() || O->IsA<UClothConfigBase>())
+			{
+				O->ClearFlags(RF_Public | RF_Standalone);
+				O->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
+			}
+		}
+		if (!SKM->GetMorphTargets().IsEmpty())
+		{
+			SKM->UnregisterAllMorphTarget();
+		}
+		FSkeletalMeshModel* Imported = SKM->GetImportedModel();
+		Imported->EmptyOriginalReductionSourceMeshData();
+		Imported->LODModels.Empty();
+		Imported->InlineReductionCacheDatas.Empty();
+		SKM->SetNumSourceModels(0);
+		SKM->GetMaterials().Empty();
+		SKM->GetRefSkeleton().Empty();
+		SKM->SetSkeleton(nullptr);
+		SKM->SetPhysicsAsset(nullptr);
+		SKM->ReleaseResources();
+		SKM->InvalidateDeriveDataCacheGUID();
+		SKM->ClearFlags(RF_Transient);
+		SKM->SetFlags(RF_Public | RF_Standalone);
+	}
+	else
+	{
+		SKM = NewObject<USkeletalMesh>(Package, FName(*AssetName), RF_Public | RF_Standalone);
+		FAssetRegistryModule::AssetCreated(SKM);
+	}
+	return SKM;
+}
+
+/**
+ * The coat skirt's cloth: simulated on the coarse CoatSim mesh, drawn by the CoatSkirt section of every LOD. Points at
+ * the waist follow the skeleton; towards the hem they may swing up to CoatMaxDistanceCm away. Legs collide through the
+ * mannequin's physics asset. The wind comes from the level's wind source (AProceduralOceanWorld::CoatWind).
+ */
+bool AddCoatCloth(USkeletalMesh* SKM, const FBlenderSection& Sim, const FReferenceSkeleton& Ref, UPhysicsAsset* Physics)
+{
+	UClothingAssetCommon* Cloth = NewObject<UClothingAssetCommon>(SKM, TEXT("CoatCloth"), RF_Transactional);
+	// (The id is only reachable by the engine's own cloth factory.)
+	if (FStructProperty* Guid = FindFProperty<FStructProperty>(UClothingAssetBase::StaticClass(), TEXT("AssetGuid")))
+	{
+		*Guid->ContainerPtrToValuePtr<FGuid>(Cloth) = FGuid::NewGuid();
+	}
+	Cloth->PhysicsAsset = Physics;
+
+	// Averaged vertex normals of the simulation mesh.
+	TArray<FVector3f> Normals;
+	Normals.SetNumZeroed(Sim.Positions.Num());
+	for (int32 c = 0; c < Sim.Triangles.Num(); ++c)
+	{
+		Normals[Sim.Triangles[c]] += Sim.Normals[c];
+	}
+	const int32 NumLods = SKM->GetLODNum();
+	int32 NumFixed = 0;
+	for (int32 l = 0; l < NumLods; ++l)
+	{
+		// (Every cloth LOD can only be used by one mesh LOD, so each gets its own copy.)
+		Cloth->AddNewLod();
+		FClothLODDataCommon& Lod = Cloth->LodData.Last();
+		FClothPhysicalMeshData& PM = Lod.PhysicalMeshData;
+		PM.Reset(Sim.Positions.Num(), Sim.Triangles.Num());
+		for (int32 v = 0; v < Sim.Positions.Num(); ++v)
+		{
+			PM.Vertices[v] = Sim.Positions[v];
+			PM.Normals[v] = Normals[v].GetSafeNormal(UE_SMALL_NUMBER, FVector3f::UpVector);
+			PM.VertexColors[v] = FColor::White;
+			FClothVertBoneData& BoneData = PM.BoneData[v];
+			for (int32 k = 0; k < 4; ++k)
+			{
+				const int32 Bone = Sim.Bones[v * 4 + k];
+				const float W = Bone != INDEX_NONE ? Sim.Weights[v * 4 + k] : 0.f;
+				if (W > 0.f)
+				{
+					BoneData.BoneIndices[k] = uint16(Cloth->UsedBoneNames.AddUnique(Ref.GetBoneName(Bone)));
+					BoneData.BoneWeights[k] = W;
+				}
+			}
+		}
+		for (int32 c = 0; c < Sim.Triangles.Num(); ++c)
+		{
+			PM.Indices[c] = uint32(Sim.Triangles[c]);
+		}
+		PM.MaxBoneWeights = 4;
+		PM.CalculateNumInfluences();
+		PM.AddWeightMap(EWeightMapTargetCommon::MaxDistance).Initialize(PM.Vertices.Num());
+		FPointWeightMap& Mask = Lod.PointWeightMaps.AddDefaulted_GetRef();
+		Mask.Initialize(*PM.FindWeightMap(EWeightMapTargetCommon::MaxDistance), EWeightMapTargetCommon::MaxDistance);
+		for (int32 v = 0; v < Sim.MaxDistance.Num(); ++v)
+		{
+			Mask.Values[v] = Sim.MaxDistance[v] < 0.004f ? 0.f : Sim.MaxDistance[v] * CoatMaxDistanceCm;
+			NumFixed += l == 0 && Mask.Values[v] <= 0.f ? 1 : 0;
+		}
+	}
+	Cloth->RefreshBoneMapping(SKM);
+	SKM->AddClothingAsset(Cloth);
+
+	if (UChaosClothConfig* Config = Cast<UChaosClothConfig>(Cloth->ClothConfigs.FindRef(UChaosClothConfig::StaticClass()->GetFName())))
+	{
+		// Heavy wool: hangs well, but a stiff breeze lifts it.
+		Config->MassMode = EClothMassMode::Density;
+		Config->Density = 0.35f;
+		Config->EdgeStiffnessWeighted.Low = 0.9f;
+		Config->BendingStiffnessWeighted.Low = 0.45f;
+		Config->AreaStiffnessWeighted.Low = 0.8f;
+		Config->Drag.Low = 0.14f;
+		Config->Lift.Low = 0.07f;
+		Config->DampingCoefficient = 0.03f;
+		Config->CollisionThickness = 4.5f; // (his trousers are thicker than the legs the cloth collides with)
+		Config->FrictionCoefficient = 0.3f;
+		Config->LinearVelocityScale = FVector(0.9f);
+		Config->AngularVelocityScale = 0.8f;
+	}
+	else
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Coat cloth: no Chaos cloth config (is the ChaosCloth plugin on?)"));
+	}
+	if (UChaosClothSharedSimConfig* Shared = Cast<UChaosClothSharedSimConfig>(Cloth->ClothConfigs.FindRef(UChaosClothSharedSimConfig::StaticClass()->GetFName())))
+	{
+		Shared->IterationCount = 3;
+		Shared->SubdivisionCount = 2;
+	}
+	Cloth->ApplyParameterMasks();
+	Cloth->InvalidateAllCachedData();
+
+	int32 Bound = 0;
+	{
+		FScopedSkeletalMeshPostEditChange Scoped(SKM);
+		FSkeletalMeshModel* Model = SKM->GetImportedModel();
+		for (int32 l = 0; l < NumLods && Model->LODModels.IsValidIndex(l); ++l)
+		{
+			FSkeletalMeshLODModel& LODModel = Model->LODModels[l];
+			const FSkeletalMeshLODInfo* Info = SKM->GetLODInfo(l);
+			for (int32 s = 0; s < LODModel.Sections.Num(); ++s)
+			{
+				int32 Mat = LODModel.Sections[s].MaterialIndex;
+				if (Info && Info->LODMaterialMap.IsValidIndex(s) && Info->LODMaterialMap[s] != INDEX_NONE)
+				{
+					Mat = Info->LODMaterialMap[s];
+				}
+				if (!SKM->GetMaterials().IsValidIndex(Mat) || SKM->GetMaterials()[Mat].MaterialSlotName != FName(TEXT("CoatSkirt")))
+				{
+					continue;
+				}
+				FSkelMeshSourceSectionUserData& User = LODModel.UserSectionsData.FindOrAdd(LODModel.Sections[s].OriginalDataSectionIndex);
+				if (Cloth->BindToSkeletalMesh(SKM, l, s, l))
+				{
+					int32 AssetIndex = INDEX_NONE;
+					SKM->GetMeshClothingAssets().Find(Cloth, AssetIndex);
+					User.CorrespondClothAssetIndex = int16(AssetIndex);
+					User.ClothingData.AssetGuid = Cloth->GetAssetGuid();
+					User.ClothingData.AssetLodIndex = l;
+					++Bound;
+				}
+				break;
+			}
+		}
+		Cloth->BuildLodTransitionData();
+	}
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Coat cloth: %d points (%d fixed to the skeleton), %d bones, bound to %d of %d LODs"),
+		Sim.Positions.Num(), NumFixed, Cloth->UsedBoneNames.Num(), Bound, NumLods);
+	return Bound > 0;
+}
+} // namespace
+
+bool ImportBlenderPirate()
+{
+	const double T0 = FPlatformTime::Seconds();
+	const FString Dir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("SourceArt/Pirate/ToUnreal"));
+	const FString TexDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("SourceArt/Pirate/Textures"));
+	USkeletalMesh* Manny = LoadAsset<USkeletalMesh>(TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
+	USkeleton* Skeleton = LoadAsset<USkeleton>(TEXT("/Game/Characters/Mannequins/Meshes/SK_Mannequin.SK_Mannequin"));
+	UPhysicsAsset* Physics = LoadAsset<UPhysicsAsset>(TEXT("/Game/Characters/Mannequins/Rigs/PA_Mannequin.PA_Mannequin"));
+	if (!Manny || !Skeleton || !Physics)
+	{
+		return false;
+	}
+	const FReferenceSkeleton& Ref = Manny->GetRefSkeleton();
+	TArray<FBlenderLod> Lods;
+	if (!LoadBlenderPirate(Dir, Ref, Lods))
+	{
+		return false;
+	}
+
+	UTexture2D* Tex[2][3];
+	static const TCHAR* Atlases[2] = { TEXT("Body"), TEXT("Coat") };
+	for (int32 a = 0; a < 2; ++a)
+	{
+		const FString Base = TexDir / FString::Printf(TEXT("T_Pirate_%s_"), Atlases[a]);
+		Tex[a][0] = ImportPirateTexture(Base + TEXT("BaseColor.png"), *FString::Printf(TEXT("T_OW_Pirate_%s_BaseColor"), Atlases[a]), TC_BC7, true, false, TEXTUREGROUP_Character);
+		Tex[a][1] = ImportPirateTexture(Base + TEXT("Normal.png"), *FString::Printf(TEXT("T_OW_Pirate_%s_Normal"), Atlases[a]), TC_Normalmap, false, true, TEXTUREGROUP_CharacterNormalMap);
+		Tex[a][2] = ImportPirateTexture(Base + TEXT("Mask.png"), *FString::Printf(TEXT("T_OW_Pirate_%s_Mask"), Atlases[a]), TC_BC7, false, false, TEXTUREGROUP_CharacterSpecular);
+		if (!Tex[a][0] || !Tex[a][1] || !Tex[a][2])
+		{
+			return false;
+		}
+	}
+	UMaterial* BodyMaterial = BuildBlenderPirateMaterial(Tex[0][0], Tex[0][1], Tex[0][2]);
+	UMaterial* BeardMaterial = BuildPirateBeardMaterial();
+	UMaterialInstanceConstant* CoatMaterial = CreateOrLoad<UMaterialInstanceConstant>(FString(MaterialDir) / TEXT("MI_OW_PirateCoat"));
+	CoatMaterial->PreEditChange(nullptr);
+	CoatMaterial->SetParentEditorOnly(BodyMaterial);
+	CoatMaterial->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("BaseColorTex")), Tex[1][0]);
+	CoatMaterial->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("NormalTex")), Tex[1][1]);
+	CoatMaterial->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(TEXT("MaskTex")), Tex[1][2]);
+	CoatMaterial->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("HairTint")), 0.f);
+	CoatMaterial->PostEditChange();
+	SaveAsset(CoatMaterial);
+
+	USkeletalMesh* SKM = OpenSkeletalMesh(BlenderPiratePackage);
+	TArray<FMeshDescription> Descriptions;
+	Descriptions.SetNum(Lods.Num());
+	TArray<const FMeshDescription*> DescriptionPtrs;
+	FBox Bounds(ForceInit);
+	for (int32 l = 0; l < Lods.Num(); ++l)
+	{
+		MakeBlenderDescription(Lods[l], Ref, Descriptions[l], Bounds);
+		DescriptionPtrs.Add(&Descriptions[l]);
+	}
+	TArray<FSkeletalMaterial> Materials;
+	Materials.Add(FSkeletalMaterial(BodyMaterial, FName(TEXT("Pirate")), FName(TEXT("Pirate"))));
+	Materials.Add(FSkeletalMaterial(CoatMaterial, FName(TEXT("Coat")), FName(TEXT("Coat"))));
+	Materials.Add(FSkeletalMaterial(CoatMaterial, FName(TEXT("CoatSkirt")), FName(TEXT("CoatSkirt"))));
+	Materials.Add(FSkeletalMaterial(BeardMaterial, FName(TEXT("Beard")), FName(TEXT("Beard"))));
+	SKM->SetImportedBounds(FBoxSphereBounds(Bounds));
+	FStaticToSkeletalMeshConverter::FInitializationParams Params;
+	Params.Materials = Materials;
+	Params.bRecomputeNormals = false;
+	Params.bRecomputeTangents = true;
+	if (!FStaticToSkeletalMeshConverter::InitializeSkeletalMeshFromMeshDescriptions(SKM, DescriptionPtrs, Ref, Params))
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Blender pirate: could not build the skeletal mesh"));
+		return false;
+	}
+	SKM->SetSkeleton(Skeleton);
+	SKM->SetPhysicsAsset(Physics);
+	// Room for the coat to blow about without the mesh being culled.
+	SKM->SetPositiveBoundsExtension(FVector(60.f, 60.f, 20.f));
+	SKM->SetNegativeBoundsExtension(FVector(60.f, 60.f, 20.f));
+	static const float ScreenSizes[] = { 1.f, 0.35f, 0.12f };
+	for (int32 l = 0; l < SKM->GetLODNum() && l < 3; ++l)
+	{
+		FSkeletalMeshLODInfo* Info = SKM->GetLODInfo(l);
+		Info->ScreenSize = FPerPlatformFloat(ScreenSizes[l]);
+		Info->BuildSettings.bRecomputeNormals = false;
+		Info->BuildSettings.bRecomputeTangents = true;
+		Info->BuildSettings.bUseMikkTSpace = true;
+	}
+	SKM->PostEditChange();
+	if (FSkeletalMeshModel* Model = SKM->GetImportedModel())
+	{
+		for (int32 l = 0; l < Model->LODModels.Num(); ++l)
+		{
+			FString Text;
+			for (const FSkelMeshSection& S : Model->LODModels[l].Sections)
+			{
+				Text += FString::Printf(TEXT(" [mat %d %s: %d tris, %d verts]"), S.MaterialIndex,
+					SKM->GetMaterials().IsValidIndex(S.MaterialIndex) ? *SKM->GetMaterials()[S.MaterialIndex].MaterialSlotName.ToString() : TEXT("?"), S.NumTriangles, S.SoftVertices.Num());
+			}
+			UE_LOG(LogOceanWorldBuild, Display, TEXT("Blender pirate LOD%d:%s"), l, *Text);
+		}
+	}
+	const FBlenderSection* Sim = Lods[0].Find(TEXT("CoatSim"));
+	const bool bCloth = Sim && AddCoatCloth(SKM, *Sim, Ref, Physics);
+	if (!bCloth)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Blender pirate: the coat has no cloth"));
+	}
+	SKM->PostEditChange();
+	const bool bSaved = SaveAsset(SKM);
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	for (UMaterial* Mat : { BodyMaterial, BeardMaterial })
+	{
+		if (const FMaterialResource* Res = Mat->GetMaterialResource(GMaxRHIShaderPlatform))
+		{
+			for (const FString& Err : Res->GetCompileErrors())
+			{
+				UE_LOG(LogOceanWorldBuild, Error, TEXT("%s: %s"), *Mat->GetName(), *Err);
+			}
+		}
+	}
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Blender pirate imported in %.1fs: %s, %d LODs, cloth %s"), FPlatformTime::Seconds() - T0, BlenderPiratePackage,
+		SKM->GetLODNum(), bCloth ? TEXT("yes") : TEXT("no"));
+	return bSaved && bCloth;
 }
 
 } // namespace OceanWorldAssets

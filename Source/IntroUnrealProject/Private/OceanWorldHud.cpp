@@ -16,15 +16,24 @@ namespace OceanHud
 TSharedRef<SWidget> UOceanWorldHud::RebuildWidget()
 {
 	// Top middle of the screen; while the captain's log is up (on the right), the middle of what is left of it.
+	// (While the log is up its weather board fills the top left, so the scrolls drop to the bottom.)
 	return SNew(SBox)
 		.HAlign(HAlign_Fill)
-		.VAlign(VAlign_Top)
-		.Padding(FMargin(0.f, 56.f, 0.f, 0.f))
+		.VAlign(VAlign_Fill)
+		.Padding(FMargin(0.f, 56.f, 0.f, 40.f))
 		[
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().FillWidth(0.54f).HAlign(HAlign_Center)
 			[
-				SAssignNew(List, SVerticalBox)
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().FillHeight(1.f)
+				[
+					SNew(SSpacer).Visibility_Lambda([]() { return UOceanWorldDebugOverlay::IsAnyShown() ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+				]
+				+ SVerticalBox::Slot().AutoHeight()
+				[
+					SAssignNew(List, SVerticalBox)
+				]
 			]
 			+ SHorizontalBox::Slot().FillWidth(0.46f)
 			[

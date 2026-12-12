@@ -27,7 +27,9 @@ public class IntroUnrealProject : ModuleRules
 				"MaterialEditor", "BlueprintGraph", "KismetCompiler", "AssetTools",
 				"MeshDescription", "StaticMeshDescription", "UMGEditor",
 				// The pirate: a skeletal mesh built from a mesh description, previewed in mannequin animation poses.
-				"SkeletalMeshDescription", "SkeletalMeshUtilitiesCommon", "AnimationCore", "AnimationBlueprintLibrary"
+				"SkeletalMeshDescription", "SkeletalMeshUtilitiesCommon", "AnimationCore", "AnimationBlueprintLibrary",
+				// The pirate made in Blender: its import file and its coat's cloth.
+				"Json", "ImageCore", "ClothingSystemRuntimeCommon", "ClothingSystemRuntimeInterface", "ChaosCloth"
 			});
 		}
 	}

@@ -147,6 +147,198 @@ void AddTube(FSection& S, TConstArrayView<FVector> P, TConstArrayView<float> R, 
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Tree roots
+// ---------------------------------------------------------------------------------------------------------
+
+/** Where the ground comes up to on a tree's mesh: the foliage table sinks the trees this far (TreeSpec's Sink). */
+constexpr float RootGroundZ = 40.f;
+
+/** A root: like AddTube, but each ring stands upright and has its own half width and half height. */
+void AddRootTube(FSection& S, TConstArrayView<FVector> P, TConstArrayView<float> W, TConstArrayView<float> H, TConstArrayView<FColor> C, int32 Sides)
+{
+	const int32 N = P.Num();
+	const int32 Base = S.Positions.Num();
+	const float Around = FMath::Max(1.f, FMath::RoundToFloat(2.f * PI * W[0] * 0.01f));
+	double V = 0.0;
+	for (int32 i = 0; i < N; ++i)
+	{
+		V += i > 0 ? FVector::Dist(P[i], P[i - 1]) * 0.01 : 0.0;
+		const FVector T = (P[FMath::Min(i + 1, N - 1)] - P[FMath::Max(i - 1, 0)]).GetSafeNormal();
+		const FVector Side = FVector::CrossProduct(Up, T).GetSafeNormal();
+		const FVector Top = FVector::CrossProduct(T, Side);
+		for (int32 s = 0; s <= Sides; ++s)
+		{
+			const float A = 2.f * PI * s / Sides;
+			const float Ca = FMath::Cos(A), Sa = FMath::Sin(A);
+			S.AddVertex(P[i] + Side * (Ca * W[i]) + Top * (Sa * H[i]), (Side * (Ca / W[i]) + Top * (Sa / H[i])).GetSafeNormal(),
+				FVector2D(Around * float(s) / Sides, V), C[i]);
+		}
+	}
+	const int32 Row = Sides + 1;
+	for (int32 i = 0; i + 1 < N; ++i)
+	{
+		for (int32 s = 0; s < Sides; ++s)
+		{
+			const int32 A = Base + i * Row + s;
+			AddTri(S, A, A + Row, A + 1);
+			AddTri(S, A + 1, A + Row, A + Row + 1);
+		}
+	}
+}
+
+/** One root running out over the ground from Start (R0 thick there), inside the trunk (or, with no Lift, inside another root), and diving into the ground at the end. */
+void GrowRoot(FSection& S, FProcRandom& Rng, const FVector& Start, float Heading, float Length, float R0, float Lift, const FLinearColor& Bark, bool bFork)
+{
+	const int32 N = 13;
+	TArray<FVector> P;
+	TArray<float> W, H, Headings;
+	TArray<FColor> C;
+	const float Bend = Rng.Range(-0.7f, 0.7f), Wander = Rng.Range(0.12f, 0.3f), Ph = Rng.Range(0.f, 2.f * PI), Ph2 = Rng.Range(0.f, 2.f * PI);
+	FVector At(Start.X, Start.Y, 0.0);
+	for (int32 k = 0; k <= N; ++k)
+	{
+		const float t = float(k) / N;
+		const float Yaw = Heading + Bend * t * t + Wander * FMath::Sin(t * 7.f + Ph);
+		const float Knob = 1.f + 0.1f * FMath::Sin(t * 17.f + Ph2) + Rng.Range(-0.05f, 0.05f);
+		const float R = R0 * FMath::Lerp(1.f, 0.14f, FMath::Pow(t, 0.8f)) * Knob;
+		const float Near = FMath::Max(0.f, 1.f - t / 0.4f);
+		const float Mid = FMath::Clamp((t - 0.2f) / 0.2f, 0.f, 1.f) * FMath::Clamp((0.85f - t) / 0.2f, 0.f, 1.f);
+		const float Dive = FMath::Pow(FMath::Max(0.f, (t - 0.5f) / 0.5f), 1.8f);
+		const bool bFromTrunk = Lift > 0.f;
+		// Half buried, higher at the trunk, heaving a little up and down on the way, deep in the ground at the end.
+		At.Z = RootGroundZ + R * 0.3f + Lift * Near * Near + R0 * 0.3f * Mid * FMath::Sin(t * 12.f + Ph2) - Dive * (R0 * 0.7f + 26.f);
+		At.Z = bFromTrunk ? At.Z : FMath::Lerp(Start.Z, At.Z, double(FMath::Min(1.f, t * 4.f))); // a fork leaves from inside its root
+		P.Add(At);
+		W.Add(R);
+		H.Add(R * (bFromTrunk ? 1.f + 0.1f * Near : 1.f));
+		Headings.Add(Yaw);
+		C.Add(MakeColor(Bark * Rng.Range(0.82f, 1.02f), 0.f));
+		At += Horizontal(Yaw) * (Length / N);
+	}
+	AddRootTube(S, P, W, H, C, 9);
+	if (bFork)
+	{
+		const int32 k = Rng.RangeInt(4, 7);
+		const float Turn = Rng.Range(0.4f, 0.75f) * (Rng.Unit() < 0.5f ? -1.f : 1.f);
+		GrowRoot(S, Rng, P[k], Headings[k] + Turn, Length * Rng.Range(0.4f, 0.6f), W[k] * 0.78f, 0.f, Bark, false);
+	}
+}
+
+/**
+ * Roots for a tree whose trunk is the tube (P, R): the foot of the trunk swells out into ridges, uneven in size and
+ * direction, and each runs on as a root over the ground and into it. The ground is taken to be flat; on a slope the
+ * plant material leans the foot of the tree to the lie of the land (see AProceduralOceanWorld::UpdateFoliage).
+ */
+void AddTreeRoots(FSection& S, FProcRandom Rng, TConstArrayView<FVector> P, TConstArrayView<float> R, const FLinearColor& Bark)
+{
+	auto TrunkAt = [&](float Z, FVector& Center)
+	{
+		int32 i = 0;
+		while (i + 2 < P.Num() && P[i + 1].Z < Z)
+		{
+			++i;
+		}
+		const float t = FMath::Clamp(float((Z - P[i].Z) / FMath::Max(P[i + 1].Z - P[i].Z, 1.0)), 0.f, 1.f);
+		Center = FMath::Lerp(P[i], P[i + 1], t);
+		return FMath::Lerp(R[i], R[i + 1], t);
+	};
+	FVector Center;
+	const float Trunk = TrunkAt(RootGroundZ + 50.f, Center);
+	if (Trunk < 9.f)
+	{
+		return; // saplings
+	}
+	struct FRootLobe
+	{
+		float Yaw = 0.f;
+		float Size = 1.f;   // 1 = a big root
+		float Reach = 0.f;  // how far the ridge on the trunk stands out at the ground
+		float Height = 0.f; // how far up the trunk the ridge starts
+		float Width = 0.3f; // radians
+	};
+	TArray<FRootLobe> Lobes;
+	const int32 Count = Rng.RangeInt(5, 7);
+	const float Yaw0 = Rng.Range(0.f, 2.f * PI);
+	for (int32 i = 0; i < Count; ++i)
+	{
+		FRootLobe L;
+		L.Yaw = Yaw0 + 2.f * PI * (i + Rng.Range(-0.28f, 0.28f)) / Count;
+		L.Size = i == 0 ? 1.1f : Rng.Range(0.6f, 1.1f);
+		L.Reach = Trunk * Rng.Range(0.75f, 1.05f) * L.Size;
+		L.Height = (Trunk * Rng.Range(1.7f, 2.8f) + 15.f) * L.Size;
+		L.Width = Rng.Range(0.24f, 0.34f);
+		Lobes.Add(L);
+	}
+	float Collar = 0.f;
+	for (const FRootLobe& L : Lobes)
+	{
+		Collar = FMath::Max(Collar, L.Height);
+	}
+
+	// The foot of the trunk. Its top edge is inside the trunk, so it comes out of the bark without a seam.
+	auto Radius = [&](float Theta, float Z)
+	{
+		FVector Unused;
+		const float Above = Z - RootGroundZ;
+		float Rho = TrunkAt(Z, Unused) * FMath::Lerp(1.03f, 0.84f, FMath::SmoothStep(0.f, 1.f, FMath::Clamp(Above / Collar, 0.f, 1.f)));
+		for (const FRootLobe& L : Lobes)
+		{
+			const float D = FMath::FindDeltaAngleRadians(L.Yaw, Theta) / L.Width;
+			Rho += L.Reach * FMath::Pow(FMath::Clamp(1.f - Above / L.Height, 0.f, 1.f), 2.2f) * FMath::Exp(-D * D);
+		}
+		return Rho;
+	};
+	const int32 Sides = 60;
+	const float Steps[] = { -1.f, -0.4f, -0.12f, 0.f, 0.08f, 0.17f, 0.28f, 0.4f, 0.55f, 0.75f, 1.f };
+	const int32 Rings = UE_ARRAY_COUNT(Steps);
+	const float Around = FMath::Max(1.f, FMath::RoundToFloat(2.f * PI * R[0] * 0.01f)); // the bark carries on from the trunk's
+	const int32 Base = S.Positions.Num();
+	for (int32 i = 0; i < Rings; ++i)
+	{
+		const float Z = RootGroundZ + (Steps[i] < 0.f ? Steps[i] * 70.f : Steps[i] * Collar);
+		TrunkAt(Z, Center);
+		const FColor Col = MakeColor(Bark * Rng.Range(0.86f, 1.02f), 0.f);
+		for (int32 s = 0; s <= Sides; ++s)
+		{
+			const float Theta = 2.f * PI * s / Sides;
+			const float Ct = FMath::Cos(Theta), St = FMath::Sin(Theta);
+			const float Rho = Radius(Theta, Z);
+			const float dT = (Radius(Theta + 0.02f, Z) - Radius(Theta - 0.02f, Z)) / (0.04f * FMath::Max(Rho, 1.f));
+			const float dZ = (Radius(Theta, Z + 1.f) - Radius(Theta, Z - 1.f)) * 0.5f;
+			const FVector Normal = FVector(Ct + dT * St, St - dT * Ct, -dZ).GetSafeNormal();
+			S.AddVertex(FVector(Center.X + Ct * Rho, Center.Y + St * Rho, Z), Normal, FVector2D(Around * (Theta / (2.f * PI) - 0.25f), (Z - P[0].Z) * 0.01f), Col);
+		}
+	}
+	for (int32 i = 0; i + 1 < Rings; ++i)
+	{
+		for (int32 s = 0; s < Sides; ++s)
+		{
+			const int32 A = Base + i * (Sides + 1) + s;
+			AddTri(S, A, A + Sides + 1, A + 1);
+			AddTri(S, A + 1, A + Sides + 1, A + Sides + 2);
+		}
+	}
+
+	// The roots themselves, out of the ridges.
+	TrunkAt(RootGroundZ, Center);
+	for (const FRootLobe& L : Lobes)
+	{
+		const FVector Out = Horizontal(L.Yaw);
+		const float R0 = FMath::Max(Trunk * 0.58f, 8.f) * FMath::Lerp(0.55f, 1.f, L.Size);
+		const float Length = FMath::Clamp(Trunk * Rng.Range(4.8f, 7.f), 85.f, 300.f) * L.Size;
+		GrowRoot(S, Rng, FVector(Center.X, Center.Y, 0.0) + Out * Trunk * 0.35f, L.Yaw, Length, R0, L.Height * 0.2f, Bark, L.Size > 0.75f && Rng.Unit() < 0.7f);
+	}
+	// And a few thin ones in between.
+	const int32 Thin = Rng.RangeInt(2, 4);
+	for (int32 i = 0; i < Thin; ++i)
+	{
+		const float Yaw = Yaw0 + 2.f * PI * (Rng.RangeInt(0, Count - 1) + Rng.Range(0.35f, 0.65f)) / Count;
+		GrowRoot(S, Rng, FVector(Center.X, Center.Y, 0.0) + Horizontal(Yaw) * Trunk * 0.35f, Yaw, FMath::Clamp(Trunk * Rng.Range(3.f, 4.5f), 60.f, 190.f),
+			FMath::Max(Trunk * Rng.Range(0.18f, 0.26f), 4.f), Trunk * 0.2f, Bark, false);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Indexed meshes with computed smooth normals (blobs, rocks, coral plates)
 // ---------------------------------------------------------------------------------------------------------
 
@@ -532,6 +724,387 @@ void AddBlade(FSection& S, const FBlade& B)
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Tree leaves
+// ---------------------------------------------------------------------------------------------------------
+
+/**
+ * Outlines like GetLeafProfile's, but with few enough stations for there to be ten thousand of them on one tree. Tree
+ * leaves are single sheets (their material is drawn from both sides), about as big as a hand.
+ */
+FLeafProfile GetTreeLeafProfile(ELeafShape Shape)
+{
+	static const float OvalV[] = { 0.f, 0.22f, 0.52f, 0.8f, 1.f };
+	static const float OvalW[] = { 0.f, 0.72f, 1.f, 0.62f, 0.f };
+	static const float LobedV[] = { 0.f, 0.26f, 0.42f, 0.68f, 1.f };
+	static const float LobedW[] = { 0.f, 0.82f, 0.6f, 1.f, 0.f };
+	static const float MapleV[] = { 0.f, 0.12f, 0.38f, 0.54f, 1.f };
+	static const float MapleW[] = { 0.f, 0.8f, 1.f, 0.46f, 0.f };
+	static const float SerratedV[] = { 0.f, 0.16f, 0.36f, 0.64f, 1.f };
+	static const float SerratedW[] = { 0.f, 0.88f, 1.f, 0.56f, 0.f };
+	static const float LanceV[] = { 0.f, 0.35f, 0.72f, 1.f };
+	static const float LanceW[] = { 0.f, 1.f, 0.75f, 0.f };
+	static const float DeltoidV[] = { 0.f, 0.1f, 0.3f, 0.64f, 1.f };
+	static const float DeltoidW[] = { 0.f, 0.85f, 1.f, 0.48f, 0.f };
+	static const float PinnateV[] = { 0.f, 0.2f, 0.5f, 0.8f, 1.f };
+	static const float PinnateW[] = { 0.f, 0.85f, 1.f, 0.75f, 0.f };
+	switch (Shape)
+	{
+	case ELeafShape::OakLobed: return { UE_ARRAY_COUNT(LobedV), LobedV, LobedW };
+	case ELeafShape::Palmate: return { UE_ARRAY_COUNT(MapleV), MapleV, MapleW };
+	case ELeafShape::Serrated: return { UE_ARRAY_COUNT(SerratedV), SerratedV, SerratedW };
+	case ELeafShape::Lanceolate:
+	case ELeafShape::Scale: return { UE_ARRAY_COUNT(LanceV), LanceV, LanceW };
+	case ELeafShape::Deltoid: return { UE_ARRAY_COUNT(DeltoidV), DeltoidV, DeltoidW };
+	case ELeafShape::Pinnate: return { UE_ARRAY_COUNT(PinnateV), PinnateV, PinnateW };
+	default: return { UE_ARRAY_COUNT(OvalV), OvalV, OvalW };
+	}
+}
+
+/** A bundle of pine needles, or a conifer's twig with needles down both sides. */
+FLeafProfile GetNeedleProfile(bool bTwig)
+{
+	static const float BundleV[] = { 0.f, 0.3f, 0.7f, 1.f };
+	static const float BundleW[] = { 0.35f, 1.f, 0.8f, 0.f };
+	static const float TwigV[] = { 0.f, 0.16f, 0.26f, 0.44f, 0.54f, 0.74f, 0.82f, 1.f };
+	static const float TwigW[] = { 0.5f, 1.f, 0.66f, 0.95f, 0.58f, 0.74f, 0.42f, 0.f };
+	if (bTwig)
+	{
+		return { UE_ARRAY_COUNT(TwigV), TwigV, TwigW };
+	}
+	return { UE_ARRAY_COUNT(BundleV), BundleV, BundleW };
+}
+
+/** One sheet of that outline, facing Face and curling down towards its tip. */
+void AddSheet(FSection& S, const FLeafProfile& Outline, const FVector& Base, const FVector& Along, const FVector& Face, float Length, float Width,
+	float Curl, const FVector& Shade, const FColor& Color, const FColor& TipColor)
+{
+	const FVector Side = FVector::CrossProduct(Face, Along).GetSafeNormal();
+	int32 PrevL = -1, PrevR = -1;
+	for (int32 i = 0; i < Outline.Num; ++i)
+	{
+		const float V = Outline.V[i], W = Outline.W[i];
+		const FVector C = Base + Along * (Length * V) - Face * (Length * Curl * V * V);
+		const FColor& Col = V > 0.55f ? TipColor : Color;
+		int32 L = -1, R = -1;
+		if (W <= 0.001f)
+		{
+			L = R = S.AddVertex(C, Shade, FVector2D(0.5, V), Col);
+		}
+		else
+		{
+			L = S.AddVertex(C + Side * (Width * 0.5f * W), Shade, FVector2D(0.5 + 0.5 * W, V), Col);
+			R = S.AddVertex(C - Side * (Width * 0.5f * W), Shade, FVector2D(0.5 - 0.5 * W, V), Col);
+		}
+		if (PrevL >= 0)
+		{
+			if (PrevL != PrevR)
+			{
+				S.AddTriFacing(PrevL, PrevR, R, Face);
+			}
+			if (L != R)
+			{
+				S.AddTriFacing(PrevL, R, L, Face);
+			}
+		}
+		PrevL = L;
+		PrevR = R;
+	}
+}
+
+/** How wide a leaf of this shape is (1 = its widest) a fraction V of the way from its stalk to its tip: smooth curves. */
+float LeafWidthAt(ELeafShape Shape, float V)
+{
+	auto Bump = [V](float At, float Spread) { const float D = (V - At) / Spread; return FMath::Exp(-D * D); };
+	switch (Shape)
+	{
+	case ELeafShape::OakLobed:
+	{
+		// Rounded lobes down both sides, the biggest beyond the middle.
+		const float Env = FMath::Pow(FMath::Sin(PI * FMath::Pow(V, 0.8f)), 0.75f);
+		return Env * (0.58f + 0.42f * FMath::Pow(FMath::Abs(FMath::Sin(PI * (V * 3.5f + 0.1f))), 0.7f));
+	}
+	case ELeafShape::Palmate:
+		// Maple: a pointed lobe out to each side a third of the way up, little ones by the stalk, and the long middle lobe.
+		return FMath::Min(1.f, 0.2f * (1.f - V) + 0.45f * Bump(0.12f, 0.07f) + Bump(0.36f, 0.09f) + 0.55f * Bump(0.64f, 0.12f)) * (1.f - FMath::Pow(V, 5.f));
+	case ELeafShape::Obovate: return FMath::Pow(FMath::Sin(PI * FMath::Pow(V, 1.35f)), 0.8f);
+	case ELeafShape::Lanceolate:
+	case ELeafShape::Scale: return FMath::Pow(FMath::Sin(PI * FMath::Pow(V, 0.9f)), 0.7f);
+	case ELeafShape::Deltoid: return FMath::Min(1.f, FMath::Pow(1.f - V, 0.85f) * FMath::Pow(FMath::Min(1.f, V * 4.f), 0.55f) * 1.15f);
+	case ELeafShape::Serrated: return FMath::Pow(FMath::Sin(PI * FMath::Pow(V, 0.62f)), 0.95f);
+	default: return FMath::Pow(FMath::Sin(PI * FMath::Pow(V, 0.85f)), 0.85f); // oval
+	}
+}
+
+/**
+ * A leaf as it grows: a short stalk (StalkShare of its length; none for 0), then a blade with a smooth outline that arches
+ * along its raised midrib and cups down to its edges (Cup below 0 folds it up into a V, like a palm leaflet's). Its
+ * normals follow those curves, blended with Shade (the crown's, so that the crown still lights as one soft mass). The
+ * front of it faces Face; the material draws both sides. UV: u across (0.5 the midrib), v from the stalk to the tip.
+ */
+void AddLeafBlade(FSection& S, ELeafShape Shape, const FVector& Stalk, const FVector& Along, const FVector& Face, float Length, float Width,
+	float Curl, float Cup, float StalkShare, const FVector& Shade, const FColor& Color, const FColor& TipColor, const FColor& StalkColor)
+{
+	const FVector Side = FVector::CrossProduct(Face, Along).GetSafeNormal();
+	FVector Base = Stalk;
+	if (StalkShare > 0.f)
+	{
+		const float StalkLen = Length * StalkShare;
+		Base = Stalk + Along * StalkLen + Face * (StalkLen * 0.2f);
+		const float W = FMath::Max(0.2f, Width * 0.03f);
+		const int32 A = S.AddVertex(Stalk - Side * W, Shade, FVector2D(0.47, 0.0), StalkColor);
+		const int32 B = S.AddVertex(Stalk + Side * W, Shade, FVector2D(0.53, 0.0), StalkColor);
+		const int32 C = S.AddVertex(Base, Shade, FVector2D(0.5, 0.02), StalkColor);
+		S.AddTriFacing(A, B, C, Face);
+	}
+	const bool bLobed = Shape == ELeafShape::OakLobed || Shape == ELeafShape::Palmate;
+	const int32 N = Shape == ELeafShape::OakLobed ? 12 : (bLobed ? 9 : 7); // (the oak's rounded lobes take more)
+	const float Half = Width * 0.5f;
+	int32 PL = -1, PM = -1, PR = -1;
+	auto Tri = [&S, &Face](int32 A, int32 B, int32 C)
+	{
+		if (A != B && B != C && A != C)
+		{
+			S.AddTriFacing(A, B, C, Face);
+		}
+	};
+	for (int32 i = 0; i < N; ++i)
+	{
+		const float k = float(i) / (N - 1);
+		const float V = bLobed ? k : 0.5f - 0.5f * FMath::Cos(PI * k); // (closer together at the stalk and the tip, where it curves most)
+		const float w = i == N - 1 ? 0.f : FMath::Max(0.05f, LeafWidthAt(Shape, V));
+		const float Hw = Half * w;
+		const FVector C = Base + Along * (Length * V) - Face * (Length * Curl * V * V);
+		const FVector N0 = (Face + Along * (2.f * Curl * V)).GetSafeNormal(); // square to the curled midrib
+		const float Drop = Cup * Hw * w;
+		auto Normal = [&](float Sign) { return ((N0 + Side * (2.f * Cup * w * Sign)).GetSafeNormal() * 0.6f + Shade * 0.4f).GetSafeNormal(); };
+		const FColor& Col = V > 0.55f ? TipColor : Color;
+		const int32 M = S.AddVertex(C + N0 * (Width * 0.025f), Normal(0.f), FVector2D(0.5, V), Col); // the midrib stands a little proud
+		int32 L = M, R = M;
+		if (Hw > 0.001f)
+		{
+			L = S.AddVertex(C + Side * Hw - N0 * Drop, Normal(1.f), FVector2D(0.5 + 0.5 * w, V), Col);
+			R = S.AddVertex(C - Side * Hw - N0 * Drop, Normal(-1.f), FVector2D(0.5 - 0.5 * w, V), Col);
+		}
+		if (PM >= 0)
+		{
+			Tri(PL, PM, M);
+			Tri(PL, M, L);
+			Tri(PM, PR, R);
+			Tri(PM, R, M);
+		}
+		PL = L;
+		PM = M;
+		PR = R;
+	}
+}
+
+/** A compound leaf (acacia): a stalk with pairs of small rounded leaflets down it. */
+void AddCompoundBlade(FSection& S, const FVector& Stalk, const FVector& Along, const FVector& Face, float Length, float Width, float Curl,
+	const FVector& Shade, const FColor& Color, const FColor& TipColor)
+{
+	const FVector Side = FVector::CrossProduct(Face, Along).GetSafeNormal();
+	auto At = [&](float V) { return Stalk + Along * (Length * V) - Face * (Length * Curl * V * V); };
+	{
+		const int32 A = S.AddVertex(At(0.f) - Side * 0.2f, Shade, FVector2D(0.48, 0.0), Color);
+		const int32 B = S.AddVertex(At(0.f) + Side * 0.2f, Shade, FVector2D(0.52, 0.0), Color);
+		const int32 C = S.AddVertex(At(1.f), Shade, FVector2D(0.5, 1.0), TipColor);
+		S.AddTriFacing(A, B, C, Face);
+	}
+	const int32 Pairs = 9;
+	const float Leaflet = Width * 0.5f;
+	for (int32 k = 0; k < Pairs; ++k)
+	{
+		const float V = 0.14f + 0.84f * k / (Pairs - 1);
+		const FColor& Col = V > 0.55f ? TipColor : Color;
+		for (int32 Sign = -1; Sign <= 1; Sign += 2)
+		{
+			const FVector Dir = (Side * float(Sign) + Along * 0.6f).GetSafeNormal();
+			const FVector Across = FVector::CrossProduct(Face, Dir).GetSafeNormal();
+			const float L = Leaflet * (1.f - 0.35f * V);
+			const FVector P0 = At(V), P2 = P0 + Dir * L, P1 = P0 + Dir * (L * 0.45f);
+			const FVector Nrm = ((Face + Dir * 0.25f).GetSafeNormal() * 0.6f + Shade * 0.4f).GetSafeNormal();
+			const int32 A = S.AddVertex(P0, Nrm, FVector2D(0.5, V), Col);
+			const int32 B = S.AddVertex(P1 + Across * (L * 0.22f) - Face * (L * 0.05f), Nrm, FVector2D(0.7, V), Col);
+			const int32 C = S.AddVertex(P1 - Across * (L * 0.22f) - Face * (L * 0.05f), Nrm, FVector2D(0.3, V), Col);
+			const int32 D = S.AddVertex(P2, Nrm, FVector2D(0.5, V), Col);
+			S.AddTriFacing(A, B, D, Face);
+			S.AddTriFacing(A, D, C, Face);
+		}
+	}
+}
+
+/** A needle: one long, thin triangle from Base out along Dir, its flat side towards Facing. */
+void AddNeedle(FSection& S, const FVector& Base, const FVector& Dir, const FVector& Facing, float Length, float Width, const FVector& Shade, const FColor& Color, const FColor& TipColor)
+{
+	FVector Across = FVector::CrossProduct(Facing, Dir).GetSafeNormal();
+	Across = Across.IsNearlyZero() ? AnyPerpendicular(Dir) : Across;
+	const int32 A = S.AddVertex(Base - Across * (Width * 0.5f), Shade, FVector2D(0.45, 0.0), Color);
+	const int32 B = S.AddVertex(Base + Across * (Width * 0.5f), Shade, FVector2D(0.55, 0.0), Color);
+	const int32 C = S.AddVertex(Base + Dir * Length, Shade, FVector2D(0.5, 1.0), TipColor);
+	S.AddTriFacing(A, B, C, FVector::CrossProduct(Dir, Across));
+}
+
+/**
+ * A conifer's twig, its needles in two rows set forwards and up a little to either side of it, shorter towards the tip
+ * (spruce, fir, cedar), with the twig itself down the middle.
+ */
+void AddNeedleTwig(FSection& S, FProcRandom& Rng, const FVector& A, const FVector& Along, const FVector& Face, float Length, float NeedleLen,
+	const FVector& Shade, const FColor& Color, const FColor& TipColor, const FColor& TwigColor)
+{
+	const FVector Side = FVector::CrossProduct(Face, Along).GetSafeNormal();
+	{
+		const int32 P0 = S.AddVertex(A - Side * 0.3f, Shade, FVector2D(0.5, 0.0), TwigColor);
+		const int32 P1 = S.AddVertex(A + Side * 0.3f, Shade, FVector2D(0.5, 0.0), TwigColor);
+		const int32 P2 = S.AddVertex(A + Along * Length, Shade, FVector2D(0.5, 1.0), TwigColor);
+		S.AddTriFacing(P0, P1, P2, Face);
+	}
+	const float Gap = 2.8f;
+	const int32 Count = FMath::Max(3, int32(Length / Gap));
+	for (int32 j = 0; j < Count; ++j)
+	{
+		const float t = (j + 0.5f) / Count;
+		const float Len = NeedleLen * (1.f - 0.55f * t * t) * Rng.Range(0.85f, 1.1f);
+		for (int32 Sign = -1; Sign <= 1; Sign += 2)
+		{
+			// (Each side's row is half a needle on from the other's, and tilted up a little: a shallow V.)
+			const FVector At = A + Along * (Length * t + (Sign > 0 ? Gap * 0.5f : 0.f));
+			const FVector Dir = (Along * 0.6f + Side * (Sign * 0.8f) + Face * Rng.Range(0.1f, 0.35f)).GetSafeNormal();
+			AddNeedle(S, At, Dir, Face, Len, Gap * 0.85f, Shade, Color, TipColor);
+		}
+	}
+	AddNeedle(S, A + Along * Length, Along, Face, NeedleLen * 0.5f, 0.4f, Shade, TipColor, TipColor);
+}
+
+/** How the leaves in one part of a crown are coloured and lit. */
+struct FLeafLight
+{
+	FLinearColor Tint = FLinearColor::Black;
+	FVector ShadeCenter = FVector::ZeroVector; // the leaves light as if on a ball round this point, so the crown reads as one soft mass
+	float Light = 1.f;
+	float Sway = 0.55f;
+
+	FVector Shade(const FVector& P, const FVector& Near) const
+	{
+		return ((P - ShadeCenter).GetSafeNormal() * 0.75 + (P - Near).GetSafeNormal() * 0.35 + Up * 0.35).GetSafeNormal();
+	}
+	void Colors(FProcRandom& Rng, FColor& Base, FColor& Tip) const
+	{
+		const FLinearColor Col = Tint * (Light * Rng.Range(0.8f, 1.2f));
+		const FLinearColor Young(Col.R * 1.35f + 0.01f, Col.G * 1.25f, Col.B * 0.8f);
+		Base = MakeColor(LerpColor(Col, Young, Rng.Range(0.f, 0.25f)), Sway);
+		Tip = MakeColor(LerpColor(Col, Young, Rng.Range(0.35f, 0.75f)), FMath::Min(1.f, Sway + 0.15f));
+	}
+};
+
+/** A twig from A with leaves all along it, to either side. */
+void AddLeafSpray(FSection& Wood, FSection& Leaves, FProcRandom& Rng, ELeafShape Shape, const FVector& A, const FVector& Dir, float Length, int32 Count,
+	float LeafLength, float LeafWidth, float Hang, const FLinearColor& Bark, const FLeafLight& Light)
+{
+	const FVector P[3] = { A, A + Dir * (Length * 0.55f) - Up * (Length * 0.03f), A + Dir * Length - Up * (Length * (0.06f + Hang * 0.3f)) };
+	const float Thick = 0.5f + Length * 0.011f;
+	const float R[3] = { Thick, Thick * 0.7f, Thick * 0.25f };
+	const FColor Cb = MakeColor(Bark, Light.Sway);
+	const FColor C[3] = { Cb, Cb, Cb };
+	AddTube(Wood, P, R, C, 5);
+	const FColor StalkCol = MakeColor(LerpColor(Bark, Light.Tint, 0.55f) * 1.3f, Light.Sway);
+	const FVector N1 = AnyPerpendicular(Dir);
+	const float Ph = Rng.Range(0.f, 2.f * PI);
+	for (int32 i = 0; i < Count; ++i)
+	{
+		const float s = i == Count - 1 ? 1.f : FMath::Lerp(0.16f, 0.98f, (i + Rng.Unit()) / Count);
+		const FVector At = s < 0.55f ? FMath::Lerp(P[0], P[1], double(s / 0.55f)) : FMath::Lerp(P[1], P[2], double((s - 0.55f) / 0.45f));
+		const FVector Out = RotateAround(N1, Dir, Ph + i * 2.39996f);
+		const FVector Along = i == Count - 1 ? (Dir - Up * Hang).GetSafeNormal() : (Dir * 0.5f + Out * 0.85f + Up * (0.1f - Hang)).GetSafeNormal();
+		const FVector Shade = (Light.Shade(At, A) + RandomUnit(Rng) * 0.3f).GetSafeNormal(); // (no two catch the light alike)
+		FVector Face = Up * 0.65f + Shade * 0.6f + RandomUnit(Rng) * 0.5f;
+		Face = (Face - Along * FVector::DotProduct(Face, Along)).GetSafeNormal();
+		if (Face.IsNearlyZero())
+		{
+			Face = AnyPerpendicular(Along);
+		}
+		const float Len = LeafLength * Rng.Range(0.75f, 1.2f);
+		FColor C0, C1;
+		Light.Colors(Rng, C0, C1);
+		const float Wide = LeafWidth * (Len / LeafLength) * Rng.Range(0.9f, 1.1f);
+		if (Shape == ELeafShape::Pinnate)
+		{
+			AddCompoundBlade(Leaves, At, Along, Face, Len, Wide, Rng.Range(0.05f, 0.2f), Shade, C0, C1);
+		}
+		else
+		{
+			AddLeafBlade(Leaves, Shape, At, Along, Face, Len, Wide, Rng.Range(0.06f, 0.24f), Rng.Range(0.12f, 0.32f), 0.12f, Shade, C0, C1, StalkCol);
+		}
+	}
+}
+
+/** A twig with bundles of needles all round it, pointing forwards (pines). */
+void AddNeedleSpray(FSection& Wood, FSection& Leaves, FProcRandom& Rng, const FVector& A, const FVector& Dir, float Length, int32 Count, float NeedleLength,
+	const FLinearColor& Bark, const FLeafLight& Light)
+{
+	const FVector P[2] = { A, A + Dir * Length };
+	const float Thick = 0.8f + Length * 0.012f;
+	const float R[2] = { Thick, Thick * 0.4f };
+	const FColor Cb = MakeColor(Bark, Light.Sway);
+	const FColor C[2] = { Cb, Cb };
+	AddTube(Wood, P, R, C, 5);
+	const FVector N1 = AnyPerpendicular(Dir);
+	const float Ph = Rng.Range(0.f, 2.f * PI);
+	for (int32 i = 0; i < Count; ++i)
+	{
+		const float s = FMath::Lerp(0.25f, 1.02f, (i + 0.5f) / Count);
+		const FVector At = A + Dir * (Length * s);
+		const FVector Out = RotateAround(N1, Dir, Ph + i * 2.39996f);
+		const FVector Along = (Dir * FMath::Lerp(0.55f, 1.2f, s) + Out * 0.8f).GetSafeNormal();
+		const FVector Shade = (Light.Shade(At + Out * 4.0, A) + RandomUnit(Rng) * 0.25f).GetSafeNormal();
+		FColor C0, C1;
+		Light.Colors(Rng, C0, C1);
+		// A bundle: a few needles fanning out from one point.
+		const FVector Fan = AnyPerpendicular(Along);
+		for (int32 n = 0; n < 6; ++n)
+		{
+			const FVector Spread = RotateAround(Fan, Along, n * 1.0472f + Rng.Range(-0.3f, 0.3f));
+			const FVector D = (Along + Spread * Rng.Range(0.12f, 0.32f)).GetSafeNormal();
+			AddNeedle(Leaves, At, D, Shade, NeedleLength * Rng.Range(0.8f, 1.15f), 0.9f, Shade, C0, C1);
+		}
+	}
+}
+
+/** A willow's hanging strand: a thin twig falling from Start, with narrow leaves all down it. */
+void AddWeepingStrand(FSection& Wood, FSection& Leaves, FProcRandom& Rng, const FVector& Start, float Length, float LeafLength, const FLinearColor& Bark,
+	const FLeafLight& Light)
+{
+	const FVector Out = Horizontal(Rng.Range(0.f, 2.f * PI));
+	const FVector Drift = Horizontal(Rng.Range(0.f, 2.f * PI)) * Rng.Range(0.04f, 0.14f);
+	auto At = [&](float s) { return Start + Out * (Length * 0.1f * FMath::Sin(s * PI)) + Drift * (Length * s) - Up * (Length * s); };
+	TArray<FVector> P;
+	TArray<float> R;
+	TArray<FColor> C;
+	for (int32 k = 0; k <= 4; ++k)
+	{
+		const float s = k / 4.f;
+		P.Add(At(s));
+		R.Add(FMath::Lerp(0.9f, 0.3f, s));
+		C.Add(MakeColor(LerpColor(Bark, Light.Tint, 0.5f), 0.55f + 0.4f * s));
+	}
+	AddTube(Wood, P, R, C, 4);
+	const int32 N = FMath::Max(6, int32(Length / 5.5f));
+	FLeafLight Here = Light;
+	for (int32 i = 1; i <= N; ++i)
+	{
+		const float s = float(i) / N;
+		const FVector Q = At(s);
+		const FVector Along = (-Up * 0.75f + Horizontal(i * 2.39996f + Rng.Range(-0.4f, 0.4f)) * 0.55f).GetSafeNormal();
+		const FVector Shade = ((Q - Light.ShadeCenter).GetSafeNormal() * 0.7 + Up * 0.5).GetSafeNormal();
+		Here.Sway = 0.6f + 0.4f * s;
+		FColor C0, C1;
+		Here.Colors(Rng, C0, C1);
+		const float Len = LeafLength * Rng.Range(0.8f, 1.2f);
+		AddLeafBlade(Leaves, ELeafShape::Lanceolate, Q, Along, RotateAround(AnyPerpendicular(Along), Along, Rng.Range(0.f, 2.f * PI)), Len, Len * 0.2f,
+			Rng.Range(0.05f, 0.2f), Rng.Range(0.1f, 0.25f), 0.06f, Shade, C0, C1, C0);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Branching (broadleaf trees and branch coral)
 // ---------------------------------------------------------------------------------------------------------
 
@@ -630,40 +1203,6 @@ void GrowTreeBranch(FTreeContext& Ctx, const FVector& Start, const FVector& Dire
 	}
 }
 
-/** Pine branch: a drooping fern-like frond with jagged (needle tuft) edges. */
-void AddPineFrond(FSection& S, FProcRandom& Rng, const FVector& Root, const FVector& Out, float Length, float Width, float Droop,
-	const FLinearColor& Inner, const FLinearColor& Outer, float Sway, float Lift)
-{
-	const FVector Side = FVector::CrossProduct(Up, Out).GetSafeNormal();
-	const int32 Stations = 8;
-	int32 PrevC = -1;
-	int32 PrevL = -1;
-	int32 PrevR = -1;
-	for (int32 k = 0; k <= Stations; ++k)
-	{
-		const float s = float(k) / Stations;
-		const FVector Q = Root + Out * Length * s + Up * (Length * (0.1f * s - Droop * s * s) + Lift);
-		const float Envelope = FMath::Sin(FMath::Min(s * 1.25f + 0.08f, 1.f) * PI * 0.5f) * (1.f - 0.85f * FMath::Pow(s, 1.5f));
-		const float W = Width * Envelope * (k % 2 == 0 ? 1.f : 0.6f) * Rng.Range(0.85f, 1.1f);
-		const FVector Shade = (Up * 0.75f + Out * 0.45f).GetSafeNormal();
-		const FColor CenterCol = MakeColor(LerpColor(Inner, Outer, s * 0.6f), Sway * s);
-		const FColor EdgeCol = MakeColor(LerpColor(Inner, Outer, 0.3f + s * 0.7f), Sway * s);
-		const int32 C = S.AddVertex(Q + Up * W * 0.12f, Shade, FVector2D(0.5, s), CenterCol);
-		const int32 L = S.AddVertex(Q - Side * W * 0.5f - Up * W * 0.18f, (Shade - Side * 0.35f).GetSafeNormal(), FVector2D(0.0, s), EdgeCol);
-		const int32 R = S.AddVertex(Q + Side * W * 0.5f - Up * W * 0.18f, (Shade + Side * 0.35f).GetSafeNormal(), FVector2D(1.0, s), EdgeCol);
-		if (PrevC >= 0)
-		{
-			AddTriBoth(S, PrevC, PrevL, C);
-			AddTriBoth(S, PrevL, L, C);
-			AddTriBoth(S, PrevC, C, PrevR);
-			AddTriBoth(S, PrevR, C, R);
-		}
-		PrevC = C;
-		PrevL = L;
-		PrevR = R;
-	}
-}
-
 void AddCoralBranch(FSection& S, FProcRandom& Rng, const FVector& Start, const FVector& Direction, float Length, float Radius,
 	int32 Depth, int32 MaxDepth, const FLinearColor& Base, const FLinearColor& Tip)
 {
@@ -759,90 +1298,6 @@ FProcModel ProcPlants::BroadleafTree(uint32 Seed)
 	return M;
 }
 
-FProcModel ProcPlants::PineTree(uint32 Seed, bool bSnowy)
-{
-	FProcModel M;
-	M.Sections.SetNum(2);
-	FSection& Bark = M.Sections[0];
-	FSection& Needles = M.Sections[1];
-	FProcRandom Rng(Seed * 2654435761u + 97u + (bSnowy ? 1013u : 0u));
-	const float H = Rng.Range(1100.f, 1900.f);
-	const float TrunkRadius = H * Rng.Range(0.015f, 0.019f);
-	const float MaxCrown = H * Rng.Range(0.19f, 0.24f);
-	const float CrownBase = H * Rng.Range(0.10f, 0.2f);
-	const FLinearColor BarkCol = Vary(FLinearColor(0.085f, 0.055f, 0.04f), Rng, 0.15f, 0.05f);
-	const FLinearColor Inner = Vary(FLinearColor(0.036f, 0.075f, 0.034f), Rng, 0.12f, 0.06f);
-	const FLinearColor Outer = Vary(FLinearColor(0.080f, 0.155f, 0.050f), Rng, 0.12f, 0.08f);
-	const FLinearColor Snow(0.80f, 0.84f, 0.90f);
-
-	// Trunk
-	{
-		TArray<FVector> P;
-		TArray<float> R;
-		TArray<FColor> C;
-		const FVector Wobble(Rng.Range(-1.f, 1.f), Rng.Range(-1.f, 1.f), 0.f);
-		const int32 Rings = 10;
-		P.Add(FVector(0, 0, -60));
-		R.Add(TrunkRadius * 1.6f);
-		C.Add(MakeColor(BarkCol * 0.8f, 0.f));
-		for (int32 i = 0; i <= Rings; ++i)
-		{
-			const float t = float(i) / Rings;
-			P.Add(FVector(0, 0, FMath::Lerp(20.f, H, t)) + Wobble * FMath::Sin(t * 3.f) * 12.f);
-			R.Add(TrunkRadius * FMath::Lerp(i == 0 ? 1.25f : 1.f, 0.08f, t));
-			C.Add(MakeColor(BarkCol * Rng.Range(0.9f, 1.1f), t * 0.3f));
-		}
-		AddTube(Bark, P, R, C, 9);
-	}
-
-	// A dark inner cone fills the gaps between the fronds.
-	{
-		TArray<FVector> P = { FVector(0, 0, CrownBase - 30.f), FVector(0, 0, FMath::Lerp(CrownBase, H, 0.5f)), FVector(0, 0, H * 0.98f) };
-		TArray<float> R = { MaxCrown * 0.45f, MaxCrown * 0.25f, 6.f };
-		const FColor Dark = MakeColor(Inner * 0.7f, 0.1f);
-		TArray<FColor> C = { Dark, Dark, Dark };
-		AddTube(Needles, P, R, C, 10);
-	}
-
-	// Dense whorls of branches all the way up (close up, the dark inner cone should barely show between them).
-	const int32 Tiers = Rng.RangeInt(16, 21);
-	for (int32 i = 0; i < Tiers; ++i)
-	{
-		const float t = FMath::Clamp((i + Rng.Range(-0.2f, 0.2f)) / Tiers, 0.f, 0.97f);
-		const float Z = FMath::Lerp(CrownBase, H * 0.97f, t);
-		const float TierRadius = MaxCrown * FMath::Pow(1.f - t, 0.95f) * Rng.Range(0.85f, 1.1f) + 40.f;
-		const int32 Fronds = FMath::Max(6, int32(FMath::Lerp(14.f, 6.f, t)));
-		const float Yaw0 = Rng.Range(0.f, 2.f * PI);
-		for (int32 f = 0; f < Fronds; ++f)
-		{
-			const float Yaw = Yaw0 + 2.f * PI * (f + Rng.Range(-0.25f, 0.25f)) / Fronds;
-			const FVector Out = Horizontal(Yaw);
-			const float Len = TierRadius * Rng.Range(0.85f, 1.1f);
-			const float Droop = Rng.Range(0.15f, 0.32f);
-			const float Width = Len * 0.5f + 30.f;
-			const float Sway = 0.25f + 0.35f * t;
-			AddPineFrond(Needles, Rng, FVector(0, 0, Z), Out, Len, Width, Droop, Inner, Outer, Sway, 0.f);
-			if (bSnowy)
-			{
-				// Snow lies on top of the branch: a narrower, paler copy just above it. From below the green frond hides it.
-				AddPineFrond(Needles, Rng, FVector(0, 0, Z) + Out * Len * 0.04f, Out, Len * 0.85f, Width * 0.72f, Droop, Snow * 0.9f, Snow, Sway, 6.f + Len * 0.015f);
-			}
-		}
-	}
-	if (bSnowy)
-	{
-		AddBlob(Needles, FVector(0, 0, H * 0.985f), FVector(14.f, 14.f, 22.f), 1, MakeColor(Snow, 0.4f));
-	}
-
-	FProcModel::FCapsule Trunk;
-	Trunk.Center = FVector(0, 0, H * 0.35f);
-	Trunk.Rotation = FRotator::ZeroRotator;
-	Trunk.Radius = TrunkRadius * 1.1f;
-	Trunk.Length = H * 0.65f;
-	M.Capsules.Add(Trunk);
-	return M;
-}
-
 namespace
 {
 /** Coconut palm, or (bDate) a straight date palm with a dense crown of stiff blue-green fronds and a skirt of dead ones. */
@@ -853,7 +1308,7 @@ FProcModel PalmImpl(uint32 Seed, bool bDate)
 	FSection& Bark = M.Sections[0];
 	FSection& Fronds = M.Sections[1];
 	FProcRandom Rng(Seed * 1597334677u + (bDate ? 991u : 3u));
-	const float H = bDate ? Rng.Range(800.f, 1400.f) : Rng.Range(650.f, 1100.f);
+	const float H = bDate ? Rng.Range(700.f, 1150.f) : Rng.Range(560.f, 920.f);
 	const FVector BendDir = Horizontal(Rng.Range(0.f, 2.f * PI));
 	const float Bend = H * (bDate ? Rng.Range(0.f, 0.04f) : Rng.Range(0.08f, 0.24f));
 	const FVector P0(0, 0, -50);
@@ -864,7 +1319,7 @@ FProcModel PalmImpl(uint32 Seed, bool bDate)
 	// Ringed trunk
 	{
 		const int32 Rings = FMath::Max(12, int32(H / 22.f));
-		const float R0 = bDate ? Rng.Range(26.f, 32.f) : Rng.Range(19.f, 25.f);
+		const float R0 = bDate ? Rng.Range(30.f, 37.f) : Rng.Range(22.f, 29.f);
 		const float R1 = R0 * (bDate ? 0.85f : 0.7f);
 		const FLinearColor Light = Vary(bDate ? FLinearColor(0.20f, 0.15f, 0.09f) : FLinearColor(0.17f, 0.13f, 0.085f), Rng, 0.1f, 0.04f);
 		const FLinearColor Dark = Light * (bDate ? 0.5f : 0.65f);
@@ -951,7 +1406,7 @@ FProcModel PalmImpl(uint32 Seed, bool bDate)
 			R.Add(FMath::Lerp(3.5f, 0.8f, s));
 			C.Add(MakeColor(LerpColor(Base * 0.8f, TipCol, s), 0.35f + 0.65f * s));
 		}
-		AddTube(Fronds, P, R, C, 4);
+		AddTube(Fronds, P, R, C, 6);
 
 		const float LeafMax = bDate ? Rng.Range(55.f, 80.f) : Rng.Range(80.f, 115.f);
 		const int32 Leaflets = bDate ? 32 : 26;
@@ -972,14 +1427,11 @@ FProcModel PalmImpl(uint32 Seed, bool bDate)
 				const float Sway = 0.4f + 0.6f * s;
 				const FColor BaseC = MakeColor(LerpColor(Base, TipCol, s * 0.5f), Sway);
 				const FColor TipC = MakeColor(LerpColor(Base, TipCol, 0.4f + s * 0.6f), FMath::Min(1.f, Sway + 0.1f));
-				const int32 B0 = Fronds.AddVertex(Q - T * W * 0.5f, Shade, FVector2D(0, 0), BaseC);
-				const int32 B1 = Fronds.AddVertex(Q + T * W * 0.5f, Shade, FVector2D(1, 0), BaseC);
-				const int32 M0 = Fronds.AddVertex(Q + Dir * Len * 0.5f - T * W * 0.45f, Shade, FVector2D(0, 0.5), BaseC);
-				const int32 M1 = Fronds.AddVertex(Q + Dir * Len * 0.5f + T * W * 0.45f, Shade, FVector2D(1, 0.5), BaseC);
-				const int32 Tp = Fronds.AddVertex(TipP, Shade, FVector2D(0.5, 1), TipC);
-				AddTriBoth(Fronds, B0, B1, M1);
-				AddTriBoth(Fronds, B0, M1, M0);
-				AddTriBoth(Fronds, M0, M1, Tp);
+				// A leaflet folded up along its middle into a shallow V, drooping towards its tip.
+				const FVector Along = (TipP - Q).GetSafeNormal();
+				FVector Face = (FaceUp - Along * FVector::DotProduct(FaceUp, Along)).GetSafeNormal();
+				Face = Face.IsNearlyZero() ? AnyPerpendicular(Along) : Face;
+				AddLeafBlade(Fronds, ELeafShape::Lanceolate, Q, Along, Face, float(FVector::Dist(Q, TipP)), W, 0.1f, -0.28f, 0.f, Shade, BaseC, TipC, BaseC);
 			}
 		}
 	}
@@ -998,33 +1450,47 @@ FProcModel ProcPlants::PalmTree(uint32 Seed)
 
 FProcModel ProcPlants::Bush(uint32 Seed)
 {
-	// Three kinds of bush: round-tipped, oval and toothed leaves.
-	static const ELeafShape BushLeaves[] = { ELeafShape::Obovate, ELeafShape::Oval, ELeafShape::Serrated };
-	FLeafShapeScope LeafShape(BushLeaves[Seed % 3u]);
+	// Three kinds of bush: heart-shaped, oval and toothed leaves.
+	static const ELeafShape BushLeaves[] = { ELeafShape::Deltoid, ELeafShape::Oval, ELeafShape::Serrated };
+	const ELeafShape Shape = BushLeaves[Seed % 3u];
 	FProcModel M;
 	M.Sections.SetNum(1);
 	FSection& S = M.Sections[0];
 	FProcRandom Rng(Seed * 3266489917u + 11u);
-	const float Size = Rng.Range(70.f, 150.f);
+	const float Size = Rng.Range(80.f, 150.f);
 	const float H = Size * Rng.Range(0.75f, 1.1f);
 	static const FLinearColor Tones[] = {
 		FLinearColor(0.055f, 0.12f, 0.025f), FLinearColor(0.04f, 0.085f, 0.03f), FLinearColor(0.09f, 0.13f, 0.03f) };
 	const FLinearColor LeafCol = Vary(Tones[Rng.RangeInt(0, 2)], Rng, 0.12f, 0.08f);
 	const FLinearColor StemCol(0.07f, 0.05f, 0.03f);
-	const FVector ShadeCenter(0, 0, H * 0.3f);
+	const float LeafLen = Rng.Range(9.f, 12.f);
 
-	const int32 Blobs = Rng.RangeInt(3, 6);
-	for (int32 b = 0; b < Blobs; ++b)
+	// Stems fanning out from the ground, with leafy twigs all up them.
+	const int32 Stems = Rng.RangeInt(11, 15);
+	for (int32 b = 0; b < Stems; ++b)
 	{
-		const FVector Center = RandomDisk(Rng, Size * 0.45f) + Up * H * Rng.Range(0.35f, 0.65f);
-		const float Radius = Size * Rng.Range(0.42f, 0.6f);
-		// A stem from the ground up into the blob.
-		TArray<FVector> P = { RandomDisk(Rng, 8.f) - Up * 10.f, FMath::Lerp(FVector(0, 0, 0), Center, 0.5f) + RandomDisk(Rng, 6.f), Center };
-		TArray<float> R = { 2.5f, 1.8f, 1.0f };
-		TArray<FColor> C = { MakeColor(StemCol, 0.f), MakeColor(StemCol, 0.2f), MakeColor(StemCol, 0.35f) };
+		const float Steep = float(b) / Stems; // the first ones lean right out, the last go straight up
+		const FVector Out = Horizontal(b * 2.39996f + Rng.Range(-0.4f, 0.4f));
+		const FVector Dir = (Out * FMath::Lerp(1.f, 0.15f, Steep) + Up * FMath::Lerp(0.55f, 1.f, Steep)).GetSafeNormal();
+		const FVector From = RandomDisk(Rng, 8.f) - Up * 10.f;
+		const FVector To = From + Dir * FMath::Min(Size * Rng.Range(0.75f, 1.05f), (H + 10.f) / float(FMath::Max(Dir.Z, 0.3)));
+		const FVector Mid = FMath::Lerp(From, To, 0.5) + RandomDisk(Rng, 5.f) + Up * 4.f;
+		const TArray<FVector> P = { From, Mid, To };
+		const TArray<float> R = { 2.2f, 1.5f, 0.7f };
+		const TArray<FColor> C = { MakeColor(StemCol, 0.f), MakeColor(StemCol, 0.2f), MakeColor(StemCol, 0.35f) };
 		AddTube(S, P, R, C, 4);
-		const int32 Count = FMath::Clamp(int32(70.f * FMath::Square(Radius / 70.f)), 30, 110);
-		AddLeafCluster(S, Rng, Center, Radius, Count, Rng.Range(22.f, 32.f), LeafCol, ShadeCenter, Size * 0.8f, 0.45f, 4.f);
+		FLeafLight Light;
+		Light.ShadeCenter = FVector(0, 0, H * 0.25f);
+		for (int32 k = 0; k < 10; ++k)
+		{
+			const float t = FMath::Lerp(0.25f, 1.f, k / 9.f);
+			const FVector A = t < 0.5f ? FMath::Lerp(From, Mid, double(t * 2.f)) : FMath::Lerp(Mid, To, double(t * 2.f - 1.f));
+			const FVector D = (RandomUnit(Rng) * 0.85f + Out * 0.4f + Up * 0.35f).GetSafeNormal();
+			Light.Tint = Vary(LeafCol, Rng, 0.12f, 0.06f);
+			Light.Light = FMath::Lerp(0.55f, 1.05f, FMath::Clamp(float(A.Z / H), 0.f, 1.f));
+			Light.Sway = 0.4f;
+			AddLeafSpray(S, S, Rng, Shape, A, D, Size * Rng.Range(0.24f, 0.4f), 16, LeafLen, LeafLen * (Shape == ELeafShape::Deltoid ? 0.9f : 0.65f), 0.1f, StemCol, Light);
+		}
 	}
 	return M;
 }
@@ -1589,455 +2055,801 @@ void AddLeafClusterEx(FSection& S, FProcRandom& Rng, const FVector& Center, floa
 	}
 }
 
-/** Shape of one kind of branching tree. Lengths and sizes are fractions of the tree's height. */
+// ---------------------------------------------------------------------------------------------------------
+// Broad-leaved trees, pines and bare trees
+// ---------------------------------------------------------------------------------------------------------
+
+/** What a tree is covered in. */
+enum class ETreeFoliage : uint8
+{
+	None,    // bare twigs
+	Leaves,
+	Weeping, // leaves, and curtains of them hanging to the ground
+	Needles, // pine: bundles of needles all round the twigs
+};
+
+/** Shape of one kind of tree; every tree of the kind varies on it. Lengths are fractions of the tree's height unless they say cm. */
 struct FTreeStyle
 {
-	float TrunkRadius = 0.022f;
-	float TrunkLength = 0.72f;
-	int32 MaxDepth = 3;
-	int32 PrimaryMin = 4, PrimaryMax = 6;
-	int32 ChildMin = 2, ChildMax = 3;
-	float BranchStart = 0.5f, BranchEnd = 0.92f;
-	float SpreadMin = 42.f, SpreadMax = 62.f;
-	float SubSpreadMin = 28.f, SubSpreadMax = 50.f;
-	float PrimaryLength = 0.48f;
-	float ChildLength = 0.63f;
-	float UpBias = 0.08f;   // keeps steering branches upwards (negative: they droop)
-	float BranchUp = 0.2f;  // tilt of a new branch towards the sky
-	float Wander = 0.2f;
-	float TrunkWander = 0.06f;
-	float TipTaper = 0.25f;
-	bool bLeaves = true;
-	bool bWeeping = false;
-	int32 BarkPattern = 0;  // 0 rough, 1 birch, 2 smooth
+	float Hmin = 780.f, Hmax = 1080.f; // cm
+	float TrunkRadius = 0.036f;
+	float TrunkTop = 0.84f;   // how far up the trunk carries on through the crown
+	float TrunkTaper = 0.85f; // below 1 the trunk gives its wood away to the limbs early on
+	float TrunkEnd = 0.14f;   // how thick it still is where it divides into the topmost limbs
+	float Lean = 0.07f;
+	float Wander = 0.02f;
+	float Fork = 0.15f;       // how many of them have a trunk that divides in two
+	float CrownBase = 0.3f, CrownRadius = 0.44f;
+	float CrownMax = 0.42f;   // how far up the crown it is widest
+	float Round = 0.6f;       // small = flat-topped and full, large = pointed
+	int32 LimbMin = 6, LimbMax = 8;
+	float LimbStart = 0.28f, LimbEnd = 0.64f;
+	float ElevLow = 22.f, ElevHigh = 60.f; // how steeply the lowest and the highest limbs rise (degrees)
+	int32 SecMin = 4, SecMax = 6;
+	ETreeFoliage Foliage = ETreeFoliage::Leaves;
+	int32 Tufts = 90;         // clumps of leafy twigs, spread evenly through the crown
+	float TuftR = 58.f;       // cm
+	float Squash = 0.85f;     // how round a tuft is (small = flat)
+	int32 Sprays = 6, SprayLeaves = 24;
+	float LeafLen = 18.f;     // cm
+	float LeafAspect = 0.62f;
+	float Hang = 0.12f;
+	int32 BarkPattern = 0;    // 0 plain, 1 birch, 2 pine (orange further up)
 	FLinearColor Bark = FLinearColor(0.10f, 0.08f, 0.06f);
-	float LeafSize = 0.05f;
-	int32 LeavesPerCluster = 30;
-	float ClusterRadius = 0.085f;
-	float ClusterSquash = 0.8f;
-	float CrownZ = 0.66f;
-	float CrownR = 0.36f;
-	float BrokenTips = 0.f;
 };
 
-struct FStyledTree
+/** A trunk, limb or twig: the points down its middle and how thick it is there. */
+struct FWood
 {
-	const FTreeStyle* St = nullptr;
-	FSection* Bark = nullptr;
-	FSection* Leaves = nullptr;
-	FProcRandom* Rng = nullptr;
-	float Height = 1000.f;
-	FVector CrownCenter;
-	float CrownRadius = 300.f;
-	FLinearColor BarkColor;
-	FLinearColor LeafColor;
-};
-
-FColor BarkRingColor(const FStyledTree& T, float Along, int32 Depth, float Sway)
-{
-	FProcRandom& Rng = *T.Rng;
-	FLinearColor C = T.BarkColor * Rng.Range(0.88f, 1.12f);
-	if (T.St->BarkPattern == 1)
-	{
-		// Birch: chalk white with dark bands, dark and furrowed at the foot, reddish twigs.
-		C = Rng.Unit() < 0.26f ? FLinearColor(0.07f, 0.065f, 0.06f) : FLinearColor(0.70f, 0.68f, 0.63f) * Rng.Range(0.9f, 1.05f);
-		if (Depth == 0 && Along < 0.14f)
-		{
-			C = LerpColor(FLinearColor(0.10f, 0.09f, 0.08f), C, Along / 0.14f);
-		}
-		if (Depth >= 2)
-		{
-			C = LerpColor(C, FLinearColor(0.20f, 0.13f, 0.10f), 0.7f);
-		}
-	}
-	return MakeColor(C, Sway);
-}
-
-/** Hanging willow curtain: narrow leaves along a twig that falls from Start towards the ground. */
-void AddWillowStrand(FSection& S, FProcRandom& Rng, const FVector& Start, float Length, const FLinearColor& Col)
-{
-	const FVector Drift = Horizontal(Rng.Range(0.f, 2.f * PI)) * Rng.Range(0.05f, 0.18f);
-	const FVector Out = Horizontal(Rng.Range(0.f, 2.f * PI));
-	const int32 N = FMath::Max(6, int32(Length / 13.f));
-	const FLinearColor Tint = Vary(Col, Rng, 0.1f, 0.06f);
-	for (int32 k = 1; k <= N; ++k)
-	{
-		const float s = float(k) / N;
-		const FVector P = Start + Out * Length * 0.12f * FMath::Sin(s * PI) + Drift * Length * s - Up * Length * s;
-		const FVector Along = (-Up * 0.85f + RandomUnit(Rng) * 0.45f).GetSafeNormal();
-		const FVector Face = AnyPerpendicular(Along);
-		const FVector Shade = (Out * 0.6f + Up * 0.5f).GetSafeNormal();
-		const float Len = Rng.Range(9.f, 14.f);
-		const FLinearColor C = Tint * Rng.Range(0.8f, 1.15f) * FMath::Lerp(1.f, 0.8f, s);
-		AddLeaf(S, P, Along, Face, Len, Len * 0.28f, Shade, MakeColor(C, 0.6f + 0.4f * s), MakeColor(C * 1.2f, 1.f));
-	}
-}
-
-void GrowStyled(FStyledTree& T, const FVector& Start, const FVector& Direction, float Length, float Radius, int32 Depth)
-{
-	const FTreeStyle& St = *T.St;
-	FProcRandom& Rng = *T.Rng;
-	const int32 Segs = Depth == 0 ? (St.BarkPattern == 1 ? 14 : 8) : (Depth == 1 ? 5 : 3);
 	TArray<FVector> P;
 	TArray<float> R;
-	TArray<FColor> C;
-	FVector Pos = Start;
-	FVector D = Direction.GetSafeNormal();
-	if (Depth == 0)
-	{
-		P.Add(Pos - Up * 60.f);
-		R.Add(Radius * 1.75f);
-		C.Add(BarkRingColor(T, 0.f, 0, 0.f));
-		P.Add(Pos + Up * 25.f);
-		R.Add(Radius * 1.3f);
-		C.Add(BarkRingColor(T, 0.f, 0, 0.f));
-		Pos += Up * 80.f;
-	}
-	for (int32 i = 0; i <= Segs; ++i)
-	{
-		const float t = float(i) / Segs;
-		P.Add(Pos);
-		R.Add(Radius * FMath::Lerp(1.f, Depth == St.MaxDepth ? St.TipTaper : 0.6f, t));
-		const float Sway = FMath::Clamp(Depth * 0.14f + t * 0.12f, 0.f, 0.6f);
-		C.Add(BarkRingColor(T, t, Depth, Sway));
-		D = (D + RandomUnit(Rng) * (Depth == 0 ? St.TrunkWander : St.Wander) + Up * (Depth == 0 ? 0.04f : St.UpBias)).GetSafeNormal();
-		Pos += D * Length / Segs;
-	}
-	AddTube(*T.Bark, P, R, C, Depth == 0 ? 10 : FMath::Max(4, 8 - Depth * 2));
 
-	const int32 First = Depth == 0 ? 2 : 0;
-	const int32 Last = P.Num() - 1;
-	const FVector Tip = P[Last];
-	if (Depth < St.MaxDepth)
+	FVector At(float t, FVector& Dir, float& Radius) const
 	{
-		const int32 NumChildren = Depth == 0 ? Rng.RangeInt(St.PrimaryMin, St.PrimaryMax) : Rng.RangeInt(St.ChildMin, St.ChildMax);
-		const float Angle0 = Rng.Range(0.f, 2.f * PI);
-		for (int32 k = 0; k < NumChildren; ++k)
+		const float F = FMath::Clamp(t, 0.f, 1.f) * (P.Num() - 1);
+		const int32 i = FMath::Min(int32(F), P.Num() - 2);
+		Dir = (P[i + 1] - P[i]).GetSafeNormal();
+		Radius = FMath::Lerp(R[i], R[i + 1], F - i);
+		return FMath::Lerp(P[i], P[i + 1], double(F - i));
+	}
+	/** How far along a trunk reaches this height. */
+	float HeightToT(float Z) const
+	{
+		int32 i = 0;
+		while (i + 2 < P.Num() && P[i + 1].Z < Z)
 		{
-			const float t = Depth == 0 ? FMath::Lerp(St.BranchStart, St.BranchEnd, (k + Rng.Unit()) / NumChildren) : Rng.Range(0.35f, 0.95f);
-			const float F = First + t * (Last - First);
-			const int32 Seg = FMath::Min(int32(F), Last - 1);
-			const FVector At = FMath::Lerp(P[Seg], P[Seg + 1], F - Seg);
-			const FVector ParentDir = (P[Seg + 1] - P[Seg]).GetSafeNormal();
-			const float Spread = FMath::DegreesToRadians(Depth == 0 ? Rng.Range(St.SpreadMin, St.SpreadMax) : Rng.Range(St.SubSpreadMin, St.SubSpreadMax));
-			const FVector Axis = RotateAround(AnyPerpendicular(ParentDir), ParentDir, Angle0 + k * 2.39996f);
-			const FVector ChildDir = (RotateAround(ParentDir, Axis, Spread) + Up * St.BranchUp).GetSafeNormal();
-			float ChildLength = Depth == 0
-				? Length * St.PrimaryLength * Rng.Range(0.85f, 1.15f) * (1.1f - 0.3f * t)
-				: Length * St.ChildLength * Rng.Range(0.85f, 1.12f) * (1.15f - 0.35f * t);
-			if (St.BrokenTips > 0.f && Rng.Unit() < St.BrokenTips)
-			{
-				ChildLength *= 0.4f; // snapped off
-			}
-			GrowStyled(T, At, ChildDir, ChildLength, R[Seg] * Rng.Range(0.5f, 0.66f), Depth + 1);
+			++i;
 		}
+		return (i + FMath::Clamp(float((Z - P[i].Z) / FMath::Max(P[i + 1].Z - P[i].Z, 1.0)), 0.f, 1.f)) / (P.Num() - 1);
 	}
-	if (!St.bLeaves)
+};
+
+/** A tube with its far end closed in a rounded knob, so that no limb ends in a hollow pipe. */
+void AddLimb(FSection& S, const FWood& W, const TArray<FColor>& Colors, int32 Sides)
+{
+	FWood Closed = W;
+	TArray<FColor> C = Colors;
+	const FVector Dir = (W.P.Last() - W.P[W.P.Num() - 2]).GetSafeNormal();
+	const float End = W.R.Last();
+	for (const FVector2f& Ring : { FVector2f(0.4f, 0.86f), FVector2f(0.7f, 0.55f), FVector2f(0.85f, 0.04f) })
 	{
-		return;
+		Closed.P.Add(W.P.Last() + Dir * (End * Ring.X));
+		Closed.R.Add(End * Ring.Y);
+		C.Add(Colors.Last());
 	}
-	const float ClR = St.ClusterRadius * T.Height;
-	const float LeafLen = St.LeafSize * T.Height;
-	if (Depth >= 1)
-	{
-		const float Scale = Depth == St.MaxDepth ? 1.f : 1.25f;
-		AddLeafClusterEx(*T.Leaves, Rng, Tip + D * ClR * 0.25f, ClR * Scale, int32(St.LeavesPerCluster * Scale), LeafLen, T.LeafColor, T.CrownCenter,
-			T.CrownRadius, 0.55f, St.ClusterSquash);
-		if (Depth == St.MaxDepth)
-		{
-			const FVector Mid = P[FMath::Max(1, Last / 2)];
-			AddLeafClusterEx(*T.Leaves, Rng, Mid, ClR * 0.85f, St.LeavesPerCluster * 2 / 3, LeafLen, T.LeafColor, T.CrownCenter, T.CrownRadius, 0.5f,
-				St.ClusterSquash);
-		}
-		if (St.bWeeping)
-		{
-			const int32 Strands = Depth == St.MaxDepth ? Rng.RangeInt(4, 6) : Rng.RangeInt(2, 3);
-			for (int32 s = 0; s < Strands; ++s)
-			{
-				const FVector From = FMath::Lerp(P[Last / 2], Tip, Rng.Unit()) + RandomDisk(Rng, ClR * 0.5f);
-				AddWillowStrand(*T.Leaves, Rng, From, FMath::Min(float(From.Z) - 40.f, T.Height * Rng.Range(0.25f, 0.55f)), T.LeafColor);
-			}
-		}
-	}
-	else if (Depth == 0)
-	{
-		AddLeafClusterEx(*T.Leaves, Rng, Tip + Up * ClR * 0.4f, ClR * 1.6f, St.LeavesPerCluster * 2, LeafLen, T.LeafColor, T.CrownCenter, T.CrownRadius,
-			0.5f, St.ClusterSquash);
-	}
+	AddTube(S, Closed.P, Closed.R, C, Sides);
 }
 
-FProcModel StyledTree(const FTreeStyle& St, uint32 Seed, float Hmin, float Hmax, TConstArrayView<FLinearColor> Tones)
+/**
+ * Grows one tree: a trunk (or two) all the way up, limbs out of it, branches out of those, and clumps of leafy twigs
+ * spread evenly through the crown, each joined to the nearest branch. The crown's shape is different for every seed:
+ * lopsided, lumpy, wider or narrower, its trunk leaning and bending.
+ */
+struct FTreeBuilder
 {
-	FProcModel M;
-	M.Sections.SetNum(2);
-	FProcRandom Rng(Seed * 747796405u + 2891336453u);
-	FStyledTree T;
-	T.St = &St;
-	T.Bark = &M.Sections[0];
-	T.Leaves = &M.Sections[1];
-	T.Rng = &Rng;
-	T.Height = Rng.Range(Hmin, Hmax);
-	T.BarkColor = Vary(St.Bark, Rng, 0.15f, 0.05f);
-	T.LeafColor = Tones.Num() > 0 ? Vary(Tones[Rng.RangeInt(0, Tones.Num() - 1)], Rng, 0.1f, 0.06f) : FLinearColor::Black;
-	T.CrownCenter = FVector(0, 0, T.Height * St.CrownZ);
-	T.CrownRadius = T.Height * St.CrownR;
-	const float TrunkRadius = T.Height * St.TrunkRadius * Rng.Range(0.85f, 1.15f);
-	const FVector Lean = FVector(Rng.Range(-1.f, 1.f), Rng.Range(-1.f, 1.f), 0.0) * 0.08;
-	GrowStyled(T, FVector::ZeroVector, (Up + Lean).GetSafeNormal(), T.Height * St.TrunkLength, TrunkRadius, 0);
-
-	FProcModel::FCapsule Trunk;
-	Trunk.Center = FVector(0, 0, T.Height * St.TrunkLength * 0.35f);
-	Trunk.Rotation = FRotator::ZeroRotator;
-	Trunk.Radius = TrunkRadius * 1.1f;
-	Trunk.Length = T.Height * St.TrunkLength * 0.6f;
-	M.Capsules.Add(Trunk);
-	return M;
-}
-
-/** Poplar (light green, tall) or cypress (dark green flame): leaf clusters packed into a narrow column. */
-FProcModel ColumnTree(uint32 Seed, bool bCypress)
-{
-	FProcModel M;
-	M.Sections.SetNum(2);
-	FSection& Bark = M.Sections[0];
-	FSection& Leaves = M.Sections[1];
-	FProcRandom Rng(Seed * 2246822519u + (bCypress ? 77u : 55u));
-	const float H = bCypress ? Rng.Range(900.f, 1500.f) : Rng.Range(1500.f, 2400.f);
-	const float Rmax = H * (bCypress ? Rng.Range(0.11f, 0.14f) : Rng.Range(0.09f, 0.12f));
-	const FLinearColor BarkCol = Vary(bCypress ? FLinearColor(0.13f, 0.08f, 0.05f) : FLinearColor(0.19f, 0.18f, 0.15f), Rng, 0.12f, 0.05f);
-	const FLinearColor Leaf = Vary(bCypress ? FLinearColor(0.028f, 0.058f, 0.025f) : FLinearColor(0.085f, 0.15f, 0.035f), Rng, 0.1f, 0.06f);
-	auto Envelope = [&](float t)
+	struct FNode
 	{
-		return bCypress ? Rmax * FMath::Pow(1.f - t, 0.85f) * FMath::Clamp(t / 0.12f, 0.f, 1.f)
-			: Rmax * FMath::Pow(FMath::Sin(PI * t), 0.5f) * (1.f - 0.35f * t);
+		FVector P = FVector::ZeroVector;
+		FVector D = FVector::UpVector;
+		float R = 1.f;
+	};
+
+	const FTreeStyle& St;
+	ELeafShape Shape;
+	FProcModel M;
+	FProcRandom Rng;
+	FLinearColor Bark, Leaf;
+	float H = 0.f, Trunk = 0.f, CrownR = 0.f, ZBase = 0.f, ZTop = 0.f, MaxPow = 1.f, WanderCm = 0.f;
+	FVector Lean, Lop;
+	float Ph[6];
+	TArray<FNode> Nodes;
+
+	FTreeBuilder(const FTreeStyle& InStyle, ELeafShape InShape, uint32 Seed, TConstArrayView<FLinearColor> Tones)
+		: St(InStyle), Shape(InShape), Rng(Seed * 747796405u + 2891336453u)
+	{
+		M.Sections.SetNum(2);
+		H = Rng.Range(St.Hmin, St.Hmax);
+		Trunk = H * St.TrunkRadius * Rng.Range(0.88f, 1.18f);
+		CrownR = H * St.CrownRadius * Rng.Range(0.84f, 1.18f);
+		ZBase = H * St.CrownBase * Rng.Range(0.85f, 1.15f);
+		ZTop = H;
+		MaxPow = FMath::Loge(0.5f) / FMath::Loge(FMath::Clamp(St.CrownMax * Rng.Range(0.8f, 1.25f), 0.15f, 0.75f));
+		Lean = Horizontal(Rng.Range(0.f, 2.f * PI)) * (H * St.Lean * Rng.Range(0.1f, 1.f));
+		Lop = Horizontal(Rng.Range(0.f, 2.f * PI)) * (CrownR * Rng.Range(0.f, 0.26f));
+		for (float& Phase : Ph)
+		{
+			Phase = Rng.Range(0.f, 2.f * PI);
+		}
+		WanderCm = H * St.Wander * Rng.Range(0.4f, 1.3f);
+		Bark = Vary(St.Bark, Rng, 0.16f, 0.05f);
+		Leaf = Tones.Num() > 0 ? Vary(Tones[Rng.RangeInt(0, Tones.Num() - 1)], Rng, 0.12f, 0.07f) : FLinearColor::Black;
+	}
+
+	/** How far the middle of the trunk is from straight above its foot at this height. */
+	FVector Axis(float Z) const
+	{
+		const float t = FMath::Clamp((Z - 80.f) / (H - 80.f), 0.f, 1.f);
+		return Lean * (t * t) + Horizontal(Ph[2]) * ((FMath::Sin(t * 4.3f + Ph[3]) - FMath::Sin(Ph[3])) * WanderCm) +
+			Horizontal(Ph[2] + 1.6f) * ((FMath::Sin(t * 6.1f + Ph[4]) - FMath::Sin(Ph[4])) * WanderCm * 0.6f);
+	}
+	FVector CrownAxis(float Z) const
+	{
+		return Axis(Z) + Lop * FMath::Clamp((Z - ZBase) / (ZTop - ZBase), 0.f, 1.f);
+	}
+	/** How far out the crown reaches at this height, on this side. */
+	float Reach(float Z, float Az) const
+	{
+		const float u = FMath::Clamp((Z - ZBase) / (ZTop - ZBase), 0.f, 1.f);
+		const float s = FMath::Pow(FMath::Max(FMath::Sin(PI * FMath::Pow(u, MaxPow)), 0.f), St.Round);
+		return CrownR * s * (1.f + 0.14f * FMath::Sin(2.f * Az + Ph[0] + u * 2.5f) + 0.09f * FMath::Sin(3.f * Az + Ph[1] - u * 4.f));
+	}
+	FColor WoodColor(float Z, int32 Depth, float Sway)
+	{
+		FLinearColor C = Bark * Rng.Range(0.88f, 1.12f);
+		if (St.BarkPattern == 1)
+		{
+			// Birch: chalk white with dark bands, dark and furrowed at the foot, reddish twigs.
+			C = Rng.Unit() < 0.26f ? FLinearColor(0.07f, 0.065f, 0.06f) : FLinearColor(0.70f, 0.68f, 0.63f) * Rng.Range(0.9f, 1.05f);
+			C = LerpColor(FLinearColor(0.10f, 0.09f, 0.08f), C, FMath::Clamp((Z - 70.f) / 130.f, 0.f, 1.f));
+			C = Depth >= 2 ? LerpColor(C, FLinearColor(0.20f, 0.13f, 0.10f), 0.7f) : C;
+		}
+		else if (St.BarkPattern == 2)
+		{
+			C = LerpColor(C, FLinearColor(0.30f, 0.14f, 0.07f) * Rng.Range(0.88f, 1.12f), FMath::SmoothStep(0.35f, 0.65f, Z / H));
+		}
+		return MakeColor(C, Sway);
+	}
+
+	/** Grows a limb or twig from A (inside the wood it comes out of), setting off along Lead, to To. */
+	FWood Grow(const FVector& A, const FVector& Lead, const FVector& To, float R0, float EndFrac, int32 Rings, int32 Sides, int32 Depth, float Wobble, float NodesFrom)
+	{
+		FWood W;
+		TArray<FColor> C;
+		const double L = FVector::Dist(A, To);
+		const FVector B = A + Lead * (L * 0.45);
+		const FVector N1 = AnyPerpendicular((To - A).GetSafeNormal());
+		const FVector N2 = FVector::CrossProduct((To - A).GetSafeNormal(), N1);
+		const float P1 = Rng.Range(0.f, 2.f * PI), P2 = Rng.Range(0.f, 2.f * PI);
+		for (int32 k = 0; k <= Rings; ++k)
+		{
+			const float t = float(k) / Rings;
+			const double Off = Wobble * L * FMath::Sin(PI * t);
+			const FVector Q = A * ((1 - t) * (1 - t)) + B * (2 * (1 - t) * t) + To * (t * t) + N1 * (Off * FMath::Sin(t * 6.f + P1)) + N2 * (Off * FMath::Sin(t * 5.f + P2));
+			const float Collar = FMath::Max(0.f, 1.f - t / 0.2f); // it swells where it joins the wood it grows from
+			W.P.Add(Q);
+			W.R.Add(R0 * FMath::Lerp(1.f, EndFrac, FMath::Pow(t, 0.85f)) * (1.f + 0.4f * Collar * Collar));
+			C.Add(WoodColor(float(Q.Z), Depth, FMath::Clamp(Depth * 0.14f + t * 0.12f, 0.f, 0.6f)));
+		}
+		AddLimb(M.Sections[0], W, C, Sides);
+		for (float t = NodesFrom; t <= 1.001f; t += 0.1f)
+		{
+			FNode N;
+			N.P = W.At(t, N.D, N.R);
+			Nodes.Add(N);
+		}
+		return W;
+	}
+
+	void AddCapsule(const FVector& A, const FVector& B, float Radius)
+	{
+		FProcModel::FCapsule Cap;
+		Cap.Center = CapsuleAlong(A, B, Cap.Rotation, Cap.Length);
+		Cap.Radius = Radius;
+		M.Capsules.Add(Cap);
+	}
+
+	/** The trunk: straight up to 80 cm (its roots), then leaning and bending up through the crown; or two of them, parting at ZFork. */
+	void GrowTrunk(bool bFork, float ZFork, TArray<FWood>& Stems)
+	{
+		const FVector ForkDir = Horizontal(Rng.Range(0.f, 2.f * PI));
+		const float TanA = bFork ? Rng.Range(0.12f, 0.24f) : 0.f;
+		const float TanB = Rng.Range(0.2f, 0.38f);
+		const float TopZ = 80.f + (H * St.TrunkTop - 80.f) * Rng.Range(0.94f, 1.04f);
+		Stems.SetNum(bFork ? 2 : 1);
+		{
+			FWood& W = Stems[0];
+			TArray<FColor> C;
+			W.P = { FVector(0, 0, -60), FVector(0, 0, 25), FVector(0, 0, 80) };
+			W.R = { Trunk * 1.75f, Trunk * 1.3f, Trunk };
+			C.Add(WoodColor(0.f, 0, 0.f));
+			C.Add(WoodColor(25.f, 0, 0.f));
+			C.Add(WoodColor(80.f, 0, 0.f));
+			const int32 Rings = St.BarkPattern == 1 ? 18 : 12;
+			for (int32 k = 1; k <= Rings; ++k)
+			{
+				const float t = float(k) / Rings;
+				const float Z = FMath::Lerp(80.f, TopZ, t);
+				W.P.Add(Axis(Z) + Up * Z + ForkDir * (FMath::Max(0.f, Z - ZFork) * TanA));
+				const float Taper = FMath::Lerp(1.f, St.TrunkEnd, FMath::Pow(t, St.TrunkTaper));
+				W.R.Add(FMath::Max(Trunk * Taper * (bFork && Z > ZFork ? 0.86f : 1.f), FMath::Min(2.2f, Trunk * 0.5f)));
+				C.Add(WoodColor(Z, 0, t * 0.14f));
+			}
+			AddLimb(M.Sections[0], W, C, 14);
+			AddTreeRoots(M.Sections[0], Rng, W.P, W.R, St.BarkPattern == 1 ? FLinearColor(0.10f, 0.09f, 0.08f) : Bark);
+		}
+		if (bFork)
+		{
+			FWood& W = Stems[1];
+			TArray<FColor> C;
+			FVector D;
+			float R0 = 0.f;
+			Stems[0].At(Stems[0].HeightToT(ZFork), D, R0);
+			const float Top2 = ZFork + (TopZ - ZFork) * Rng.Range(0.85f, 1.f);
+			const int32 Rings = 9;
+			for (int32 k = 0; k <= Rings; ++k)
+			{
+				const float t = float(k) / Rings;
+				const float Z = FMath::Lerp(ZFork - FMath::Min(45.f, ZFork * 0.3f), Top2, t);
+				W.P.Add(Axis(Z) + Up * Z - ForkDir * (FMath::Max(0.f, Z - ZFork) * TanB * (1.f - 0.25f * t)));
+				W.R.Add(FMath::Max(R0 * 0.8f * FMath::Lerp(1.f, St.TrunkEnd * 1.2f, FMath::Pow(t, St.TrunkTaper)), FMath::Min(2.f, Trunk * 0.4f)));
+				C.Add(WoodColor(Z, 0, t * 0.14f));
+			}
+			AddLimb(M.Sections[0], W, C, 12);
+		}
+		for (int32 s = 0; s < Stems.Num(); ++s)
+		{
+			const FWood& W = Stems[s];
+			for (float t = 0.45f; t <= 1.001f; t += 0.08f)
+			{
+				FNode N;
+				N.P = W.At(t, N.D, N.R);
+				if (N.P.Z > ZBase)
+				{
+					Nodes.Add(N);
+				}
+			}
+			// What you bump into: the trunk to above head height, then on up into the crown.
+			FVector D;
+			float R0 = 0.f, R1 = 0.f, R2 = 0.f;
+			const FVector A = s == 0 ? FVector::ZeroVector : W.At(0.05f, D, R0);
+			const FVector B = W.At(W.HeightToT(s == 0 ? FMath::Min(260.f, H * 0.3f) : FMath::Min(ZFork + 220.f, H * 0.5f)), D, R1);
+			const FVector E = W.At(W.HeightToT(H * 0.6f), D, R2);
+			AddCapsule(A, B, s == 0 ? Trunk * 1.06f : R1 * 1.05f);
+			AddCapsule(B, E, (R1 + R2) * 0.5f);
+		}
+	}
+
+	/** The limbs out of the trunk, and the branches out of the limbs. */
+	void GrowLimbs(bool bFork, float ZFork, const TArray<FWood>& Stems)
+	{
+		const int32 LimbCount = Rng.RangeInt(St.LimbMin, St.LimbMax);
+		const float Az0 = Rng.Range(0.f, 2.f * PI);
+		const float Deep = ZTop - ZBase;
+		int32 Solid = 0;
+		for (int32 i = 0; i < LimbCount; ++i)
+		{
+			const FWood& Stem = Stems[(bFork && i % 2) ? 1 : 0];
+			const float Rel = (i + Rng.Range(0.1f, 0.9f)) / LimbCount;
+			const float Z = FMath::Max(H * FMath::Lerp(St.LimbStart, St.LimbEnd, Rel), bFork ? ZFork + 40.f : 0.f);
+			const float Az = Az0 + i * 2.39996f + Rng.Range(-0.35f, 0.35f);
+			const float Elev = FMath::DegreesToRadians(FMath::Lerp(St.ElevLow, St.ElevHigh, Rel) + Rng.Range(-9.f, 9.f));
+			FVector StemDir;
+			float StemR = 0.f;
+			const FVector A = Stem.At(Stem.HeightToT(Z), StemDir, StemR);
+			const float ToZ = FMath::Clamp(Z + 0.72f * CrownR * FMath::Tan(Elev), ZBase + Deep * 0.12f, ZBase + Deep * 0.9f);
+			const FVector To = CrownAxis(ToZ) + Horizontal(Az) * (Reach(ToZ, Az) * Rng.Range(0.6f, 0.82f)) + Up * ToZ;
+			const FVector Lead = (Horizontal(Az) * FMath::Cos(Elev) + Up * (FMath::Sin(Elev) + 0.25f)).GetSafeNormal();
+			const float Len = float(FVector::Dist(A, To));
+			const float R0 = FMath::Max(FMath::Min(StemR * 0.66f, Len * 0.032f + 3.f) * Rng.Range(0.85f, 1.1f), FMath::Min(2.5f, Trunk * 0.4f));
+			const bool bBroken = St.Foliage == ETreeFoliage::None && Rng.Unit() < 0.3f;
+			const FWood Limb = Grow(A, Lead, bBroken ? FMath::Lerp(A, To, 0.45) : To, R0, bBroken ? 0.6f : 0.22f, 10, 10, 1, 0.05f, 0.3f);
+			if (Z < 480.f && R0 > 6.f && Solid < 4)
+			{
+				// The big low limbs are solid too.
+				FVector D;
+				float R1 = 0.f;
+				AddCapsule(A, Limb.At(0.55f, D, R1), R0 * 0.85f);
+				++Solid;
+			}
+			const int32 Secondaries = bBroken ? 1 : Rng.RangeInt(St.SecMin, St.SecMax);
+			for (int32 j = 0; j < Secondaries; ++j)
+			{
+				FVector LimbDir;
+				float LimbR = 0.f;
+				const FVector A2 = Limb.At(FMath::Lerp(0.3f, 0.95f, (j + Rng.Unit()) / Secondaries), LimbDir, LimbR);
+				const FVector Off = A2 - CrownAxis(float(A2.Z));
+				const float Az2 = float(FMath::Atan2(Off.Y, Off.X)) + (j % 2 ? 1.f : -1.f) * Rng.Range(0.25f, 0.8f);
+				const float Z2 = FMath::Clamp(float(A2.Z) + Rng.Range(-0.03f, 0.17f) * H, ZBase + Deep * 0.06f, ZBase + Deep * 0.95f);
+				FVector To2 = CrownAxis(Z2) + Horizontal(Az2) * (Reach(Z2, Az2) * Rng.Range(0.7f, 0.93f)) + Up * Z2;
+				const double Far = FVector::Dist(A2, To2);
+				To2 = Far > 0.34 * H ? A2 + (To2 - A2) * (0.34 * H / Far) : To2;
+				const float R2 = FMath::Max(FMath::Min(LimbR * Rng.Range(0.5f, 0.68f), 1.5f + float(FVector::Dist(A2, To2)) * 0.022f), FMath::Min(1.4f, Trunk * 0.25f));
+				Grow(A2, (LimbDir + (To2 - A2).GetSafeNormal()).GetSafeNormal(), To2, R2, 0.3f, 6, 7, 2, 0.07f, 0.35f);
+			}
+		}
+	}
+
+	/** The top of each trunk divides into two or three last limbs, spreading up through the top of the crown. */
+	void GrowTops(const TArray<FWood>& Stems)
+	{
+		const float Deep = ZTop - ZBase;
+		for (const FWood& Stem : Stems)
+		{
+			const int32 Count = Rng.RangeInt(2, 3);
+			const float Az0 = Rng.Range(0.f, 2.f * PI);
+			for (int32 i = 0; i < Count; ++i)
+			{
+				FVector D;
+				float R = 0.f;
+				const FVector A = Stem.At(Rng.Range(0.93f, 0.98f), D, R);
+				const float Az = Az0 + 2.f * PI * (i + Rng.Range(-0.2f, 0.2f)) / Count;
+				const float ToZ = FMath::Max(ZBase + Deep * Rng.Range(0.82f, 0.96f), float(A.Z) + H * 0.06f);
+				const FVector To = CrownAxis(ToZ) + Horizontal(Az) * (Reach(FMath::Min(ToZ, ZBase + Deep * 0.85f), Az) * Rng.Range(0.4f, 0.75f)) + Up * ToZ;
+				Grow(A, (D + Horizontal(Az) * 0.55f).GetSafeNormal(), To, R * Rng.Range(0.68f, 0.8f), 0.2f, 8, 10, 1, 0.06f, 0.2f);
+			}
+		}
+	}
+
+	/** Points spread through the crown as far apart as they will go, most of them out near its edge. */
+	void SpreadClumps(const FVector& Middle, TArray<FVector>& Clumps)
+	{
+		const int32 Count = FMath::Max(8, int32(St.Tufts * Rng.Range(0.92f, 1.08f)));
+		for (int32 n = 0; n < Count; ++n)
+		{
+			FVector Best = Middle;
+			double BestD = -1.0;
+			for (int32 Try = 0; Try < 8; ++Try)
+			{
+				float u = 0.5f;
+				for (int32 k = 0; k < 12; ++k)
+				{
+					u = Rng.Range(0.03f, 0.985f);
+					if (Rng.Unit() < FMath::Pow(FMath::Max(FMath::Sin(PI * FMath::Pow(u, MaxPow)), 0.f), St.Round))
+					{
+						break;
+					}
+				}
+				const float Z = FMath::Lerp(ZBase, ZTop, u);
+				const float Az = Rng.Range(0.f, 2.f * PI);
+				const float f = Rng.Unit() < 0.32f ? Rng.Range(0.2f, 0.72f) : Rng.Range(0.76f, 0.97f);
+				const FVector P = CrownAxis(Z) + Horizontal(Az) * (Reach(Z, Az) * f) + Up * Z;
+				double Near = 1e30;
+				for (const FVector& Q : Clumps)
+				{
+					Near = FMath::Min(Near, FVector::DistSquared(P, Q));
+				}
+				if (Near > BestD)
+				{
+					BestD = Near;
+					Best = P;
+				}
+			}
+			Clumps.Add(Best);
+		}
+	}
+
+	/** The branch a clump at P hangs on: a near one, sooner from below and inside than from above or outside. */
+	const FNode* NearestBranch(const FVector& P, double RadP) const
+	{
+		const FNode* From = nullptr;
+		double BestCost = 1e30;
+		for (const FNode& N : Nodes)
+		{
+			const FVector D = P - N.P;
+			const double Dist = D.Size();
+			double Cost = Dist * (1.25 - 0.25 * FVector::DotProduct(D.GetSafeNormal(), N.D));
+			Cost *= N.P.Z > P.Z + Dist * 0.25 ? 1.5 : 1.0;
+			Cost *= (N.P - CrownAxis(float(N.P.Z))).Size2D() > RadP * 1.05 ? 1.4 : 1.0;
+			if (Cost < BestCost)
+			{
+				BestCost = Cost;
+				From = &N;
+			}
+		}
+		return From;
+	}
+
+	FProcModel Build()
+	{
+		const bool bFork = Rng.Unit() < St.Fork;
+		const float ZFork = H * Rng.Range(0.2f, 0.32f);
+		TArray<FWood> Stems;
+		GrowTrunk(bFork, ZFork, Stems);
+		GrowLimbs(bFork, ZFork, Stems);
+		GrowTops(Stems);
+
+		const float MidZ = FMath::Lerp(ZBase, ZTop, 0.42f);
+		const FVector Middle = CrownAxis(MidZ) + Up * MidZ;
+		TArray<FVector> Clumps;
+		SpreadClumps(Middle, Clumps);
+		FSection& Wood = M.Sections[0];
+		FSection& Leaves = M.Sections[1];
+		const FLinearColor TwigCol = St.BarkPattern == 1 ? FLinearColor(0.12f, 0.08f, 0.06f) : Bark * 0.9f;
+		for (const FVector& P : Clumps)
+		{
+			const FVector OffP = P - CrownAxis(float(P.Z));
+			const double RadP = OffP.Size2D();
+			const FNode* Found = NearestBranch(P, RadP);
+			if (!Found)
+			{
+				continue;
+			}
+			const FNode From = *Found;
+			const FVector Dir = (P - From.P).GetSafeNormal();
+			const float Len = float(FVector::Dist(P, From.P));
+			const float R0 = FMath::Clamp(FMath::Min(From.R * 0.75f, 1.2f + Len * 0.011f), 0.8f, 5.f);
+			const FWood Twig = Grow(From.P, (From.D * 0.5f + Dir).GetSafeNormal(), P, R0, 0.4f, 5, 6, 3, 0.08f, 2.f);
+
+			const FVector Out = ((P - Middle).GetSafeNormal() + Up * 0.1f).GetSafeNormal();
+			const float Edge = FMath::Clamp(float(RadP / FMath::Max(Reach(float(P.Z), float(FMath::Atan2(OffP.Y, OffP.X))), 1.f)), 0.f, 1.f);
+			const float High = FMath::Clamp(float((P.Z - ZBase) / (ZTop - ZBase)), 0.f, 1.f);
+			FLeafLight Light;
+			Light.Tint = Vary(Leaf, Rng, 0.12f, 0.07f);
+			Light.ShadeCenter = FVector(Middle.X, Middle.Y, FMath::Lerp(Middle.Z, double(ZBase), 0.35));
+			// Leaves deep inside the crown and low in it get less of the sky.
+			Light.Light = FMath::Lerp(0.55f, 1.05f, FMath::Max(Edge, High)) * FMath::Lerp(0.85f, 1.05f, High);
+			Light.Sway = 0.5f;
+			const int32 Sprays = St.Foliage == ETreeFoliage::None ? 3 : St.Sprays;
+			for (int32 k = 0; k < Sprays; ++k)
+			{
+				FVector TwigDir;
+				float TwigR = 0.f;
+				const FVector A = Twig.At(FMath::Lerp(0.6f, 1.f, Sprays > 1 ? float(k) / (Sprays - 1) : 1.f), TwigDir, TwigR);
+				FVector D = RandomUnit(Rng) * 0.95f + Out * 0.6f + TwigDir * 0.4f + Up * 0.1f;
+				D = FVector(D.X, D.Y, D.Z * St.Squash).GetSafeNormal();
+				const float L = St.TuftR * Rng.Range(0.75f, 1.2f);
+				if (St.Foliage == ETreeFoliage::None)
+				{
+					const FVector Tp[2] = { A, A + D * L };
+					const float Tr[2] = { 1.f, 0.35f };
+					const FColor Tc[2] = { WoodColor(float(P.Z), 3, 0.5f), WoodColor(float(P.Z), 3, 0.55f) };
+					AddTube(Wood, Tp, Tr, Tc, 3);
+				}
+				else if (St.Foliage == ETreeFoliage::Needles)
+				{
+					AddNeedleSpray(Wood, Leaves, Rng, A, (D + Up * 0.25f).GetSafeNormal(), L * 0.8f, St.SprayLeaves, St.LeafLen, TwigCol, Light);
+				}
+				else
+				{
+					AddLeafSpray(Wood, Leaves, Rng, Shape, A, D, L, St.SprayLeaves, St.LeafLen, St.LeafLen * St.LeafAspect, St.Hang, TwigCol, Light);
+				}
+			}
+			if (St.Foliage == ETreeFoliage::Weeping && Edge > 0.5f)
+			{
+				const int32 Strands = Rng.RangeInt(3, 4);
+				for (int32 k = 0; k < Strands; ++k)
+				{
+					const FVector S = P + RandomDisk(Rng, St.TuftR * 1.1f) + Out * (St.TuftR * 0.4f);
+					AddWeepingStrand(Wood, Leaves, Rng, S, FMath::Clamp(float(S.Z) - Rng.Range(70.f, 260.f), 60.f, H * 0.6f), St.LeafLen, TwigCol, Light);
+				}
+			}
+		}
+		return MoveTemp(M);
+	}
+};
+
+// ---------------------------------------------------------------------------------------------------------
+// Firs, spruces and cedars
+// ---------------------------------------------------------------------------------------------------------
+
+struct FConiferStyle
+{
+	float Hmin = 850.f, Hmax = 1300.f;   // cm
+	float TrunkRadius = 0.024f;          // these are fractions of the height
+	float CrownBase = 0.1f, CrownRadius = 0.31f;
+	float Cone = 0.85f;                  // 1 = straight-sided, less = fuller towards the top
+	bool bFlatTop = false;               // a cedar: wide flat storeys, hardly narrowing towards the top
+	float GapLow = 44.f, GapHigh = 24.f; // between the rings of branches (cm)
+	int32 RingLow = 9, RingHigh = 5;     // branches to a ring
+	float ElevLow = -10.f, ElevHigh = 50.f; // degrees
+	float Droop = 0.2f, TipUp = 0.16f;
+	float TwigShare = 0.36f;             // the longest side twigs, as a share of their branch
+	float TwigWidth = 10.f;              // cm, needle tip to needle tip
+	float TwigGap = 15.f;                // cm, between the side twigs of a branch
+	float Hang = 34.f;                   // cm, how far the twigs under a branch hang down
+	FLinearColor Bark = FLinearColor(0.085f, 0.055f, 0.04f);
+	FLinearColor Inner = FLinearColor(0.026f, 0.058f, 0.026f), Outer = FLinearColor(0.065f, 0.13f, 0.042f);
+	float Snow = 0.f;                    // share of its twigs with snow on them
+};
+
+/** One branch: wood along the middle, twigs of needles out to either side of it, longest near the trunk. */
+void AddConiferBranch(FProcModel& M, FProcRandom& Rng, const FConiferStyle& St, const FVector& From, float Yaw, float Length, float Elev, float Dark,
+	const FLinearColor& Inner, const FLinearColor& Outer, const FLinearColor& Bark, float Sway)
+{
+	FSection& Needles = M.Sections[1];
+	const FVector Out = Horizontal(Yaw);
+	const FVector Side = FVector::CrossProduct(Up, Out);
+	const float Ce = FMath::Cos(Elev), Se = FMath::Sin(Elev);
+	const float Bend = Rng.Range(-0.12f, 0.12f);
+	auto At = [&](float s)
+	{
+		return From + Out * (Length * s * Ce) + Side * (Length * Bend * s * s) + Up * (Length * (s * Se - St.Droop * s * s + St.TipUp * 1.5f * s * s * s));
 	};
 	{
 		TArray<FVector> P;
 		TArray<float> R;
 		TArray<FColor> C;
-		const float R0 = H * 0.012f;
-		for (int32 i = 0; i <= 8; ++i)
-		{
-			const float t = i / 8.f;
-			P.Add(FVector(0, 0, FMath::Lerp(-60.f, H * 0.97f, t)) + RandomDisk(Rng, 4.f));
-			R.Add(R0 * FMath::Lerp(i == 0 ? 1.6f : 1.f, 0.1f, t));
-			C.Add(MakeColor(BarkCol * Rng.Range(0.9f, 1.1f), t * 0.3f));
-		}
-		AddTube(Bark, P, R, C, 8);
-	}
-	// Short branches angled steeply upwards.
-	const int32 Branches = Rng.RangeInt(10, 16);
-	for (int32 b = 0; b < Branches; ++b)
-	{
-		const float t = Rng.Range(0.08f, 0.85f);
-		const FVector From(0, 0, t * H);
-		const FVector Dir = (Horizontal(Rng.Range(0.f, 2.f * PI)) * 0.4f + Up).GetSafeNormal();
-		const FVector To = From + Dir * FMath::Max(Envelope(t), 60.f) * 1.6f;
-		TArray<FVector> P = { From, FMath::Lerp(From, To, 0.5f), To };
-		TArray<float> R = { H * 0.004f, H * 0.003f, H * 0.0015f };
-		const FColor Bc = MakeColor(BarkCol, 0.3f);
-		TArray<FColor> C = { Bc, Bc, Bc };
-		AddTube(Bark, P, R, C, 4);
-	}
-	// Fewer, slightly bigger leaves than before now that each one is a shaped blade rather than a diamond.
-	const int32 Clusters = Rng.RangeInt(95, 125);
-	const float LeafLen = (bCypress ? Rng.Range(22.f, 28.f) : Rng.Range(34.f, 44.f)) * 1.15f;
-	for (int32 k = 0; k < Clusters; ++k)
-	{
-		const float t = FMath::Lerp(0.06f, 0.98f, FMath::Pow(Rng.Unit(), 0.85f));
-		const float E = Envelope(t);
-		const float A = Rng.Range(0.f, 2.f * PI);
-		const float Rr = E * FMath::Sqrt(Rng.Range(0.1f, 1.f));
-		const FVector Center(FMath::Cos(A) * Rr, FMath::Sin(A) * Rr, t * H);
-		const float ClR = FMath::Max(E, Rmax * 0.35f) * Rng.Range(0.5f, 0.75f);
-		AddLeafClusterEx(Leaves, Rng, Center, ClR, Rng.RangeInt(30, 40), LeafLen, Leaf, FVector(0, 0, t * H), E + 1.f, 0.35f + 0.3f * t, 1.15f, 0.1f);
-	}
-	FProcModel::FCapsule Trunk;
-	Trunk.Center = FVector(0, 0, H * 0.3f);
-	Trunk.Rotation = FRotator::ZeroRotator;
-	Trunk.Radius = H * 0.015f;
-	Trunk.Length = H * 0.5f;
-	M.Capsules.Add(Trunk);
-	return M;
-}
-
-/** A pom-pom of short needle sprays pointing out in all directions (pine branch ends). */
-void AddNeedleTuft(FSection& S, FProcRandom& Rng, const FVector& Center, float Size, const FLinearColor& Inner, const FLinearColor& Outer, float Sway)
-{
-	const int32 N = Rng.RangeInt(16, 24);
-	for (int32 i = 0; i < N; ++i)
-	{
-		const FVector Out = Horizontal(Rng.Range(0.f, 2.f * PI));
-		const float Len = Size * Rng.Range(0.6f, 1.f);
-		AddPineFrond(S, Rng, Center + RandomUnit(Rng) * Size * 0.15f, Out, Len, Len * 0.55f + 10.f, Rng.Range(-0.6f, 0.25f), Inner, Outer, Sway, Rng.Range(-Size * 0.2f, Size * 0.25f));
-	}
-}
-
-/** Scots pine: a tall bare trunk, orange higher up, with a high irregular crown of needle clumps. */
-FProcModel ScotsPine(uint32 Seed)
-{
-	FProcModel M;
-	M.Sections.SetNum(2);
-	FSection& Bark = M.Sections[0];
-	FSection& Needles = M.Sections[1];
-	FProcRandom Rng(Seed * 3266489917u + 71u);
-	const float H = Rng.Range(1400.f, 2200.f);
-	const float R0 = H * Rng.Range(0.014f, 0.018f);
-	const FLinearColor Lower = Vary(FLinearColor(0.09f, 0.07f, 0.055f), Rng, 0.12f, 0.05f);
-	const FLinearColor Upper = Vary(FLinearColor(0.32f, 0.15f, 0.07f), Rng, 0.12f, 0.06f);
-	const FLinearColor Inner = Vary(FLinearColor(0.025f, 0.05f, 0.03f), Rng, 0.12f, 0.06f);
-	const FLinearColor Outer = Vary(FLinearColor(0.05f, 0.09f, 0.045f), Rng, 0.12f, 0.06f);
-	const FVector Wobble(Rng.Range(-1.f, 1.f), Rng.Range(-1.f, 1.f), 0.f);
-	auto TrunkAt = [&](float t) { return FVector(0, 0, FMath::Lerp(0.f, H, t)) + Wobble * FMath::Sin(t * 5.f) * 25.f * t; };
-	{
-		TArray<FVector> P;
-		TArray<float> R;
-		TArray<FColor> C;
-		P.Add(FVector(0, 0, -60));
-		R.Add(R0 * 1.6f);
-		C.Add(MakeColor(Lower * 0.8f, 0.f));
-		for (int32 i = 0; i <= 14; ++i)
-		{
-			const float t = i / 14.f;
-			P.Add(TrunkAt(t));
-			R.Add(R0 * FMath::Lerp(i == 0 ? 1.25f : 1.f, 0.12f, t));
-			C.Add(MakeColor(LerpColor(Lower, Upper, FMath::SmoothStep(0.4f, 0.7f, t)) * Rng.Range(0.9f, 1.1f), t * 0.3f));
-		}
-		AddTube(Bark, P, R, C, 9);
-	}
-	const float CrownBase = Rng.Range(0.55f, 0.7f);
-	const int32 Branches = Rng.RangeInt(9, 15);
-	for (int32 b = 0; b < Branches; ++b)
-	{
-		const float t = FMath::Clamp(FMath::Lerp(CrownBase, 0.95f, (b + Rng.Unit()) / Branches), 0.f, 0.96f);
-		const FVector From = TrunkAt(t);
-		const float Yaw = b * 2.39996f + Rng.Range(-0.4f, 0.4f);
-		const float Elev = FMath::DegreesToRadians(Rng.Range(5.f, 35.f));
-		const float Len = H * Rng.Range(0.09f, 0.2f) * (1.15f - 0.6f * (t - CrownBase) / (1.f - CrownBase));
-		const FVector Dir = Horizontal(Yaw) * FMath::Cos(Elev) + Up * FMath::Sin(Elev);
-		TArray<FVector> P;
-		TArray<float> R;
-		TArray<FColor> C;
+		const float R0 = 0.6f + Length * 0.008f;
 		for (int32 k = 0; k <= 4; ++k)
 		{
 			const float s = k / 4.f;
-			P.Add(From + Dir * Len * s + Up * Len * 0.25f * s * s);
-			R.Add(R0 * 0.32f * FMath::Lerp(1.f, 0.3f, s));
-			C.Add(MakeColor(Upper * Rng.Range(0.85f, 1.05f), 0.2f + 0.3f * s));
+			P.Add(At(s * 0.96f));
+			R.Add(R0 * FMath::Lerp(1.f, 0.25f, s));
+			C.Add(MakeColor(Bark * Rng.Range(0.85f, 1.05f), Sway * s));
 		}
-		AddTube(Bark, P, R, C, 5);
-		const float Tuft = Rng.Range(120.f, 180.f);
-		AddNeedleTuft(Needles, Rng, P.Last(), Tuft, Inner, Outer, 0.5f);
-		if (Len > 200.f)
+		AddTube(M.Sections[0], P, R, C, 6);
+	}
+	const FLinearColor SnowCol(0.80f, 0.84f, 0.90f);
+	const FColor TwigCol = MakeColor(Bark * 1.1f, Sway);
+	auto Twig = [&](const FVector& A, const FVector& Along, float Len, float Roll, float s, bool bBig)
+	{
+		FVector Face = (Up - Along * FVector::DotProduct(Up, Along)).GetSafeNormal();
+		Face = RotateAround(Face.IsNearlyZero() ? AnyPerpendicular(Along) : Face, Along, Roll);
+		const FVector Shade = (Up * 0.7f + Out * 0.5f + Along * 0.2f).GetSafeNormal();
+		const float B = Rng.Range(0.85f, 1.15f) * Dark;
+		const FColor C0 = MakeColor(LerpColor(Inner, Outer, 0.25f + 0.45f * s) * B, Sway * (0.4f + 0.6f * s));
+		const FColor C1 = MakeColor(LerpColor(Inner, Outer, 0.6f + 0.4f * s) * B, Sway * (0.5f + 0.6f * s));
+		const float W = FMath::Min(St.TwigWidth, Len * 0.5f) * Rng.Range(0.9f, 1.1f);
+		AddNeedleTwig(Needles, Rng, A, Along, Face, Len, W * (bBig ? 0.6f : 0.52f), Shade, C0, C1, TwigCol);
+		if (St.Snow > 0.f && Face.Z > 0.5 && Rng.Unit() < St.Snow)
 		{
-			AddNeedleTuft(Needles, Rng, P[2] + Up * 15.f, Tuft * 0.8f, Inner, Outer, 0.4f);
+			// Snow lying along the top of it.
+			AddSheet(Needles, GetNeedleProfile(false), A + Along * (Len * 0.06f) + Face * 1.8f, Along, Face, Len * 0.9f, W * 0.9f, 0.06f, Shade,
+				MakeColor(SnowCol * 0.92f, Sway), MakeColor(SnowCol, Sway));
+		}
+	};
+	const int32 N = FMath::Max(4, int32(Length / St.TwigGap));
+	for (int32 k = 0; k < N; ++k)
+	{
+		const float s = FMath::Lerp(St.bFlatTop ? 0.2f : 0.08f, 0.97f, (k + Rng.Range(0.2f, 0.8f)) / N);
+		const FVector P = At(s);
+		const FVector T = (At(FMath::Min(s + 0.04f, 1.f)) - At(FMath::Max(s - 0.04f, 0.f))).GetSafeNormal();
+		const float Len = FMath::Clamp(Length * St.TwigShare * FMath::Pow(1.f - s, 0.75f) * FMath::Min(1.f, s * 3.5f + 0.35f) + 12.f, 12.f, 75.f);
+		for (int32 Sign = -1; Sign <= 1; Sign += 2)
+		{
+			const FVector Along = (T * Rng.Range(0.5f, 0.75f) + Side * (Sign * 0.85f) - Up * Rng.Range(0.f, 0.2f)).GetSafeNormal();
+			const float L = Len * Rng.Range(0.8f, 1.15f);
+			Twig(P, Along, L, Sign * Rng.Range(0.05f, 0.5f), s, L > 26.f);
+			if (L > 34.f)
+			{
+				// A long one has twigs of its own.
+				const int32 Subs = int32(L / 20.f);
+				for (int32 q = 1; q <= Subs; ++q)
+				{
+					const float w = float(q) / (Subs + 1);
+					const FVector SubOut = (Along * 0.65f + T * ((q % 2) ? 0.8f : -0.8f) - Up * Rng.Range(0.f, 0.25f)).GetSafeNormal();
+					Twig(P + Along * (L * w), SubOut, FMath::Max(L * 0.5f * (1.f - w * 0.6f), 11.f), Rng.Range(-0.4f, 0.4f), s, false);
+				}
+			}
+		}
+		// Needles below and above the branch too, so that it isn't flat as a feather.
+		if (k % 2 == 0)
+		{
+			Twig(P, (T * 0.55f - Up * 0.8f + Side * Rng.Range(-0.5f, 0.5f)).GetSafeNormal(), FMath::Min(Len * 0.8f, St.Hang), Rng.Range(-1.2f, 1.2f), s * 0.6f, false);
+			Twig(P, (T * 0.9f + Up * 0.3f + Side * Rng.Range(-0.3f, 0.3f)).GetSafeNormal(), FMath::Min(Len * 0.5f, 18.f), Rng.Range(-0.8f, 0.8f), s, false);
 		}
 	}
-	AddNeedleTuft(Needles, Rng, TrunkAt(1.f), Rng.Range(140.f, 190.f), Inner, Outer, 0.5f);
+	Twig(At(0.94f), (At(1.f) - At(0.94f)).GetSafeNormal(), 20.f, 0.f, 1.f, true);
+}
 
-	FProcModel::FCapsule Trunk;
-	Trunk.Center = FVector(0, 0, H * 0.35f);
-	Trunk.Rotation = FRotator::ZeroRotator;
-	Trunk.Radius = R0 * 1.1f;
-	Trunk.Length = H * 0.65f;
-	M.Capsules.Add(Trunk);
+FProcModel ConiferTree(const FConiferStyle& St, uint32 Seed)
+{
+	FProcModel M;
+	M.Sections.SetNum(2);
+	FProcRandom Rng(Seed * 2654435761u + 97u);
+	const float H = Rng.Range(St.Hmin, St.Hmax);
+	const float Trunk = H * St.TrunkRadius * Rng.Range(0.9f, 1.15f);
+	const float CrownR = H * St.CrownRadius * Rng.Range(0.85f, 1.18f);
+	const float ZBase = H * St.CrownBase * Rng.Range(0.7f, 1.4f);
+	const float Cone = St.Cone * Rng.Range(0.88f, 1.12f);
+	const FLinearColor Bark = Vary(St.Bark, Rng, 0.15f, 0.05f);
+	const FLinearColor Inner = Vary(St.Inner, Rng, 0.15f, 0.07f), Outer = Vary(St.Outer, Rng, 0.15f, 0.09f);
+	const FVector LeanV = Horizontal(Rng.Range(0.f, 2.f * PI)) * (H * Rng.Range(0.f, 0.05f));
+	const FVector Sunny = Horizontal(Rng.Range(0.f, 2.f * PI)) * Rng.Range(0.f, 0.16f); // its branches are longer on one side
+	const float LumpA = Rng.Range(0.f, 2.f * PI), LumpB = Rng.Range(0.f, 2.f * PI);
+	auto TrunkAt = [&](float AtZ)
+	{
+		const float t = FMath::Clamp((AtZ - 80.f) / (H - 80.f), 0.f, 1.f);
+		return LeanV * (t * t) + Up * AtZ;
+	};
+
+	// Trunk
+	{
+		FWood W;
+		TArray<FColor> C;
+		W.P = { FVector(0, 0, -60), FVector(0, 0, 25), FVector(0, 0, 80) };
+		W.R = { Trunk * 1.7f, Trunk * 1.28f, Trunk };
+		C = { MakeColor(Bark * 0.8f, 0.f), MakeColor(Bark * 0.9f, 0.f), MakeColor(Bark, 0.f) };
+		for (int32 k = 1; k <= 10; ++k)
+		{
+			const float t = k / 10.f;
+			W.P.Add(TrunkAt(FMath::Lerp(80.f, H, t)));
+			W.R.Add(FMath::Max(Trunk * FMath::Lerp(1.f, 0.05f, FMath::Pow(t, St.bFlatTop ? 1.2f : 0.95f)), 1.5f));
+			C.Add(MakeColor(Bark * Rng.Range(0.88f, 1.1f), t * 0.2f));
+		}
+		AddLimb(M.Sections[0], W, C, 12);
+		AddTreeRoots(M.Sections[0], Rng, W.P, W.R, Bark);
+		FVector D;
+		float R1 = 0.f;
+		FProcModel::FCapsule Cap;
+		const FVector Mid = W.At(W.HeightToT(H * 0.5f), D, R1);
+		Cap.Center = CapsuleAlong(FVector::ZeroVector, Mid, Cap.Rotation, Cap.Length);
+		Cap.Radius = Trunk * 1.02f;
+		M.Capsules.Add(Cap);
+	}
+
+	// Rings of branches, closer together and steeper towards the top
+	const float ZEnd = H * (St.bFlatTop ? 0.97f : 0.985f);
+	float Turn = Rng.Range(0.f, 2.f * PI);
+	for (float Z = ZBase; Z < ZEnd;)
+	{
+		const float t = FMath::Clamp((Z - ZBase) / (ZEnd - ZBase), 0.f, 1.f);
+		const float Radius = St.bFlatTop ? CrownR * (1.f - 0.5f * FMath::Pow(t, 2.5f)) * Rng.Range(0.75f, 1.1f) : CrownR * FMath::Pow(1.f - t, Cone) + 16.f;
+		const int32 Count = FMath::Max(3, FMath::RoundToInt32(FMath::Lerp(float(St.RingLow), float(St.RingHigh), t)) + Rng.RangeInt(-1, 1));
+		const float Gap = FMath::Lerp(St.GapLow, St.GapHigh, t);
+		for (int32 k = 0; k < Count; ++k)
+		{
+			const float Yaw = Turn + 2.f * PI * (k + Rng.Range(-0.3f, 0.3f)) / Count;
+			const float BranchZ = FMath::Min(Z + Gap * Rng.Range(-0.35f, 0.35f), ZEnd);
+			const float Lump = 1.f + 0.1f * FMath::Sin(2.f * Yaw + LumpA + t * 5.f) + 0.07f * FMath::Sin(3.f * Yaw + LumpB - t * 9.f);
+			const float Len = Radius * Lump * Rng.Range(0.84f, 1.12f) * (1.f + float(FVector::DotProduct(Sunny, Horizontal(Yaw))));
+			const float Elev = FMath::DegreesToRadians(FMath::Lerp(St.ElevLow, St.ElevHigh, t) + Rng.Range(-6.f, 6.f));
+			// (The branches low down stand in the shade of the rest.)
+			AddConiferBranch(M, Rng, St, TrunkAt(BranchZ), Yaw, Len, Elev, FMath::Lerp(0.82f, 1.06f, t), Inner, Outer, Bark, 0.2f + 0.3f * t);
+		}
+		Turn += 2.39996f;
+		Z += Gap * Rng.Range(0.85f, 1.15f);
+	}
+	// The leading shoot
+	for (int32 k = 0; k < 7; ++k)
+	{
+		const FVector Out = Horizontal(k * 2.39996f);
+		const FVector Along = (Up + Out * 0.4f).GetSafeNormal();
+		const FColor C = MakeColor(LerpColor(Inner, Outer, 0.8f), 0.5f);
+		AddNeedleTwig(M.Sections[1], Rng, TrunkAt(H * 0.97f), Along, AnyPerpendicular(Along), H * 0.03f + 24.f, 5.f, (Up + Out).GetSafeNormal(), C, C, C);
+	}
 	return M;
 }
 } // namespace
 
 FProcModel ProcPlants::Tree(EProcTreeSpecies Species, uint32 Seed)
 {
-	// Each species grows its own kind of leaf.
-	ELeafShape Shape = ELeafShape::Oval;
+	FConiferStyle Con;
 	switch (Species)
 	{
-	case EProcTreeSpecies::Oak: Shape = ELeafShape::OakLobed; break;
-	case EProcTreeSpecies::Maple: Shape = ELeafShape::Palmate; break;
-	case EProcTreeSpecies::Birch: Shape = ELeafShape::Serrated; break;
-	case EProcTreeSpecies::Beech: Shape = ELeafShape::Oval; break;
-	case EProcTreeSpecies::Willow: Shape = ELeafShape::Lanceolate; break;
-	case EProcTreeSpecies::Poplar: Shape = ELeafShape::Deltoid; break;
-	case EProcTreeSpecies::Cypress: Shape = ELeafShape::Scale; break;
-	case EProcTreeSpecies::Acacia: Shape = ELeafShape::Pinnate; break;
-	case EProcTreeSpecies::Sapling: Shape = (Seed & 1u) ? ELeafShape::Serrated : ELeafShape::Oval; break;
-	default: break;
-	}
-	FLeafShapeScope LeafShape(Shape);
-	switch (Species)
-	{
-	case EProcTreeSpecies::Spruce: return PineTree(Seed, false);
-	case EProcTreeSpecies::SnowySpruce: return PineTree(Seed, true);
 	case EProcTreeSpecies::CoconutPalm: return PalmTree(Seed);
 	case EProcTreeSpecies::DatePalm: return PalmImpl(Seed, true);
-	case EProcTreeSpecies::Poplar: return ColumnTree(Seed, false);
-	case EProcTreeSpecies::Cypress: return ColumnTree(Seed, true);
-	case EProcTreeSpecies::Pine: return ScotsPine(Seed);
+	case EProcTreeSpecies::Spruce: return ConiferTree(Con, Seed);
+	case EProcTreeSpecies::SnowySpruce:
+		Con.Snow = 0.75f;
+		return ConiferTree(Con, Seed + 1013u);
+	case EProcTreeSpecies::Fir:
+		// Straighter and bluer than a spruce, its branches held out flat.
+		Con.Hmin = 800.f; Con.Hmax = 1200.f;
+		Con.TrunkRadius = 0.023f; Con.CrownBase = 0.06f; Con.CrownRadius = 0.25f; Con.Cone = 0.95f;
+		Con.GapLow = 36.f; Con.GapHigh = 21.f; Con.RingLow = 10; Con.Hang = 24.f;
+		Con.ElevLow = 4.f; Con.ElevHigh = 48.f; Con.Droop = 0.06f; Con.TipUp = 0.08f; Con.TwigShare = 0.32f;
+		Con.Bark = FLinearColor(0.13f, 0.12f, 0.105f);
+		Con.Inner = FLinearColor(0.024f, 0.054f, 0.036f); Con.Outer = FLinearColor(0.062f, 0.122f, 0.082f);
+		return ConiferTree(Con, Seed);
+	case EProcTreeSpecies::Cedar:
+		Con.Hmin = 750.f; Con.Hmax = 1050.f;
+		Con.TrunkRadius = 0.036f; Con.CrownBase = 0.28f; Con.CrownRadius = 0.56f; Con.bFlatTop = true;
+		Con.GapLow = 96.f; Con.GapHigh = 50.f; Con.RingLow = 7; Con.RingHigh = 7;
+		Con.ElevLow = 10.f; Con.ElevHigh = 24.f; Con.Droop = 0.12f; Con.TipUp = 0.02f; Con.TwigShare = 0.4f; Con.TwigWidth = 11.f; Con.TwigGap = 14.f; Con.Hang = 20.f;
+		Con.Bark = FLinearColor(0.10f, 0.085f, 0.07f);
+		Con.Inner = FLinearColor(0.03f, 0.055f, 0.034f); Con.Outer = FLinearColor(0.085f, 0.125f, 0.07f);
+		return ConiferTree(Con, Seed);
 	default: break;
 	}
+
+	// Each species grows its own kind of leaf.
+	ELeafShape Shape = ELeafShape::Oval;
 	FTreeStyle St;
-	float Hmin = 900.f, Hmax = 1450.f;
 	TArray<FLinearColor> Tones;
-	const uint32 S = Seed * 31u + uint32(Species) * 7919u;
 	switch (Species)
 	{
 	case EProcTreeSpecies::Oak:
-		Hmin = 900.f; Hmax = 1400.f;
-		St.TrunkRadius = 0.032f; St.TrunkLength = 0.42f; St.PrimaryMin = 4; St.PrimaryMax = 6; St.BranchStart = 0.55f; St.BranchEnd = 1.f;
-		St.SpreadMin = 55.f; St.SpreadMax = 80.f; St.PrimaryLength = 1.05f; St.ChildLength = 0.66f; St.UpBias = 0.03f; St.BranchUp = 0.12f;
-		St.Wander = 0.32f; St.TrunkWander = 0.1f; St.Bark = FLinearColor(0.085f, 0.072f, 0.058f);
-		St.LeafSize = 0.042f; St.LeavesPerCluster = 34; St.ClusterRadius = 0.1f; St.ClusterSquash = 0.7f; St.CrownZ = 0.62f; St.CrownR = 0.45f;
+		Shape = ELeafShape::OakLobed;
+		St.TrunkRadius = 0.043f; St.TrunkTop = 0.74f; St.TrunkTaper = 0.62f; St.Wander = 0.04f; St.Lean = 0.08f; St.Fork = 0.3f;
+		St.TrunkEnd = 0.34f; St.CrownBase = 0.32f; St.CrownRadius = 0.46f; St.Round = 0.5f;
+		St.LimbMin = 5; St.LimbMax = 7; St.LimbStart = 0.27f; St.LimbEnd = 0.56f; St.ElevLow = 16.f; St.ElevHigh = 58.f;
+		St.Tufts = 108; St.TuftR = 78.f; St.Sprays = 7; St.SprayLeaves = 20; St.LeafLen = 22.f;
+		St.Bark = FLinearColor(0.085f, 0.072f, 0.058f);
 		Tones = { FLinearColor(0.045f, 0.10f, 0.022f), FLinearColor(0.055f, 0.11f, 0.028f), FLinearColor(0.07f, 0.12f, 0.025f) };
 		break;
 	case EProcTreeSpecies::Maple:
-		Hmin = 900.f; Hmax = 1450.f;
+		Shape = ELeafShape::Palmate;
+		St.Hmin = 760.f; St.TrunkRadius = 0.035f; St.TrunkTop = 0.86f;
+		St.TrunkEnd = 0.2f; St.Tufts = 116; St.TuftR = 72.f; St.Sprays = 7; St.SprayLeaves = 20; St.LeafLen = 21.f; St.LeafAspect = 0.9f;
 		Tones = { FLinearColor(0.070f, 0.150f, 0.028f), FLinearColor(0.055f, 0.120f, 0.030f), FLinearColor(0.095f, 0.165f, 0.030f), FLinearColor(0.120f, 0.150f, 0.030f) };
 		break;
 	case EProcTreeSpecies::Birch:
-		Hmin = 1000.f; Hmax = 1600.f;
-		St.TrunkRadius = 0.012f; St.TrunkLength = 0.9f; St.PrimaryMin = 7; St.PrimaryMax = 10; St.BranchStart = 0.35f; St.BranchEnd = 0.95f;
-		St.SpreadMin = 28.f; St.SpreadMax = 45.f; St.PrimaryLength = 0.32f; St.ChildLength = 0.6f; St.UpBias = 0.1f; St.BranchUp = 0.25f;
-		St.BarkPattern = 1; St.LeafSize = 0.028f; St.LeavesPerCluster = 26; St.ClusterRadius = 0.055f; St.CrownZ = 0.65f; St.CrownR = 0.22f;
+		Shape = ELeafShape::Serrated;
+		St.Hmax = 1120.f; St.TrunkRadius = 0.021f; St.TrunkTop = 0.93f; St.TrunkTaper = 0.95f; St.Fork = 0.25f;
+		St.CrownBase = 0.26f; St.CrownRadius = 0.31f; St.CrownMax = 0.4f;
+		St.LimbMin = 8; St.LimbMax = 11; St.LimbStart = 0.24f; St.LimbEnd = 0.78f; St.ElevLow = 36.f; St.SecMin = 3; St.SecMax = 4;
+		St.Tufts = 118; St.TuftR = 58.f; St.SprayLeaves = 27; St.LeafLen = 16.f; St.LeafAspect = 0.78f; St.Hang = 0.3f;
+		St.BarkPattern = 1;
 		Tones = { FLinearColor(0.11f, 0.18f, 0.035f), FLinearColor(0.13f, 0.19f, 0.04f), FLinearColor(0.10f, 0.16f, 0.04f) };
 		break;
 	case EProcTreeSpecies::Beech:
-		Hmin = 1400.f; Hmax = 2000.f;
-		St.TrunkRadius = 0.018f; St.TrunkLength = 0.8f; St.PrimaryMin = 5; St.PrimaryMax = 7; St.BranchStart = 0.45f; St.BranchEnd = 0.95f;
-		St.SpreadMin = 30.f; St.SpreadMax = 48.f; St.PrimaryLength = 0.42f; St.UpBias = 0.14f; St.BranchUp = 0.25f;
-		St.BarkPattern = 2; St.Bark = FLinearColor(0.21f, 0.20f, 0.18f); St.LeafSize = 0.035f; St.LeavesPerCluster = 34; St.ClusterRadius = 0.07f;
-		St.CrownZ = 0.7f; St.CrownR = 0.3f;
+		St.Hmin = 900.f; St.Hmax = 1250.f; St.TrunkRadius = 0.033f; St.TrunkTop = 0.88f;
+		St.CrownBase = 0.27f; St.CrownRadius = 0.42f; St.CrownMax = 0.46f;
+		St.LimbMin = 7; St.LimbMax = 9; St.LimbEnd = 0.68f; St.ElevLow = 26.f;
+		St.TrunkEnd = 0.18f; St.Tufts = 124; St.TuftR = 76.f; St.Sprays = 7; St.SprayLeaves = 23; St.LeafLen = 19.f;
+		St.Bark = FLinearColor(0.21f, 0.20f, 0.18f);
 		Tones = { FLinearColor(0.065f, 0.13f, 0.03f), FLinearColor(0.075f, 0.14f, 0.028f) };
 		break;
 	case EProcTreeSpecies::Willow:
-		Hmin = 900.f; Hmax = 1300.f;
-		St.TrunkRadius = 0.03f; St.TrunkLength = 0.35f; St.MaxDepth = 2; St.PrimaryMin = 5; St.PrimaryMax = 7; St.BranchStart = 0.6f; St.BranchEnd = 1.f;
-		St.SpreadMin = 35.f; St.SpreadMax = 60.f; St.PrimaryLength = 1.5f; St.ChildLength = 0.6f; St.UpBias = 0.06f; St.BranchUp = 0.3f; St.Wander = 0.25f;
-		St.bWeeping = true; St.Bark = FLinearColor(0.08f, 0.07f, 0.055f); St.LeafSize = 0.012f; St.LeavesPerCluster = 26; St.ClusterRadius = 0.06f;
-		St.CrownZ = 0.6f; St.CrownR = 0.4f;
+		Shape = ELeafShape::Lanceolate;
+		St.Hmin = 740.f; St.Hmax = 980.f; St.TrunkRadius = 0.043f; St.TrunkTop = 0.66f; St.TrunkTaper = 0.6f; St.Wander = 0.04f; St.Fork = 0.35f;
+		St.CrownBase = 0.4f; St.CrownRadius = 0.48f; St.CrownMax = 0.5f; St.Round = 0.5f; St.LimbEnd = 0.52f; St.ElevLow = 34.f;
+		St.Foliage = ETreeFoliage::Weeping; St.TrunkEnd = 0.34f; St.Tufts = 80; St.TuftR = 60.f; St.Sprays = 6; St.LeafLen = 14.f; St.LeafAspect = 0.22f; St.Hang = 0.5f;
+		St.Bark = FLinearColor(0.08f, 0.07f, 0.055f);
 		Tones = { FLinearColor(0.11f, 0.16f, 0.045f), FLinearColor(0.13f, 0.17f, 0.05f) };
 		break;
+	case EProcTreeSpecies::Poplar:
+		Shape = ELeafShape::Deltoid;
+		St.Hmin = 950.f; St.Hmax = 1300.f; St.TrunkRadius = 0.021f; St.TrunkTop = 0.95f; St.TrunkTaper = 0.95f; St.Lean = 0.02f; St.Wander = 0.008f; St.Fork = 0.f;
+		St.CrownBase = 0.1f; St.CrownRadius = 0.17f; St.Round = 0.5f;
+		St.LimbMin = 12; St.LimbMax = 16; St.LimbStart = 0.1f; St.LimbEnd = 0.82f; St.ElevLow = 62.f; St.ElevHigh = 72.f; St.SecMin = 2; St.SecMax = 3;
+		St.Tufts = 122; St.TuftR = 52.f; St.SprayLeaves = 24; St.LeafLen = 16.f; St.LeafAspect = 0.95f;
+		St.Bark = FLinearColor(0.19f, 0.18f, 0.15f);
+		Tones = { FLinearColor(0.085f, 0.15f, 0.035f), FLinearColor(0.10f, 0.16f, 0.04f) };
+		break;
+	case EProcTreeSpecies::Cypress:
+		Shape = ELeafShape::Scale;
+		St.Hmin = 620.f; St.Hmax = 900.f; St.TrunkRadius = 0.022f; St.TrunkTop = 0.95f; St.Lean = 0.02f; St.Wander = 0.006f; St.Fork = 0.f;
+		St.CrownBase = 0.05f; St.CrownRadius = 0.15f; St.CrownMax = 0.32f; St.Round = 0.75f;
+		St.LimbMin = 12; St.LimbMax = 16; St.LimbStart = 0.08f; St.LimbEnd = 0.8f; St.ElevLow = 68.f; St.ElevHigh = 76.f; St.SecMin = 1; St.SecMax = 2;
+		St.Tufts = 130; St.TuftR = 42.f; St.SprayLeaves = 28; St.LeafLen = 15.f; St.LeafAspect = 0.4f; St.Hang = -0.35f;
+		St.Bark = FLinearColor(0.13f, 0.08f, 0.05f);
+		Tones = { FLinearColor(0.028f, 0.058f, 0.025f), FLinearColor(0.034f, 0.064f, 0.03f) };
+		break;
 	case EProcTreeSpecies::Acacia:
-		Hmin = 600.f; Hmax = 950.f;
-		St.TrunkRadius = 0.026f; St.TrunkLength = 0.38f; St.PrimaryMin = 2; St.PrimaryMax = 4; St.BranchStart = 0.75f; St.BranchEnd = 1.f;
-		St.SpreadMin = 25.f; St.SpreadMax = 45.f; St.PrimaryLength = 1.4f; St.ChildLength = 0.7f; St.SubSpreadMin = 45.f; St.SubSpreadMax = 75.f;
-		St.UpBias = 0.02f; St.BranchUp = 0.05f; St.Wander = 0.25f; St.Bark = FLinearColor(0.15f, 0.12f, 0.095f);
-		St.LeafSize = 0.026f; St.LeavesPerCluster = 40; St.ClusterRadius = 0.13f; St.ClusterSquash = 0.3f; St.CrownZ = 0.85f; St.CrownR = 0.5f;
+		Shape = ELeafShape::Pinnate;
+		St.Hmin = 520.f; St.Hmax = 760.f; St.TrunkTop = 0.8f; St.Lean = 0.14f; St.Wander = 0.04f; St.Fork = 0.7f;
+		St.CrownBase = 0.64f; St.CrownRadius = 0.64f; St.Round = 0.35f;
+		St.LimbMin = 5; St.LimbMax = 7; St.LimbStart = 0.3f; St.LimbEnd = 0.6f; St.ElevLow = 30.f; St.ElevHigh = 50.f;
+		St.TrunkEnd = 0.36f; St.Tufts = 118; St.TuftR = 70.f; St.Squash = 0.35f; St.Sprays = 7; St.SprayLeaves = 22; St.LeafLen = 20.f; St.LeafAspect = 0.36f; St.Hang = 0.05f;
+		St.Bark = FLinearColor(0.15f, 0.12f, 0.095f);
 		Tones = { FLinearColor(0.08f, 0.11f, 0.028f), FLinearColor(0.10f, 0.12f, 0.03f) };
 		break;
+	case EProcTreeSpecies::Pine:
+		// Scots pine: bare below, orange higher up, with a broad crown of needle clumps.
+		St.Hmin = 900.f; St.Hmax = 1280.f; St.TrunkRadius = 0.028f; St.TrunkTop = 0.93f; St.TrunkTaper = 0.95f; St.Wander = 0.025f; St.Fork = 0.12f;
+		St.CrownBase = 0.46f; St.CrownRadius = 0.31f; St.Round = 0.5f;
+		St.LimbMin = 10; St.LimbMax = 14; St.LimbStart = 0.4f; St.LimbEnd = 0.88f; St.ElevLow = 4.f; St.ElevHigh = 38.f; St.SecMin = 3; St.SecMax = 4;
+		St.Foliage = ETreeFoliage::Needles; St.Tufts = 112; St.TuftR = 54.f; St.Sprays = 9; St.SprayLeaves = 22; St.LeafLen = 18.f;
+		St.Bark = FLinearColor(0.09f, 0.07f, 0.055f); St.BarkPattern = 2;
+		Tones = { FLinearColor(0.045f, 0.085f, 0.042f), FLinearColor(0.052f, 0.09f, 0.048f), FLinearColor(0.055f, 0.1f, 0.04f) };
+		break;
 	case EProcTreeSpecies::DeadTree:
-		Hmin = 700.f; Hmax = 1300.f;
-		St.TrunkRadius = 0.024f; St.TrunkLength = 0.6f; St.bLeaves = false; St.BrokenTips = 0.35f; St.Wander = 0.3f;
+		St.Hmin = 620.f; St.Hmax = 900.f; St.TrunkRadius = 0.037f; St.TrunkTop = 0.78f; St.Wander = 0.05f; St.Fork = 0.35f; St.CrownRadius = 0.42f;
+		St.LimbMin = 5; St.LimbMax = 7; St.SecMin = 2; St.SecMax = 4; St.Foliage = ETreeFoliage::None; St.TrunkEnd = 0.3f; St.Tufts = 34; St.TuftR = 45.f;
 		St.Bark = FLinearColor(0.16f, 0.15f, 0.14f);
 		break;
 	case EProcTreeSpecies::Sapling:
-		Hmin = 280.f; Hmax = 480.f;
-		St.TrunkRadius = 0.015f; St.MaxDepth = 2; St.PrimaryMin = 3; St.PrimaryMax = 5; St.LeafSize = 0.07f; St.LeavesPerCluster = 22;
-		St.ClusterRadius = 0.11f;
+		Shape = (Seed & 1u) ? ELeafShape::Serrated : ELeafShape::Oval;
+		St.Hmin = 240.f; St.Hmax = 380.f; St.TrunkRadius = 0.02f; St.CrownRadius = 0.36f; St.Fork = 0.2f;
+		St.LimbMin = 4; St.LimbMax = 6; St.SecMin = 1; St.SecMax = 2; St.Tufts = 34; St.TuftR = 36.f; St.Sprays = 5; St.SprayLeaves = 16; St.LeafLen = 13.f;
 		Tones = { FLinearColor(0.08f, 0.16f, 0.03f), FLinearColor(0.10f, 0.17f, 0.035f) };
 		break;
 	default:
 		break;
 	}
-	return StyledTree(St, S, Hmin, Hmax, Tones);
+	return FTreeBuilder(St, Shape, Seed * 31u + uint32(Species) * 7919u, Tones).Build();
 }
 
 // =========================================================================================================
@@ -3275,7 +4087,7 @@ FProcModel ProcPlants::GrassTurf(uint32 Seed, int32 Style)
 	FSection& S = M.Sections[0];
 	FProcRandom Rng(Seed * 2654435761u + 77u + uint32(Style) * 977u);
 	const float Radius = 70.f;
-	const int32 Blades = Style == 2 ? 200 : 165;
+	const int32 Blades = Style == 2 ? 175 : 145;
 	float HMin = 14.f, HMax = 42.f;
 	FLinearColor BaseCol(0.03f, 0.06f, 0.015f), TipCol(0.12f, 0.19f, 0.045f);
 	if (Style == 1)
@@ -3311,13 +4123,13 @@ FProcModel ProcPlants::GrassTurf(uint32 Seed, int32 Style)
 		B.Width = Style == 2 ? Rng.Range(1.f, 1.7f) : Rng.Range(1.4f, 2.8f);
 		B.Lean = Horizontal(Rng.Range(0.f, 2.f * PI));
 		B.Side = RotateAround(FVector::CrossProduct(Up, B.Lean).GetSafeNormal(), Up, Rng.Range(-0.6f, 0.6f));
-		B.Curve = Rng.Range(0.1f, Style == 1 ? 0.6f : 0.45f);
+		B.Curve = Rng.Range(0.15f, 0.65f);
 		B.Twist = Rng.Range(-0.5f, 0.5f);
 		B.Segments = B.Height < 22.f ? 2 : 3;
 		// A few blades already dead and straw-coloured, a few fresh and bright.
 		const float Kind = Rng.Unit();
 		FLinearColor Bc = BaseCol, Tc = TipCol;
-		if (Kind < 0.07f)
+		if (Kind < (Style == 1 ? 0.07f : 0.03f))
 		{
 			Bc = FLinearColor(0.09f, 0.08f, 0.04f);
 			Tc = FLinearColor(0.27f, 0.23f, 0.12f);
@@ -3330,6 +4142,33 @@ FProcModel ProcPlants::GrassTurf(uint32 Seed, int32 Style)
 		B.TipColor = Vary(Tc, Rng, 0.15f, 0.1f);
 		B.SwayTip = 0.8f;
 		AddBlade(S, B);
+	}
+	// The sward under the tall blades: short, broad blades that arch over and lie nearly flat, crossing each other in a
+	// mat, so that looking straight down there is grass between the blades and not the ground.
+	const int32 Mat = Style == 2 ? 200 : 230;
+	for (int32 i = 0; i < Mat; ++i)
+	{
+		const FVector Pos = RandomDisk(Rng, Radius * 1.02f);
+		const FVector Out = Horizontal(Rng.Range(0.f, 2.f * PI));
+		const FVector Side = FVector::CrossProduct(Up, Out);
+		const float Len = Style == 2 ? Rng.Range(9.f, 17.f) : Rng.Range(13.f, 26.f);
+		const float Rise = Len * Rng.Range(0.18f, 0.5f);
+		const float Width = Style == 2 ? Rng.Range(1.4f, 2.3f) : Rng.Range(1.7f, 3.2f);
+		const FLinearColor Low = Vary(LerpColor(BaseCol, TipCol, 0.12f), Rng, 0.15f, 0.08f);
+		const FLinearColor High = Vary(LerpColor(BaseCol, TipCol, Rng.Range(0.35f, 0.9f)), Rng, 0.12f, 0.08f);
+		const FVector Mid = Pos + Out * Len * 0.45f + Up * Rise;
+		const FVector Tip = Pos + Out * Len + Up * Rise * Rng.Range(0.25f, 0.8f);
+		const FVector N0 = (Up * 0.8f - Out * 0.4f).GetSafeNormal(), N1 = Up, N2 = (Up + Out * 0.3f).GetSafeNormal();
+		const FColor C0 = MakeColor(Low, 0.f), C1 = MakeColor(LerpColor(Low, High, 0.6f), 0.15f), C2 = MakeColor(High, 0.25f);
+		const int32 L0 = S.AddVertex(Pos - Side * Width * 0.4f - Up * 2.f, N0, FVector2D(0.0, 0.0), C0);
+		const int32 R0 = S.AddVertex(Pos + Side * Width * 0.4f - Up * 2.f, N0, FVector2D(1.0, 0.0), C0);
+		const int32 L1 = S.AddVertex(Mid - Side * Width * 0.5f, N1, FVector2D(0.0, 0.5), C1);
+		const int32 R1 = S.AddVertex(Mid + Side * Width * 0.5f, N1, FVector2D(1.0, 0.5), C1);
+		const int32 T = S.AddVertex(Tip, N2, FVector2D(0.5, 1.0), C2);
+		// Seen from above only, so one side each is enough.
+		S.AddTriFacing(L0, R0, R1, Up);
+		S.AddTriFacing(L0, R1, L1, Up);
+		S.AddTriFacing(L1, R1, T, Up);
 	}
 	if (Style == 3)
 	{

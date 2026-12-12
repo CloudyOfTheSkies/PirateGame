@@ -642,12 +642,34 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	{
 		bOk &= OceanWorldAssets::BuildAll();
 	}
+	else if (FParse::Param(*Params, TEXT("Ground")))
+	{
+		bOk &= OceanWorldAssets::BuildGround();
+	}
 	else if (FParse::Param(*Params, TEXT("Weather")))
 	{
 		bOk &= OceanWorldAssets::BuildWeather();
 	}
+	else if (FParse::Param(*Params, TEXT("TreeModels")))
+	{
+		FString OnlyTrees;
+		int32 First = MAX_int32;
+		FParse::Value(*Params, TEXT("OnlyTrees="), OnlyTrees);
+		FParse::Value(*Params, TEXT("First="), First);
+		bOk &= OceanWorldAssets::BuildTreeModels(OnlyTrees, First);
+	}
+	else if (FParse::Param(*Params, TEXT("GrassTrees")))
+	{
+		FString OnlyTrees;
+		FParse::Value(*Params, TEXT("OnlyTrees="), OnlyTrees);
+		bOk &= OceanWorldAssets::BuildGrassAndTrees(OnlyTrees);
+	}
 	FString PiratePreviewDir;
 	const bool bPiratePreview = FParse::Value(*Params, TEXT("PiratePreview="), PiratePreviewDir);
+	if (FParse::Param(*Params, TEXT("PirateBlender")))
+	{
+		bOk &= OceanWorldAssets::ImportBlenderPirate();
+	}
 	if (FParse::Param(*Params, TEXT("Pirate")) || bPiratePreview)
 	{
 		bOk &= OceanWorldAssets::BuildPirate(PiratePreviewDir, FParse::Param(*Params, TEXT("Pirate")));

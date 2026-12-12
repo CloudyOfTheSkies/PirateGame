@@ -20,6 +20,14 @@
 #include "RHIGlobals.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
+#include "Async/Async.h"
+#include "Async/ParallelFor.h"
+#include "Engine/Texture2D.h"
+#include "TextureResource.h"
+#include "Kismet/GameplayStatics.h"
+#include "Camera/PlayerCameraManager.h"
+#include "GameFramework/PlayerController.h"
+#include "Sound/SoundWaveProcedural.h"
 
 namespace OceanWeatherImpl
 {
@@ -54,6 +62,25 @@ namespace OceanWeatherImpl
 	const FName Wetness(TEXT("Wetness")), Waves(TEXT("Waves")), Whitecaps(TEXT("Whitecaps"));
 	const FName CloudCover(TEXT("CloudCover")), CloudOffset(TEXT("CloudOffset")), CloudDark(TEXT("CloudDark")), CloudStorm(TEXT("CloudStorm"));
 	const FName PrecipOrigin(TEXT("PrecipOrigin")), PrecipVel(TEXT("PrecipVel")), PrecipBox(TEXT("PrecipBox")), PrecipAmount(TEXT("PrecipAmount")), PrecipLight(TEXT("PrecipLight"));
+	const FName Puddles(TEXT("Puddles")), RainRipples(TEXT("RainRipples")), SandDrift(TEXT("SandDrift")), SandBlow(TEXT("SandBlow"));
+	const FName WaveOrigin(TEXT("WaveOrigin")), ShoreOrigin(TEXT("ShoreOrigin"));
+	const FName CloudOffset2(TEXT("CloudOffset2")), CloudFlash(TEXT("Flash"));
+	/** The waves' parameters: Wave0..5 = (direction x, y, wave number, height), WaveP0..5 = (phase, sharpness, reach, 0). */
+	const FName& WaveName(int32 i, bool bPhase)
+	{
+		static const FName Names[2][OceanWaves::Num] = {
+			{ TEXT("Wave0"), TEXT("Wave1"), TEXT("Wave2"), TEXT("Wave3"), TEXT("Wave4"), TEXT("Wave5") },
+			{ TEXT("WaveP0"), TEXT("WaveP1"), TEXT("WaveP2"), TEXT("WaveP3"), TEXT("WaveP4"), TEXT("WaveP5") } };
+		return Names[bPhase ? 1 : 0][i];
+	}
+
+	/** The sand streaks' pattern repeats every 44 m and 22 m: the drift wraps round at a whole number of both. */
+	constexpr double SandWrap = 44000.0;
+
+	/** The shore map: this many texels across this many cm, rebuilt when the camera is this far from its middle. */
+	constexpr int32 ShoreRes = 384;
+	constexpr double ShoreSizeCm = 2400000.0;
+	constexpr double ShoreRebuildCm = 400000.0;
 
 	/** Drops round the camera (12,000 of them; how many show depends on how hard it rains). */
 	constexpr int32 NumDrops = 12000;
@@ -93,8 +120,11 @@ UOceanWeather::FLook UOceanWeather::LookOf(EOceanWeather Kind)
 	case EOceanWeather::Cloudy:   L.Cover = 0.6f; L.Wind = 6.5f; L.Fog = 1.3f; L.Dark = 0.2f; L.Storm = 0.1f; break;
 	case EOceanWeather::Overcast: L.Cover = 0.93f; L.Wind = 7.5f; L.Fog = 1.8f; L.Dark = 0.5f; L.Storm = 0.1f; break;
 	case EOceanWeather::Rain:     L.Cover = 0.97f; L.Precip = 0.65f; L.Wind = 8.5f; L.Fog = 2.8f; L.Dark = 0.65f; L.Storm = 0.3f; break;
-	case EOceanWeather::Storm:    L.Cover = 1.f; L.Precip = 1.f; L.Wind = 13.f; L.Fog = 3.6f; L.Dark = 0.85f; L.Storm = 1.f; break;
+	// A gale: low racing cloud, driving rain and a huge sea, the odd flash of lightning.
+	case EOceanWeather::Storm:    L.Cover = 1.f; L.Precip = 0.85f; L.Wind = 15.f; L.Fog = 3.2f; L.Dark = 0.8f; L.Storm = 0.75f; L.Lightning = 0.25f; break;
 	case EOceanWeather::Fog:      L.Cover = 0.45f; L.Wind = 1.5f; L.Fog = 14.f; L.Dark = 0.25f; break;
+	// Towering black thunderheads, a downpour, lightning every few seconds; squally winds but less than a gale.
+	case EOceanWeather::Thunderstorm: L.Cover = 1.f; L.Precip = 1.f; L.Wind = 10.5f; L.Fog = 3.4f; L.Dark = 0.95f; L.Storm = 1.f; L.Lightning = 1.f; break;
 	default: break;
 	}
 	return L;
@@ -117,6 +147,7 @@ UOceanWeather::FLook UOceanWeather::CurrentLook() const
 	L.Fog = FMath::Exp(FMath::Lerp(FMath::Loge(A.Fog), FMath::Loge(B.Fog), T));
 	L.Dark = FMath::Lerp(A.Dark, B.Dark, T);
 	L.Storm = FMath::Lerp(A.Storm, B.Storm, T);
+	L.Lightning = FMath::Lerp(A.Lightning, B.Lightning, T);
 	return L;
 }
 
@@ -125,15 +156,18 @@ EOceanWeather UOceanWeather::PickNext(EOceanWeather From, float Hour)
 	using E = EOceanWeather;
 	// Fog mostly comes in the cool of the night and the early morning.
 	const float FogW = (Hour > 2.f && Hour < 10.f) ? 2.5f : 0.5f;
+	// Thunderstorms mostly build up in the heat of the afternoon.
+	const float ThunderW = (Hour > 12.f && Hour < 21.f) ? 2.f : 0.6f;
 	TArray<TPair<E, float>> Options;
 	switch (From)
 	{
 	case E::Clear:    Options = { { E::Fair, 0.55f }, { E::Cloudy, 0.25f }, { E::Fog, 0.12f * FogW } }; break;
 	case E::Fair:     Options = { { E::Clear, 0.35f }, { E::Cloudy, 0.45f }, { E::Rain, 0.1f }, { E::Fog, 0.06f * FogW } }; break;
-	case E::Cloudy:   Options = { { E::Fair, 0.35f }, { E::Overcast, 0.35f }, { E::Rain, 0.3f } }; break;
-	case E::Overcast: Options = { { E::Cloudy, 0.3f }, { E::Rain, 0.45f }, { E::Storm, 0.15f }, { E::Fog, 0.05f * FogW } }; break;
-	case E::Rain:     Options = { { E::Overcast, 0.35f }, { E::Cloudy, 0.3f }, { E::Storm, 0.25f }, { E::Fair, 0.1f } }; break;
-	case E::Storm:    Options = { { E::Rain, 0.6f }, { E::Overcast, 0.25f }, { E::Cloudy, 0.15f } }; break;
+	case E::Cloudy:   Options = { { E::Fair, 0.35f }, { E::Overcast, 0.35f }, { E::Rain, 0.3f }, { E::Thunderstorm, 0.08f * ThunderW } }; break;
+	case E::Overcast: Options = { { E::Cloudy, 0.3f }, { E::Rain, 0.45f }, { E::Storm, 0.15f }, { E::Thunderstorm, 0.08f * ThunderW }, { E::Fog, 0.05f * FogW } }; break;
+	case E::Rain:     Options = { { E::Overcast, 0.35f }, { E::Cloudy, 0.3f }, { E::Storm, 0.2f }, { E::Thunderstorm, 0.1f * ThunderW }, { E::Fair, 0.1f } }; break;
+	case E::Storm:    Options = { { E::Rain, 0.55f }, { E::Overcast, 0.2f }, { E::Cloudy, 0.1f }, { E::Thunderstorm, 0.15f } }; break;
+	case E::Thunderstorm: Options = { { E::Rain, 0.45f }, { E::Cloudy, 0.25f }, { E::Overcast, 0.2f }, { E::Fair, 0.1f } }; break;
 	default:          Options = { { E::Fair, 0.5f }, { E::Cloudy, 0.35f }, { E::Clear, 0.15f } }; break;
 	}
 	float Total = 0.f;
@@ -156,7 +190,7 @@ EOceanWeather UOceanWeather::PickNext(EOceanWeather From, float Hour)
 void UOceanWeather::StartSpell()
 {
 	float Minutes = Rng.FRandRange(MinSpellMinutes, FMath::Max(MinSpellMinutes, MaxSpellMinutes));
-	if (Current == EOceanWeather::Storm)
+	if (Current == EOceanWeather::Storm || Current == EOceanWeather::Thunderstorm)
 	{
 		Minutes *= 0.5f; // storms blow over quicker
 	}
@@ -181,6 +215,7 @@ void UOceanWeather::SetWeather(EOceanWeather Kind, bool bInstant)
 		SpellVeer = NextVeer;
 		const FLook L = LookOf(Kind);
 		Wetness = L.Precip > 0.f ? 0.85f : 0.f;
+		Puddles = L.Precip > 0.f ? 0.8f : 0.f;
 		bSnapNext = true;
 	}
 	else
@@ -210,11 +245,13 @@ void UOceanWeather::AnnounceChange() const
 	case EOceanWeather::Rain:     Text = TEXT("Dark clouds gather. Rain is on the way."); break;
 	case EOceanWeather::Storm:    Text = TEXT("A storm is brewing! Batten down the hatches!"); break;
 	case EOceanWeather::Fog:      Text = TEXT("A thick fog is rolling in."); break;
+	case EOceanWeather::Thunderstorm: Text = TEXT("Thunder rumbles in the distance. A thunderstorm is coming!"); break;
 	default: break;
 	}
 	if (Text)
 	{
-		OceanWorld->ShowMessage(Text, Next == EOceanWeather::Storm ? EOceanMessage::Warning : EOceanMessage::Info, 6.f);
+		const bool bWarn = Next == EOceanWeather::Storm || Next == EOceanWeather::Thunderstorm;
+		OceanWorld->ShowMessage(Text, bWarn ? EOceanMessage::Warning : EOceanMessage::Info, 6.f);
 	}
 }
 
@@ -253,6 +290,7 @@ void UOceanWeather::FindLevelPieces()
 				C->SetMaterial(CloudMID);
 				C->SetLayerBottomAltitude(1.4f);
 				C->SetLayerHeight(6.f);
+				C->SetViewSampleCountScale(1.2f); // smooth enough near the mountain tops
 				Clouds = C;
 			}
 			break;
@@ -325,7 +363,7 @@ void UOceanWeather::CreatePrecipMesh()
 void UOceanWeather::SampleSurroundings(const FVector& Camera, const FProcWorldGenerator* Gen, float Hour)
 {
 	using namespace OceanWeatherImpl;
-	bUnderwater = Camera.Z < -3.0;
+	bUnderwater = Camera.Z < double(SurfaceZ) - 3.0;
 	const double Now = Clock;
 	if (!Gen || (FVector::DistSquared(Camera, LastSampleAt) < 3000.0 * 3000.0 && Now - LastSampleTime < 0.25 && LastSampleTime >= 0.0))
 	{
@@ -363,7 +401,7 @@ void UOceanWeather::SampleSurroundings(const FVector& Camera, const FProcWorldGe
 	WaterTemperatureC = 25.f - 19.f * (1.f - FMath::Exp(-DepthM / 200.f)) + 2.f * FMath::Cos((Hour - 16.f) / 24.f * 2.f * PI) * FMath::Exp(-DepthM / 10.f);
 }
 
-void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, const FProcWorldGenerator* Generator, UOceanSkyCycle* Sky)
+void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe>& Generator, UOceanSkyCycle* Sky)
 {
 	using namespace OceanWeatherImpl;
 	UWorld* W = GetWorld();
@@ -412,10 +450,17 @@ void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, co
 		}
 	}
 	const FLook L = CurrentLook();
-	SampleSurroundings(CameraLocation, Generator, Hour);
+	SampleSurroundings(CameraLocation, Generator.Get(), Hour);
 	bNight = Sky && Sky->IsNight();
 	ApplyLook(L, CameraLocation, Dt, Sky ? Sky->GetDaylight() : 1.f, Hour);
-	UpdateLightning(L, Dt);
+	UpdateLightning(L, CameraLocation, Dt, Generator.Get());
+	// The sea after the wind (it reads the wind's direction and strength).
+	{
+		const double Veer = FMath::Lerp(double(SpellVeer), double(NextVeer), bChanging ? double(SmoothStep(0.f, 1.f, Blend)) : 0.0);
+		const double Angle = PrevailingAngle + Veer + 0.45 * Wander(Clock, 1.7);
+		const float Base = L.Wind * float(1.0 + 0.25 * Wander(Clock * 1.7, 5.3));
+		UpdateSea(CameraLocation, Dt, Base * 1.25f, L.Storm, Angle, Generator, Collection ? GetCollectionInstance() : nullptr);
+	}
 	if (Sky)
 	{
 		// Thick grey cloud takes the edge off the sunshine, hides the moon and the stars, and makes the day duller
@@ -440,7 +485,7 @@ void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, co
 		const float Grey = bUnderwater ? 0.f : FMath::Max(SmoothStep(0.55f, 1.f, Cover) * (0.45f + 0.55f * L.Dark), Fogginess * 0.6f);
 		const float Sat = 1.f - 0.42f * Grey;
 		Grade->Settings.ColorSaturation = FVector4(Sat, Sat, Sat, 1.f);
-		Grade->Settings.WhiteTemp = 6500.f + 1500.f * Grey;
+		Grade->Settings.WhiteTemp = 6500.f + 1000.f * Grey;
 	}
 	bSnapNext = false;
 
@@ -464,7 +509,7 @@ void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, co
 			}
 		}
 		UE_LOG(LogTemp, Display, TEXT("Weather: clouds drawn with %s (base %s, domain %d, cloud usage %d, mobility %d, layer %.1f+%.1f km): %s"), *GetPathNameSafe(Drawn),
-			*GetNameSafe(Base), Base ? int32(Base->MaterialDomain) : -1, Base ? int32(Base->bUsedWithVolumetricCloud) : -1, int32(Clouds->Mobility.GetValue()),
+			*GetNameSafe(Base), Base ? int32(Base->MaterialDomain) : -1, Base ? int32(Base->GetUsageByFlag(MATUSAGE_VolumetricCloud)) : -1, int32(Clouds->Mobility.GetValue()),
 			Clouds->LayerBottomAltitude, Clouds->LayerHeight, *Errors);
 	}
 
@@ -473,9 +518,10 @@ void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, co
 	if (Now - LastLog > 10.0)
 	{
 		LastLog = Now;
-		UE_LOG(LogTemp, Log, TEXT("Weather: %s (%s%s, %.0f s) cover %.2f precip %d %.2f wind %.1f m/s to %.0f deg temp %.1f C wet %.2f fog %.2f clouds %s mpc %s"),
+		UE_LOG(LogTemp, Log, TEXT("Weather: %s (%s%s, %.0f s) cover %.2f precip %d %.2f wind %.1f m/s to %.0f deg temp %.1f C wet %.2f puddles %.2f fog %.2f sand %.2f sea %.2f m (here %.2f m, shore %.0f m, surface %.0f cm) strikes %d clouds %s mpc %s"),
 			*GetWeatherName(), KindName(Current), bChanging ? *FString::Printf(TEXT(" -> %s %.2f"), KindName(Next), Blend) : TEXT(""), SpellLeft, Cover, int32(PrecipType),
-			PrecipAmount, WindNow, WindToYaw, TemperatureC, Wetness, Fogginess, Clouds.IsValid() ? TEXT("ours") : TEXT("level's"), Collection ? TEXT("yes") : TEXT("no"));
+			PrecipAmount, WindNow, WindToYaw, TemperatureC, Wetness, Puddles, Fogginess, SandBlow, SeaHsM, GetLocalWaveHeightM(), ShoreDistM, SurfaceZ, Strikes,
+			Clouds.IsValid() ? TEXT("ours") : TEXT("level's"), Collection ? TEXT("yes") : TEXT("no"));
 	}
 }
 
@@ -564,6 +610,26 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 	{
 		Wetness = 0.f;
 	}
+	// Puddles fill after a few minutes of steady rain and take a long while to dry up again.
+	if (PrecipType == EOceanPrecip::Rain && PrecipAmount > 0.f)
+	{
+		Puddles = FMath::Min(Puddles + Dt * PrecipAmount / 200.f, 1.f);
+	}
+	else
+	{
+		const float DrySeconds = 1100.f / (1.f + 1.5f * Daylight * (1.f - L.Cover) + 3.f * DesertShare);
+		Puddles = FMath::Max(Puddles - Dt / DrySeconds, 0.f);
+	}
+	if (bSnap)
+	{
+		Puddles = (PrecipType == EOceanPrecip::Rain) ? 0.8f : 0.f;
+	}
+	// A strong wind sets the dunes' sand streaming downwind (everywhere there is loose sand, seen from afar too).
+	SandBlow = Approach(SandBlow, bUnderwater ? 0.f : SmoothStep(7.5f, 14.f, Base * 1.1f), 4.f);
+	{
+		const double Speed = 120.0 + 70.0 * WindNow; // cm/s
+		SandDriftCm = FMath::Fmod(SandDriftCm + Speed * Dt, SandWrap);
+	}
 	Humidity = FMath::Clamp(BaseHumidity + 25.f * L.Precip + 30.f * Fogginess + 10.f * L.Cover - 1.2f * FMath::Max(TemperatureC - 22.f, 0.f), 8.f, 100.f);
 
 	// --- The haze ---
@@ -572,15 +638,23 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 		const float SandFog = PrecipType == EOceanPrecip::Sand ? PrecipAmount : 0.f;
 		// Falling snow hides the slopes it lands on if the haze is as thick as in the rain down below.
 		const float FogMul = PrecipType == EOceanPrecip::Snow ? FMath::Min(L.Fog, 1.6f) : L.Fog;
-		F->SetFogDensity(BaseFogDensity * FogMul * (1.f + 9.f * SandFog));
-		F->SetStartDistance(BaseFogStart * (1.f - Fogginess) * (1.f - SandFog));
+		// A short render distance: haze thick enough that the land has faded out by then (about 5% of it left).
+		// It starts part of the way out, so close by it is clear.
+		const float WeatherFog = BaseFogDensity * FogMul * (1.f + 9.f * SandFog);
+		const float ClearCm = RenderDistanceM * 100.f * 0.4f;
+		const float DistanceFog = RenderDistanceM < 9500.f ? 4300.f / (RenderDistanceM * 100.f - ClearCm) : 0.f;
+		const bool bDistanceHaze = DistanceFog > WeatherFog;
+		F->SetFogDensity(FMath::Max(WeatherFog, DistanceFog));
+		F->SetStartDistance(bDistanceHaze ? ClearCm : BaseFogStart * (1.f - Fogginess) * (1.f - SandFog));
 		if (BaseFogColor.IsAlmostBlack())
 		{
 			// (The haze takes its blue from the sky. Under a grey sky it greys, and blown sand adds its own colour.)
 			const float Day = FMath::Max(Daylight, 0.05f);
 			const float GreyAmt = SmoothStep(0.6f, 1.f, L.Cover) * (0.3f + 0.7f * L.Dark) * Day * 0.35f;
 			const float Glow = SandFog * Day * 1.8f;
-			F->SetFogInscatteringColor(FLinearColor(0.3f * GreyAmt + 0.42f * Glow, 0.31f * GreyAmt + 0.3f * Glow, 0.32f * GreyAmt + 0.15f * Glow));
+			// (The haze that closes in a short render distance is the white of the horizon.)
+			const float White = bDistanceHaze ? Day * 0.3f : 0.f;
+			F->SetFogInscatteringColor(FLinearColor(0.3f * GreyAmt + 0.42f * Glow + 0.62f * White, 0.31f * GreyAmt + 0.3f * Glow + 0.78f * White, 0.32f * GreyAmt + 0.15f * Glow + 0.95f * White));
 		}
 	}
 
@@ -628,6 +702,12 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 	// --- Into the materials ---
 	WindPhase += Dt * (0.7 + 0.06 * WindNow);
 	CloudOffsetKm += Dir * double(Base * 1.6f + 4.f) * Dt / 1000.0;
+	// The higher clouds go faster and a little off the low ones' track, so clouds drift into each other and merge.
+	{
+		const double A2 = FMath::DegreesToRadians(35.0);
+		const FVector2D Dir2(Dir.X * FMath::Cos(A2) - Dir.Y * FMath::Sin(A2), Dir.X * FMath::Sin(A2) + Dir.Y * FMath::Cos(A2));
+		CloudOffset2Km += Dir2 * double(Base * 1.6f + 4.f) * 1.6 * Dt / 1000.0;
+	}
 	if (Collection)
 	{
 		if (UMaterialParameterCollectionInstance* P = GetCollectionInstance())
@@ -637,14 +717,18 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 			P->SetScalarParameterValue(OceanWeatherImpl::WindPhase, float(FMath::Fmod(WindPhase, 100000.0)));
 			P->SetScalarParameterValue(Gust, G);
 			P->SetScalarParameterValue(OceanWeatherImpl::Wetness, Wetness);
-			P->SetScalarParameterValue(Waves, FMath::Lerp(0.55f, 1.9f, SmoothStep(1.f, 18.f, SeaWind)));
+			P->SetScalarParameterValue(Waves, FMath::Lerp(0.55f, 1.3f, SmoothStep(1.f, 18.f, SeaWind)));
 			P->SetScalarParameterValue(Whitecaps, SmoothStep(7.f, 16.f, SeaWind));
 
 			P->SetVectorParameterValue(PrecipOrigin, FLinearColor(float(Origin.X), float(Origin.Y), float(Origin.Z), float(Camera.Z)));
 			P->SetVectorParameterValue(PrecipVel, FLinearColor(float(Vel.X), float(Vel.Y), float(Vel.Z), Kind));
 			P->SetVectorParameterValue(PrecipBox, FLinearColor(float(Box.X), float(Box.Y), float(Box.Z), 0.f));
 			P->SetScalarParameterValue(OceanWeatherImpl::PrecipAmount, bShowDrops ? PrecipAmount : 0.f);
-			P->SetScalarParameterValue(PrecipLight, FMath::Lerp(0.04f, 0.55f, Daylight) * (1.f - 0.3f * L.Dark) + 1.2f * LightningFlash);
+			P->SetScalarParameterValue(PrecipLight, FMath::Lerp(0.04f, 0.55f, Daylight) * (1.f - 0.3f * L.Dark) + 0.4f * LightningFlash);
+			P->SetScalarParameterValue(OceanWeatherImpl::Puddles, Puddles);
+			P->SetScalarParameterValue(RainRipples, PrecipType == EOceanPrecip::Rain ? PrecipAmount : 0.f);
+			P->SetVectorParameterValue(SandDrift, FLinearColor(float(SandDriftCm), 0.f, 0.f, 0.f));
+			P->SetScalarParameterValue(OceanWeatherImpl::SandBlow, SandBlow);
 		}
 	}
 	if (CloudMID)
@@ -653,6 +737,10 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 		CloudMID->SetVectorParameterValue(CloudOffset, FLinearColor(float(FMath::Fmod(CloudOffsetKm.X, 1000.0)), float(FMath::Fmod(CloudOffsetKm.Y, 1000.0)), 0.f, 0.f));
 		CloudMID->SetScalarParameterValue(CloudDark, L.Dark);
 		CloudMID->SetScalarParameterValue(CloudStorm, L.Storm);
+		CloudMID->SetVectorParameterValue(CloudOffset2, FLinearColor(float(FMath::Fmod(CloudOffset2Km.X, 1000.0)), float(FMath::Fmod(CloudOffset2Km.Y, 1000.0)), 0.f, 0.f));
+		// The lightning lights up the clouds round the bolt from inside.
+		CloudMID->SetVectorParameterValue(CloudFlash, FLinearColor(float(BoltAt.X * 1e-5), float(BoltAt.Y * 1e-5), 3.5f, 0.f));
+		CloudMID->SetScalarParameterValue(FName(TEXT("FlashGlow")), CloudGlow * 6.f);
 	}
 }
 
@@ -662,14 +750,40 @@ UMaterialParameterCollectionInstance* UOceanWeather::GetCollectionInstance() con
 	return (W && Collection) ? W->GetParameterCollectionInstance(Collection) : nullptr;
 }
 
-void UOceanWeather::UpdateLightning(const FLook& L, float Dt)
+void UOceanWeather::UpdateLightning(const FLook& L, const FVector& Camera, float Dt, const FProcWorldGenerator* Gen)
 {
-	// Now and then in a storm a flash lights the land for a moment (two or three flickers).
+	using namespace OceanWeatherImpl;
+	// -OceanWorldLightningNow: a strike every couple of seconds (for the screenshot tour).
+	static const bool bTestStrikes = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldLightningNow"));
 	LightningWait -= Dt;
-	if (L.Storm > 0.6f && !bUnderwater && LightningWait <= 0.f)
+	if (L.Lightning > 0.05f && !bUnderwater && !bInCave && LightningWait <= 0.f)
 	{
-		LightningLeft = Rng.FRandRange(0.2f, 0.45f);
-		LightningWait = Rng.FRandRange(5.f, 16.f) / L.Storm;
+		LightningLeft = Rng.FRandRange(0.3f, 0.55f);
+		LightningWait = bTestStrikes ? 4.f : Rng.FRandRange(4.f, 14.f) / L.Lightning;
+		// Somewhere round the player, mostly a few kilometres off, now and then close by.
+		float Yaw = Rng.FRandRange(0.f, 2.f * PI);
+		if (bTestStrikes)
+		{
+			// In front of the camera, held long enough for the screenshot.
+			const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+			Yaw = (PC && PC->PlayerCameraManager) ? FMath::DegreesToRadians(PC->PlayerCameraManager->GetCameraRotation().Yaw) + Rng.FRandRange(-0.3f, 0.3f) : Yaw;
+			LightningLeft = 3.f;
+		}
+		const float DistM = bTestStrikes ? Rng.FRandRange(1800.f, 3500.f) : FMath::Lerp(700.f, 9000.f, FMath::Sqrt(Rng.FRand()));
+		FVector Strike = Camera + FVector(FMath::Cos(Yaw), FMath::Sin(Yaw), 0.f) * DistM * 100.f;
+		Strike.Z = Gen ? FMath::Max(Gen->GetHeight(Strike.X, Strike.Y), 0.0) : 0.0;
+		BoltAt = Strike;
+		++Strikes;
+		// Some flashes stay inside the clouds; most come down as a bolt.
+		const bool bBolt = bTestStrikes || Rng.FRand() < 0.7f;
+		LightningPeak = bBolt ? 1.f : 0.55f;
+		if (bBolt)
+		{
+			MakeBolt(Strike, FMath::Max(Strike.Z + 40000.0, 175000.0), Camera);
+		}
+		// The thunder comes later, at the speed of sound.
+		const float HeardM = float(FVector::Dist(Camera, Strike) * 0.01);
+		Thunders.Add({ HeardM / 343.f, HeardM });
 		if (!Lightning && GetOwner())
 		{
 			Lightning = NewObject<UDirectionalLightComponent>(GetOwner(), TEXT("Lightning"));
@@ -684,7 +798,9 @@ void UOceanWeather::UpdateLightning(const FLook& L, float Dt)
 		}
 		if (Lightning)
 		{
-			Lightning->SetWorldRotation(FRotator(Rng.FRandRange(-80.f, -50.f), Rng.FRandRange(0.f, 360.f), 0.f));
+			// Lit from the bolt's side, from high up.
+			const FVector ToCamera = (Camera - Strike).GetSafeNormal2D();
+			Lightning->SetWorldRotation(FRotator(Rng.FRandRange(-75.f, -45.f), FMath::RadiansToDegrees(FMath::Atan2(ToCamera.Y, ToCamera.X)), 0.f));
 		}
 	}
 	if (LightningLeft > 0.f)
@@ -698,6 +814,13 @@ void UOceanWeather::UpdateLightning(const FLook& L, float Dt)
 	{
 		LightningFlash = 0.f;
 	}
+	// The clouds' glow swells and dies smoothly (they are drawn over several frames: flickering breaks them into dots).
+	{
+		const float Want = LightningLeft > 0.f ? LightningPeak * FMath::Clamp(LightningLeft / 0.3f, 0.f, 1.f) : 0.f;
+		CloudGlow = FMath::Lerp(CloudGlow, Want, FMath::Clamp(Dt / (Want > CloudGlow ? 0.04f : 0.15f), 0.f, 1.f));
+	}
+	// Far strikes light the land less.
+	const float Near = 1.f - 0.6f * SmoothStep(1000.f, 9000.f, float(FVector::Dist2D(Camera, BoltAt) * 0.01));
 	if (Lightning)
 	{
 		const bool bOn = LightningFlash > 0.f;
@@ -705,8 +828,208 @@ void UOceanWeather::UpdateLightning(const FLook& L, float Dt)
 		{
 			Lightning->SetVisibility(bOn);
 		}
-		Lightning->SetIntensity(28.f * LightningFlash);
+		// (Held for the screenshots, it is dimmer: the eye would get used to it and everything else go black.)
+		Lightning->SetIntensity((bTestStrikes ? 3.f : 28.f) * LightningFlash * LightningPeak * Near);
 	}
+	if (BoltMesh)
+	{
+		const bool bOn = LightningFlash > 0.f && LightningPeak > 0.9f;
+		if (BoltMesh->IsVisible() != bOn)
+		{
+			BoltMesh->SetVisibility(bOn);
+		}
+		if (BoltMID)
+		{
+			BoltMID->SetScalarParameterValue(TEXT("Glow"), LightningFlash);
+		}
+	}
+	// Thunder on its way.
+	for (int32 i = Thunders.Num() - 1; i >= 0; --i)
+	{
+		Thunders[i].Delay -= Dt;
+		if (Thunders[i].Delay <= 0.f)
+		{
+			PlayThunder(Thunders[i].DistanceM);
+			Thunders.RemoveAtSwap(i);
+		}
+	}
+}
+
+void UOceanWeather::MakeBolt(const FVector& Strike, double CloudBaseZ, const FVector& Camera)
+{
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return;
+	}
+	if (!BoltMesh)
+	{
+		UMaterialInterface* Mat = LightningMaterial.LoadSynchronous();
+		if (!Mat)
+		{
+			return;
+		}
+		BoltMesh = NewObject<UProceduralMeshComponent>(Owner, TEXT("LightningBolt"));
+		BoltMesh->SetUsingAbsoluteLocation(true);
+		BoltMesh->SetUsingAbsoluteRotation(true);
+		BoltMesh->SetUsingAbsoluteScale(true);
+		BoltMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		BoltMesh->SetCastShadow(false);
+		BoltMesh->SetCanEverAffectNavigation(false);
+		BoltMesh->bAffectDistanceFieldLighting = false;
+		BoltMesh->bAffectDynamicIndirectLighting = false;
+		BoltMesh->bVisibleInRayTracing = false;
+		BoltMesh->bVisibleInReflectionCaptures = false;
+		BoltMesh->bVisibleInRealTimeSkyCaptures = false;
+		BoltMesh->SetupAttachment(Owner->GetRootComponent());
+		BoltMesh->RegisterComponent();
+		BoltMID = UMaterialInstanceDynamic::Create(Mat, this);
+		BoltMesh->SetVisibility(false);
+	}
+	// The main channel: the line from the cloud to the ground, broken up again and again (midpoint displacement)
+	// into a jagged path; a few branches fork off it and die away.
+	auto Jag = [this](const FVector& A, const FVector& B, int32 Levels, float Rough)
+	{
+		TArray<FVector> Pts = { A, B };
+		for (int32 l = 0; l < Levels; ++l)
+		{
+			TArray<FVector> Finer;
+			Finer.Reserve(Pts.Num() * 2);
+			for (int32 i = 0; i + 1 < Pts.Num(); ++i)
+			{
+				const FVector Mid = (Pts[i] + Pts[i + 1]) * 0.5;
+				const double Len = FVector::Dist(Pts[i], Pts[i + 1]);
+				const FVector Off(Rng.FRandRange(-1.f, 1.f), Rng.FRandRange(-1.f, 1.f), Rng.FRandRange(-0.3f, 0.3f));
+				Finer.Add(Pts[i]);
+				Finer.Add(Mid + Off * Len * Rough);
+			}
+			Finer.Add(Pts.Last());
+			Pts = MoveTemp(Finer);
+		}
+		return Pts;
+	};
+	const FVector Top = FVector(Strike.X + Rng.FRandRange(-30000.f, 30000.f), Strike.Y + Rng.FRandRange(-30000.f, 30000.f), CloudBaseZ);
+	TArray<TArray<FVector>> Strokes;
+	TArray<float> Bright;
+	Strokes.Add(Jag(Top, Strike, 7, 0.22f));
+	Bright.Add(1.f);
+	const int32 NumBranches = Rng.RandRange(3, 6);
+	const double BoltLen = FVector::Dist(Top, Strike);
+	for (int32 b = 0; b < NumBranches; ++b)
+	{
+		const TArray<FVector>& Main = Strokes[0];
+		const int32 From = Rng.RandRange(Main.Num() / 10, Main.Num() * 6 / 10);
+		const FVector Start = Main[From];
+		const FVector Down = (Main.Last() - Start).GetSafeNormal();
+		const FVector Side = FVector(Rng.FRandRange(-1.f, 1.f), Rng.FRandRange(-1.f, 1.f), 0.f).GetSafeNormal();
+		const FVector End = Start + (Down * 0.6 + Side * 0.8).GetSafeNormal() * BoltLen * Rng.FRandRange(0.12f, 0.3f);
+		Strokes.Add(Jag(Start, End, 5, 0.25f));
+		Bright.Add(Rng.FRandRange(0.3f, 0.55f));
+	}
+	// Ribbons facing the camera, a few pixels wide wherever they are; UV x runs across, UV y is the brightness.
+	TArray<FVector> Verts;
+	TArray<int32> Tris;
+	TArray<FVector> Normals;
+	TArray<FVector2D> UV;
+	for (int32 s = 0; s < Strokes.Num(); ++s)
+	{
+		const TArray<FVector>& Pts = Strokes[s];
+		const int32 Base = Verts.Num();
+		for (int32 i = 0; i < Pts.Num(); ++i)
+		{
+			const FVector Along = Pts[FMath::Min(i + 1, Pts.Num() - 1)] - Pts[FMath::Max(i - 1, 0)];
+			const FVector ToCam = Camera - Pts[i];
+			const double W = FMath::Max(ToCam.Size() * 0.0016, 120.0) * (s == 0 ? 1.0 : 0.6);
+			const FVector Side = FVector::CrossProduct(Along, ToCam).GetSafeNormal() * W;
+			// Branches fade out towards their tips.
+			const float B = Bright[s] * (s == 0 ? 1.f : 1.f - float(i) / Pts.Num());
+			Verts.Add(Pts[i] - Side - Strike);
+			Verts.Add(Pts[i] + Side - Strike);
+			UV.Add(FVector2D(0.0, B));
+			UV.Add(FVector2D(1.0, B));
+			Normals.Add(ToCam.GetSafeNormal());
+			Normals.Add(ToCam.GetSafeNormal());
+			if (i > 0)
+			{
+				const int32 V = Base + i * 2;
+				Tris.Append({ V - 2, V - 1, V + 1, V - 2, V + 1, V });
+			}
+		}
+	}
+	BoltMesh->SetWorldLocation(Strike);
+	BoltMesh->CreateMeshSection_LinearColor(0, Verts, Tris, Normals, UV, TArray<FLinearColor>(), TArray<FProcMeshTangent>(), false);
+	BoltMesh->SetMaterial(0, BoltMID);
+}
+
+void UOceanWeather::PlayThunder(float DistanceM)
+{
+	using namespace OceanWeatherImpl;
+	UWorld* W = GetWorld();
+	if (!W || bUnderwater)
+	{
+		return;
+	}
+	// Thunder made up on the spot: low rumbling noise (white noise through two smoothing filters) swelling in a few
+	// rolls; a close strike starts with a sharp crack. Far thunder is longer, deeper and quieter.
+	const int32 Rate = 22050;
+	const float Far = SmoothStep(500.f, 8000.f, DistanceM);
+	const float Seconds = FMath::Lerp(3.5f, 7.5f, Far);
+	const int32 N = int32(Rate * Seconds);
+	FRandomStream R(Rng.RandHelper(1 << 30));
+	struct FRoll { float At, Rise, Fall, Gain; };
+	TArray<FRoll> Rolls;
+	const int32 NumRolls = R.RandRange(3, 6);
+	for (int32 i = 0; i < NumRolls; ++i)
+	{
+		FRoll Roll;
+		Roll.At = i == 0 ? 0.f : float(R.FRandRange(0.1f, Seconds * 0.55f));
+		Roll.Rise = float(R.FRandRange(0.04f, 0.25f)) + 0.3f * Far;
+		Roll.Fall = float(R.FRandRange(0.5f, 1.4f)) + Far;
+		Roll.Gain = float(R.FRandRange(0.4f, 1.f));
+		Rolls.Add(Roll);
+	}
+	const float Crack = 1.f - SmoothStep(300.f, 2200.f, DistanceM);
+	const float Smooth = FMath::Lerp(0.05f, 0.018f, Far);
+	TArray<float> Mix;
+	Mix.SetNumUninitialized(N);
+	float Lp1 = 0.f, Lp2 = 0.f, Peak = 1e-6f;
+	for (int32 i = 0; i < N; ++i)
+	{
+		const float T = float(i) / Rate;
+		const float White = R.FRandRange(-1.f, 1.f);
+		Lp1 += Smooth * (White - Lp1);
+		Lp2 += Smooth * (Lp1 - Lp2);
+		float Env = 0.f;
+		for (const FRoll& Ro : Rolls)
+		{
+			const float Dt = T - Ro.At;
+			if (Dt > 0.f)
+			{
+				Env += Ro.Gain * FMath::Min(Dt / Ro.Rise, 1.f) * FMath::Exp(-FMath::Max(Dt - Ro.Rise, 0.f) / Ro.Fall);
+			}
+		}
+		// Fade out at the very end so it doesn't click.
+		Env *= FMath::Clamp((Seconds - T) / 0.4f, 0.f, 1.f);
+		const float Snap = Crack * FMath::Exp(-T / 0.09f) * (White - Lp1) * 0.6f;
+		Mix[i] = Lp2 * 14.f * Env + Snap;
+		Peak = FMath::Max(Peak, FMath::Abs(Mix[i]));
+	}
+	TArray<int16> Pcm;
+	Pcm.SetNumUninitialized(N);
+	for (int32 i = 0; i < N; ++i)
+	{
+		Pcm[i] = int16(FMath::Clamp(Mix[i] / Peak * 0.95f, -1.f, 1.f) * 32000.f);
+	}
+	USoundWaveProcedural* Wave = NewObject<USoundWaveProcedural>(this);
+	Wave->SetSampleRate(Rate);
+	Wave->NumChannels = 1;
+	Wave->Duration = Seconds;
+	Wave->SoundGroup = SOUNDGROUP_Default;
+	Wave->bLooping = false;
+	Wave->QueueAudio(reinterpret_cast<const uint8*>(Pcm.GetData()), Pcm.Num() * sizeof(int16));
+	const float Volume = FMath::Lerp(1.f, 0.3f, Far);
+	UGameplayStatics::PlaySound2D(this, Wave, Volume);
+	UE_LOG(LogTemp, Log, TEXT("Weather: thunder from %.0f m (%.1f s, volume %.2f)"), DistanceM, Seconds, Volume);
 }
 
 FString UOceanWeather::GetWeatherName() const
@@ -715,18 +1038,24 @@ FString UOceanWeather::GetWeatherName() const
 	{
 		return TEXT("Under the sea");
 	}
-	const bool bStormy = LookOf(Current).Storm > 0.6f || (bChanging && Blend > 0.5f && LookOf(Next).Storm > 0.6f);
+	const EOceanWeather Shown = (bChanging && Blend > 0.5f) ? Next : Current;
+	const bool bThunder = Shown == EOceanWeather::Thunderstorm;
+	const bool bGale = Shown == EOceanWeather::Storm || WindMean >= 17.2f;
 	if (PrecipType == EOceanPrecip::Rain && PrecipAmount > 0.02f)
 	{
-		if (bStormy)
+		if (bThunder)
 		{
 			return TEXT("Thunderstorm");
+		}
+		if (bGale)
+		{
+			return TEXT("Storm");
 		}
 		return PrecipAmount < 0.3f ? TEXT("Light rain") : (PrecipAmount < 0.7f ? TEXT("Rain") : TEXT("Heavy rain"));
 	}
 	if (PrecipType == EOceanPrecip::Snow && PrecipAmount > 0.02f)
 	{
-		return bStormy ? TEXT("Blizzard") : (PrecipAmount < 0.3f ? TEXT("Light snow") : TEXT("Snow"));
+		return (bThunder || bGale) ? TEXT("Blizzard") : (PrecipAmount < 0.3f ? TEXT("Light snow") : TEXT("Snow"));
 	}
 	if (PrecipType == EOceanPrecip::Sand && PrecipAmount > 0.02f)
 	{
@@ -742,7 +1071,7 @@ FString UOceanWeather::GetWeatherName() const
 	}
 	if (bRainDriesUp)
 	{
-		return TEXT("Dry rain clouds");
+		return bThunder ? TEXT("Dry thunderstorm") : TEXT("Dry rain clouds");
 	}
 	if (Cover < 0.15f)
 	{
@@ -766,6 +1095,7 @@ const TCHAR* UOceanWeather::KindName(EOceanWeather Kind)
 	case EOceanWeather::Rain: return TEXT("rain");
 	case EOceanWeather::Storm: return TEXT("storm");
 	case EOceanWeather::Fog: return TEXT("fog");
+	case EOceanWeather::Thunderstorm: return TEXT("thunderstorm");
 	default: return TEXT("?");
 	}
 }
@@ -800,4 +1130,234 @@ const TCHAR* UOceanWeather::BeaufortSigns(int32 Force, bool bAtSea)
 		TEXT("Nothing stands") };
 	const int32 F = FMath::Clamp(Force, 0, 12);
 	return bAtSea ? Sea[F] : Land[F];
+}
+
+// ----------------------------------------------------------------------------------------------------
+// The sea
+// ----------------------------------------------------------------------------------------------------
+
+float UOceanWeather::ShoreAt(double X, double Y, float* OutDistM) const
+{
+	if (OutDistM)
+	{
+		*OutDistM = -1.f;
+	}
+	if (Shore.Res <= 0 || Shore.Values.Num() != Shore.Res * Shore.Res)
+	{
+		return 1.f;
+	}
+	// The same bilinear look-up the materials make.
+	const double U = ((X - Shore.Center.X) / Shore.SizeCm + 0.5) * Shore.Res - 0.5;
+	const double V = ((Y - Shore.Center.Y) / Shore.SizeCm + 0.5) * Shore.Res - 0.5;
+	if (U < 0.0 || V < 0.0 || U > Shore.Res - 1.0 || V > Shore.Res - 1.0)
+	{
+		return 1.f;
+	}
+	const int32 X0 = FMath::Min(int32(U), Shore.Res - 2), Y0 = FMath::Min(int32(V), Shore.Res - 2);
+	const double Fx = U - X0, Fy = V - Y0;
+	auto At = [this](int32 Ix, int32 Iy) { return double(Shore.Values[Iy * Shore.Res + Ix]) / 255.0; };
+	const double Value = FMath::Lerp(FMath::Lerp(At(X0, Y0), At(X0 + 1, Y0), Fx), FMath::Lerp(At(X0, Y0 + 1), At(X0 + 1, Y0 + 1), Fx), Fy);
+	if (OutDistM && Value < 0.999)
+	{
+		*OutDistM = float(Value * OceanWaves::ShoreRampCm * 0.01);
+	}
+	return float(OceanWaves::ShoreCurve(Value));
+}
+
+void UOceanWeather::UpdateSea(const FVector& Camera, float Dt, float SeaWind, float StormAmt, double WindAngle,
+	const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe>& Gen, UMaterialParameterCollectionInstance* P)
+{
+	using namespace OceanWeatherImpl;
+	// --- How big the sea is ---
+	// A sea that has had time to build up under this wind (about the open-ocean rule of thumb, kept a bit smaller),
+	// bigger still in a storm's squalls. It builds up over a minute or two and dies down slower.
+	const float Target = FMath::Clamp(0.25f + 0.018f * SeaWind * SeaWind, 0.25f, 7.f) * (1.f + 0.2f * StormAmt);
+	static const float ForcedHs = []() { float V = -1.f; FParse::Value(FCommandLine::Get(), TEXT("OceanWorldWaves="), V); return V; }();
+	if (ForcedHs >= 0.f)
+	{
+		SeaHsM = ForcedHs;
+	}
+	else if (bSnapNext || WaveClock == 0.0)
+	{
+		SeaHsM = Target;
+	}
+	else
+	{
+		SeaHsM = FMath::Lerp(SeaHsM, Target, FMath::Clamp(Dt / (Target > SeaHsM ? 70.f : 140.f), 0.f, 1.f));
+	}
+
+	// --- The waves ---
+	// They run with the wind, but swing round only slowly when it turns (old swell keeps rolling).
+	if (WaveAngle > 1e8 || bSnapNext)
+	{
+		WaveAngle = WindAngle;
+	}
+	else
+	{
+		const double Diff = FMath::UnwindRadians(WindAngle - WaveAngle);
+		WaveAngle += FMath::Clamp(Diff, -0.0006 * Dt, 0.0006 * Dt);
+	}
+	const bool bFirst = WaveClock == 0.0;
+	if (bFirst)
+	{
+		for (int32 i = 0; i < OceanWaves::Num; ++i)
+		{
+			WaveSet[i].Phase = OceanWaves::StartPhase[i];
+		}
+	}
+	OceanWaves::Make(SeaHsM * 100.0, WaveAngle, WaveSet);
+	WaveClock += Dt;
+	// The origin follows the camera on a coarse grid; when it moves, each wave's phase there moves with it.
+	FVector2D& Origin = WaveOriginCm;
+	const FVector2D NewOrigin(FMath::RoundToDouble(Camera.X / OceanWaves::OriginGrid) * OceanWaves::OriginGrid,
+		FMath::RoundToDouble(Camera.Y / OceanWaves::OriginGrid) * OceanWaves::OriginGrid);
+	const bool bOriginMoved = NewOrigin != Origin;
+	for (int32 i = 0; i < OceanWaves::Num; ++i)
+	{
+		OceanWaves::FWave& W = WaveSet[i];
+		double Ph = W.Phase - W.Omega * Dt;
+		if (bOriginMoved && Origin.X < 1e29)
+		{
+			Ph += W.K * FVector2D::DotProduct(W.Dir, NewOrigin - Origin);
+		}
+		else if (bOriginMoved)
+		{
+			// The very first origin: the same waves as if it were at the middle of the world.
+			Ph += W.K * FVector2D::DotProduct(W.Dir, NewOrigin);
+		}
+		W.Phase = FMath::Fmod(Ph, 2.0 * PI);
+		if (W.Phase < 0.0)
+		{
+			W.Phase += 2.0 * PI;
+		}
+	}
+	Origin = NewOrigin;
+
+	// --- The shore map (built in the background round the camera, again when the camera has gone a long way) ---
+	if (bShoreJobRunning && ShoreJob.IsReady())
+	{
+		bShoreJobRunning = false;
+		FShoreMap Map = ShoreJob.Get();
+		if (Map.Res > 0 && Map.Values.Num() == Map.Res * Map.Res)
+		{
+			UTexture2D* Tex = UTexture2D::CreateTransient(Map.Res, Map.Res, PF_G8, TEXT("ShoreDistance"));
+			if (Tex)
+			{
+				Tex->SRGB = false;
+				Tex->Filter = TF_Bilinear;
+				Tex->AddressX = TA_Clamp;
+				Tex->AddressY = TA_Clamp;
+				Tex->NeverStream = true;
+				FTexture2DMipMap& Mip = Tex->GetPlatformData()->Mips[0];
+				void* Data = Mip.BulkData.Lock(LOCK_READ_WRITE);
+				FMemory::Memcpy(Data, Map.Values.GetData(), Map.Values.Num());
+				Mip.BulkData.Unlock();
+				Tex->UpdateResource();
+				ShoreTex = Tex;
+				Shore = MoveTemp(Map);
+				UE_LOG(LogTemp, Log, TEXT("Weather: shore map ready round %.0f, %.0f km"), Shore.Center.X * 1e-5, Shore.Center.Y * 1e-5);
+			}
+		}
+	}
+	const bool bNeedMap = Shore.Res == 0 || FVector2D::Distance(FVector2D(Camera.X, Camera.Y), Shore.Center) > ShoreRebuildCm;
+	if (bNeedMap && !bShoreJobRunning && Gen.IsValid())
+	{
+		bShoreJobRunning = true;
+		const FVector2D Center(FMath::RoundToDouble(Camera.X / OceanWaves::OriginGrid) * OceanWaves::OriginGrid,
+			FMath::RoundToDouble(Camera.Y / OceanWaves::OriginGrid) * OceanWaves::OriginGrid);
+		TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> G = Gen;
+		ShoreJob = Async(EAsyncExecution::ThreadPool, [G, Center]()
+		{
+			FShoreMap Map;
+			Map.Center = Center;
+			Map.SizeCm = ShoreSizeCm;
+			Map.Res = ShoreRes;
+			const int32 R = ShoreRes;
+			const double Texel = ShoreSizeCm / R;
+			// Land (and the shallows right at the beach) is 0; the sea starts far away, then the distance to the
+			// nearest land spreads out from it (two sweeps of a chamfer distance transform, in texels).
+			TArray<float> Dist;
+			Dist.SetNumUninitialized(R * R);
+			ParallelFor(R, [&](int32 y)
+			{
+				const double Wy = Center.Y + ((y + 0.5) / R - 0.5) * ShoreSizeCm;
+				for (int32 x = 0; x < R; ++x)
+				{
+					const double Wx = Center.X + ((x + 0.5) / R - 0.5) * ShoreSizeCm;
+					Dist[y * R + x] = G->GetHeight(Wx, Wy) > -30.0 ? 0.f : 1e9f;
+				}
+			}, EParallelForFlags::BackgroundPriority); // (no hurry: the game's own work goes first)
+			const float D1 = 1.f, D2 = 1.41421356f;
+			for (int32 y = 0; y < R; ++y)
+			{
+				for (int32 x = 0; x < R; ++x)
+				{
+					float& D = Dist[y * R + x];
+					if (x > 0) D = FMath::Min(D, Dist[y * R + x - 1] + D1);
+					if (y > 0)
+					{
+						D = FMath::Min(D, Dist[(y - 1) * R + x] + D1);
+						if (x > 0) D = FMath::Min(D, Dist[(y - 1) * R + x - 1] + D2);
+						if (x + 1 < R) D = FMath::Min(D, Dist[(y - 1) * R + x + 1] + D2);
+					}
+				}
+			}
+			for (int32 y = R - 1; y >= 0; --y)
+			{
+				for (int32 x = R - 1; x >= 0; --x)
+				{
+					float& D = Dist[y * R + x];
+					if (x + 1 < R) D = FMath::Min(D, Dist[y * R + x + 1] + D1);
+					if (y + 1 < R)
+					{
+						D = FMath::Min(D, Dist[(y + 1) * R + x] + D1);
+						if (x + 1 < R) D = FMath::Min(D, Dist[(y + 1) * R + x + 1] + D2);
+						if (x > 0) D = FMath::Min(D, Dist[(y + 1) * R + x - 1] + D2);
+					}
+				}
+			}
+			Map.Values.SetNumUninitialized(R * R);
+			for (int32 i = 0; i < R * R; ++i)
+			{
+				const double Cm = double(Dist[i]) * Texel;
+				Map.Values[i] = uint8(FMath::Clamp(FMath::RoundToInt32(Cm / OceanWaves::ShoreRampCm * 255.0), 0, 255));
+			}
+			return Map;
+		});
+	}
+
+	// --- Here ---
+	ShoreHere = ShoreAt(Camera.X, Camera.Y, &ShoreDistM);
+	SurfaceZ = float(OceanWaves::HeightAt(WaveSet, Camera.X - Origin.X, Camera.Y - Origin.Y, ShoreHere));
+
+	// --- Into the materials ---
+	if (P)
+	{
+		for (int32 i = 0; i < OceanWaves::Num; ++i)
+		{
+			const OceanWaves::FWave& W = WaveSet[i];
+			P->SetVectorParameterValue(WaveName(i, false), FLinearColor(float(W.Dir.X), float(W.Dir.Y), float(W.K), float(W.Amp)));
+			P->SetVectorParameterValue(WaveName(i, true), FLinearColor(float(W.Phase), float(W.Q), float(OceanWaves::MeshReach(i)), 0.f));
+		}
+		P->SetVectorParameterValue(WaveOrigin, FLinearColor(float(Origin.X), float(Origin.Y), 0.f, 0.f));
+		P->SetVectorParameterValue(ShoreOrigin, FLinearColor(float(Shore.Center.X), float(Shore.Center.Y), float(FMath::Max(Shore.SizeCm, 1.0)), (ShoreTex && Shore.Res > 0) ? 1.f : 0.f));
+	}
+}
+
+float UOceanWeather::GetSurfaceAt(double X, double Y) const
+{
+	return WaveOriginCm.X < 1e29 ? float(OceanWaves::HeightAt(WaveSet, X - WaveOriginCm.X, Y - WaveOriginCm.Y, ShoreAt(X, Y))) : 0.f;
+}
+
+const TCHAR* UOceanWeather::SeaStateName(float HsM)
+{
+	// The sailors' (Douglas) sea state scale.
+	if (HsM < 0.1f) return TEXT("Calm");
+	if (HsM < 0.5f) return TEXT("Smooth");
+	if (HsM < 1.25f) return TEXT("Slight");
+	if (HsM < 2.5f) return TEXT("Moderate");
+	if (HsM < 4.f) return TEXT("Rough");
+	if (HsM < 6.f) return TEXT("Very rough");
+	if (HsM < 9.f) return TEXT("High");
+	return TEXT("Very high");
 }

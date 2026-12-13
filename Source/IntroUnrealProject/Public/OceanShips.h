@@ -72,8 +72,12 @@ struct INTROUNREALPROJECT_API FOceanShipSpec
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Model") float SternCastleM = 0.f;
 	/** A raised deck at the bow. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Model") float Forecastle = 0.f;
-	/** Gun ports along each side (painted on). */
+	/** Guns along each side in each row (a cannon on its carriage behind every port). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Model") int32 GunPortsPerSide = 0;
+	/** Covered gun decks below the main deck, a row of guns on each (0: one row of guns on the open main deck). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Model") int32 GunDecks = 0;
+	/** Bunks on the berth deck below the guns, three high along both sides (0: none; the crew sleep where they can). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Ship") int32 Bunks = 0;
 	/** Hull paint above the waterline (sRGB). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Model") FLinearColor HullColor = FLinearColor(0.16f, 0.09f, 0.05f);
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Model") FLinearColor StripeColor = FLinearColor(0.55f, 0.42f, 0.12f);
@@ -103,6 +107,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Ship")
 	void SetShipType(EOceanShipType InType);
 	EOceanShipType GetShipType() const { return Type; }
+	/** Shows her with the starboard side cut away (builds the model again). */
+	void SetCutaway(bool bInCutaway);
+	/** Bunks the model has room for and holds (her spec's, unless the berth deck is too small). */
+	int32 GetBunksBuilt() const { return BunksBuilt; }
 	const FOceanShipSpec& GetSpec() const { return OceanShips::Spec(Type); }
 
 	virtual void OnConstruction(const FTransform& Transform) override;
@@ -110,6 +118,10 @@ public:
 protected:
 	UPROPERTY(EditAnywhere, Category = "Ship")
 	EOceanShipType Type = EOceanShipType::Sloop;
+
+	/** Leaves out the starboard side above the hold, to show the decks, guns and bunks inside. */
+	UPROPERTY(EditAnywhere, Category = "Ship")
+	bool bCutaway = false;
 
 	UPROPERTY(VisibleAnywhere, Category = "Ship")
 	TObjectPtr<UProceduralMeshComponent> Model;
@@ -120,4 +132,5 @@ protected:
 
 private:
 	void BuildModel();
+	int32 BunksBuilt = 0;
 };

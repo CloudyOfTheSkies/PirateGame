@@ -287,6 +287,11 @@ public:
 
 	/** Land share measured on the calibration grid (should equal 1 - OceanFraction). */
 	float GetMeasuredLandFraction() const { return MeasuredLandFraction; }
+	/** A planet's continents (none on smaller worlds), and the share of the whole planet that is land. */
+	int32 GetContinentCount() const { return NumContinents; }
+	float GetPlanetLandFraction() const { return PlanetLandFraction; }
+	/** The nearest continent's shore (m), just inland of the coast, heading for it from a point; false if there are none. */
+	bool FindContinentShoreM(double FromXm, double FromYm, double& OutXm, double& OutYm) const;
 
 	const FProcNoise& GetNoise() const { return Noise; }
 
@@ -367,6 +372,25 @@ private:
 	double PlanetEdgeDistance(double Xm, double Ym) const;
 	/** Islands, peaks and caves are worked out past the region square too (an endless world or a planet). */
 	bool IsOpen() const { return Settings.bEndless || bPlanet; }
+
+	/** One lobe of a continent: an ellipse (radius along its axis, squashed by Aspect across it) at an angle. */
+	struct FProcContinentLobe
+	{
+		FVector2D Center = FVector2D::ZeroVector;
+		double Radius = 0.0;
+		double Aspect = 1.0;
+		double Cos = 1.0;
+		double Sin = 0.0;
+	};
+	/** Lays out a planet's continents (once, in Initialize, after the coast is calibrated). */
+	void MakeContinents();
+	/** How far (m) inside the coast of the nearest continent a point is: negative at sea, very negative far from any. */
+	double ContinentInsideM(double Xm, double Ym) const;
+	TArray<FProcContinentLobe> ContinentLobes;
+	int32 NumContinents = 0;
+	/** Off while the coast is calibrated on the islands alone. */
+	bool bContinentsReady = false;
+	float PlanetLandFraction = 0.f;
 
 	FProcWorldSettings Settings;
 	FVector2D SunDir2D = FVector2D(-0.766, -0.643);

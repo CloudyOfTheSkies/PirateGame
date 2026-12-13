@@ -611,7 +611,8 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 		Out.Add(TEXT("/set season early autumn  (any of the twelve)   /set day 3"));
 		Out.Add(TEXT("/set admin <name>  (lets that player use commands)"));
 		Out.Add(TEXT("/treasure  (where the nearest buried treasure is)   /treasure go  (takes you there)"));
-		Out.Add(TEXT("/where  (your latitude and longitude)"));
+		Out.Add(TEXT("/where  (your latitude and longitude)   /continent go  (takes you to the nearest continent)"));
+		Out.Add(TEXT("/ships  (the five ships on the water ahead)   /ships cutaway  (a galleon with her side cut away)   /ships clear"));
 		Out.Add(TEXT("/clear  (empties this box)"));
 		Out.Add(FString::Printf(TEXT("You are %s%s"), *PlayerName, IsAdmin() ? TEXT(", an admin here.") : (bAdminWorld ? TEXT(", not an admin here.") : TEXT(": commands are off in this world."))));
 		return;
@@ -628,6 +629,110 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 	{
 		Out.Add(bAdminWorld ? FString::Printf(TEXT("!%s isn't an admin in this world."), *PlayerName)
 			: FString(TEXT("!Commands are off in this world. Turn Admin on when you make a new world.")));
+		return;
+	}
+	// --- /continent [go]: the nearest continent's shore
+	if (Words[0] == TEXT("continent") && Generator.IsValid())
+	{
+		FVector Loc;
+		FRotator View;
+		double Xm = 0.0, Ym = 0.0;
+		if (!GetPlayerPosition(Loc, View))
+		{
+			Out.Add(TEXT("!There is no player to look from."));
+			return;
+		}
+		if (!Generator->FindContinentShoreM(Loc.X * 0.01, Loc.Y * 0.01, Xm, Ym))
+		{
+			Out.Add(TEXT("!This world has no continents (only worlds of 1,000 km and more do)."));
+			return;
+		}
+		const FVector Shore(Xm * 100.0, Ym * 100.0, Loc.Z);
+		const double Km = FVector::Dist2D(Shore, Loc) / 100000.0;
+		if (Words.Num() >= 2 && (Words[1] == TEXT("go") || Words[1] == TEXT("tp")))
+		{
+			TeleportPlayer(Shore, true);
+			Out.Add(FString::Printf(TEXT("Took you %.0f km to the nearest continent, at %s."), Km, *Generator->FormatLatLong(Shore.X, Shore.Y)));
+			return;
+		}
+		Out.Add(FString::Printf(TEXT("The nearest continent's shore is %.0f km away, at %s. (/continent go takes you there.)"), Km,
+			*Generator->FormatLatLong(Shore.X, Shore.Y)));
+		return;
+	}
+	// --- /ships [cutaway|clear]: the ships out on the water ahead, to look at (they are not in the game yet)
+	if (Words[0] == TEXT("ships") || Words[0] == TEXT("ship"))
+	{
+		for (const TWeakObjectPtr<AOceanShip>& Old : ShowShips)
+		{
+			if (Old.IsValid())
+			{
+				Old->Destroy();
+			}
+		}
+		ShowShips.Reset();
+		if (Words.Num() >= 2 && Words[1] == TEXT("clear"))
+		{
+			Out.Add(TEXT("The ships are gone."));
+			return;
+		}
+		FVector Loc;
+		FRotator View;
+		if (!GetPlayerPosition(Loc, View) || !Generator.IsValid())
+		{
+			Out.Add(TEXT("!There is no player to look from."));
+			return;
+		}
+		const bool bCut = Words.Num() >= 2 && Words[1] == TEXT("cutaway");
+		const FVector Fw = FRotator(0.f, View.Yaw, 0.f).Vector(), Rt = FRotator(0.f, View.Yaw + 90.f, 0.f).Vector();
+		// The first stretch of open water ahead deep enough for a galleon, with room for the whole row.
+		const double Span = bCut ? 4000.0 : 20000.0;
+		double Dist = -1.0;
+		for (double R = 6000.0; R <= 300000.0 && Dist < 0.0; R += 2000.0)
+		{
+			const FVector C = Loc + Fw * R;
+			bool bOk = true;
+			for (double Sd = -Span; Sd <= Span && bOk; Sd += 2000.0)
+			{
+				for (double Fd = -2500.0; Fd <= 2500.0 && bOk; Fd += 2500.0)
+				{
+					const FVector Q = C + Rt * Sd + Fw * Fd;
+					bOk = Generator->GetHeight(Q.X, Q.Y) < -700.0;
+				}
+			}
+			Dist = bOk ? R : -1.0;
+		}
+		if (Dist < 0.0)
+		{
+			Out.Add(TEXT("!No open water ahead within 3 km: face the sea and try again."));
+			return;
+		}
+		// Bows to the right, starboard sides towards you.
+		const FVector Mid = FVector(Loc.X, Loc.Y, 0.0) + Fw * Dist;
+		const FRotator Facing(0.f, View.Yaw + 90.f, 0.f);
+		FActorSpawnParameters Params;
+		Params.ObjectFlags |= RF_Transient;
+		if (bCut)
+		{
+			if (AOceanShip* Ship = GetWorld()->SpawnActor<AOceanShip>(Mid, Facing, Params))
+			{
+				Ship->SetShipType(EOceanShipType::Galleon);
+				Ship->SetCutaway(true);
+				ShowShips.Add(Ship);
+				const FOceanShipSpec& Spec = Ship->GetSpec();
+				Out.Add(FString::Printf(TEXT("A galleon %.0f m ahead with her side cut away: %d guns in %d rows, and %d bunks on the berth deck below them."),
+					Dist / 100.0, Spec.Cannons, Spec.GunDecks, Ship->GetBunksBuilt()));
+			}
+			return;
+		}
+		for (int32 i = 0; i < int32(EOceanShipType::Count); ++i)
+		{
+			if (AOceanShip* Ship = GetWorld()->SpawnActor<AOceanShip>(Mid + Rt * ((i - 2) * 8000.0), Facing, Params))
+			{
+				Ship->SetShipType(EOceanShipType(i));
+				ShowShips.Add(Ship);
+			}
+		}
+		Out.Add(FString::Printf(TEXT("Sloop, schooner, brigantine, frigate and galleon, %.0f m ahead, left to right. (/ships clear takes them away.)"), Dist / 100.0));
 		return;
 	}
 	// --- /where, /treasure [go]
@@ -1334,9 +1439,10 @@ void AProceduralOceanWorld::EnsureGenerator()
 	ProcNaniteTerrain::Initialize();
 	Generator = NewGen;
 	GeneratorSettings = World;
-	UE_LOG(LogOceanWorldActor, Log, TEXT("Ocean world seed %d ready in %.2fs: %s, land %.1f%%, the start at %s"), World.Seed, FPlatformTime::Seconds() - T0,
+	UE_LOG(LogOceanWorldActor, Log, TEXT("Ocean world seed %d ready in %.2fs: %s, land %.1f%% (%d continents, %.1f%% of the planet), the start at %s"), World.Seed,
+		FPlatformTime::Seconds() - T0,
 		World.bEndless ? TEXT("endless") : *FString::Printf(TEXT("%.0f km wide%s"), World.WorldSizeKm, Generator->IsPlanet() ? TEXT(" (a planet)") : TEXT("")),
-		Generator->GetMeasuredLandFraction() * 100.f, *Generator->FormatLatLong(0.0, 0.0));
+		Generator->GetMeasuredLandFraction() * 100.f, Generator->GetContinentCount(), Generator->GetPlanetLandFraction() * 100.f, *Generator->FormatLatLong(0.0, 0.0));
 
 	if (TerrainMaterial)
 	{

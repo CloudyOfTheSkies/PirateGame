@@ -524,6 +524,9 @@ protected:
 	TObjectPtr<class UOceanTreasureHunt> TreasureHunt;
 
 private:
+	/** Ships put out on the water by /ships, to look at (they are not in the game yet). */
+	TArray<TWeakObjectPtr<class AOceanShip>> ShowShips;
+
 	// --- shared ---
 	void EnsureGenerator();
 	void ResetWorld();

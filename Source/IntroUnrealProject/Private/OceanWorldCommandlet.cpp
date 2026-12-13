@@ -147,9 +147,17 @@ namespace OceanWorldCmd
 			const FVector SunForward = FRotator(-38.f, SpawnYaw + 150.f, 0.f).Vector();
 			Gen.SetSunDirection(FVector2D(-SunForward.X, -SunForward.Y));
 		}
-		UE_LOG(LogOceanWorld, Display, TEXT("Generator init %.2fs, calibrated land fraction %.4f, %d desert islands, %d lone peaks"),
-			FPlatformTime::Seconds() - T0, Gen.GetMeasuredLandFraction(), Gen.GetDesertIslands().Num(), Gen.GetLonePeaks().Num());
+		UE_LOG(LogOceanWorld, Display, TEXT("Generator init %.2fs, calibrated land fraction %.4f, %d desert islands, %d lone peaks, %d continents, planet land %.3f"),
+			FPlatformTime::Seconds() - T0, Gen.GetMeasuredLandFraction(), Gen.GetDesertIslands().Num(), Gen.GetLonePeaks().Num(), Gen.GetContinentCount(), Gen.GetPlanetLandFraction());
 
+		{
+			double Sx = 0.0, Sy = 0.0;
+			if (Gen.FindContinentShoreM(0.0, 0.0, Sx, Sy))
+			{
+				UE_LOG(LogOceanWorld, Display, TEXT("Nearest continent shore %.0f km from the start, at %s"), FMath::Sqrt(Sx * Sx + Sy * Sy) / 1000.0,
+					*Gen.FormatLatLong(Sx * 100.0, Sy * 100.0));
+			}
+		}
 		const int32 Res = 1024;
 		const double Half = Gen.GetHalfSizeCm();
 		FVector2D Center(0, 0);

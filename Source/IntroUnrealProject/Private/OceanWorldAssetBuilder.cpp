@@ -4178,18 +4178,12 @@ UMaterial* BuildBlenderPirateMaterial(UTexture2D* BaseColor, UTexture2D* NormalM
 	UMaterialExpressionCustom* C = G.Custom(TEXT("PirateBlenderSurface"), FString(PirateDetailHLSL) + PirateCreaseHLSL + TEXT(R"(
 FPirateDetail Detail;
 int c = (int)floor(saturate(Mask.b) * 16.0);
-// The look chosen on the Character page (UPirateLookComponent): skin tone, hair and coat colour, stubble, a woman.
+// The look chosen on the Character page (UPirateLookComponent): skin tone, hair and coat colour, stubble, a woman, and
+// the colours of the shirt, the trousers and the headscarf and sash.
 float female = Skin.a;
 bool skinlike = c == 1 || c == 11;
-// A woman's shirt is closed over her chest (pre-skinned position P, cm; he faces +Y).
-bool chest = skinlike && female > 0.5 && P.y > 8.0 && P.z > 108.0 && P.z < 150.0 && abs(P.x) < 14.0;
 float3 col = BC;
-if (chest)
-{
-	col = float3(0.62, 0.57, 0.47) * (0.88 + 0.24 * Detail.Noise(P * 0.4));
-	c = 3;
-}
-else if (skinlike)
+if (skinlike)
 {
 	if (c == 1)
 	{
@@ -4208,6 +4202,21 @@ else if (skinlike)
 else if (c == 6)
 {
 	col *= lerp(float3(1, 1, 1), Hair.rgb, HairOn);
+}
+else if (c >= 12 && c <= 14)
+{
+	// Cloth the Character page dyes (stage5_looks.py's kinds): 12 the trousers, 13 the shirt, 14 the headscarf and the
+	// sash. rgb: the colour (linear), a: how much of it (0: as it was made). It keeps its own light and shade.
+	float4 Dye = c == 12 ? Trousers : (c == 13 ? Shirt : Scarf);
+	float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
+	float made = c == 12 ? 0.036 : (c == 13 ? 0.149 : 0.25); // (the cloth's own brightness, as baked)
+	float3 dyed = Dye.rgb * (lum / made);
+	if (c == 14)
+	{
+		dyed = lerp(dyed, float3(0.78, 0.75, 0.68) * (lum / made), saturate(Mask.a)); // (the headscarf's white spots)
+	}
+	col = lerp(col, dyed, Dye.a);
+	c = 3; // (cotton, for its relief and creases)
 }
 else if (c == 2 && Coat.a > 0.0)
 {
@@ -4253,6 +4262,9 @@ return col * (1.0 - 0.6 * cloth * saturate((folds + wool * hang) * 1.5));
 		{ TEXT("Skin"), LookParam(TEXT("LookSkin"), FLinearColor(1.f, 1.f, 1.f, 0.f)), RGBA },
 		{ TEXT("Hair"), LookParam(TEXT("LookHair"), FLinearColor(1.f, 1.f, 1.f, 1.f)), RGBA },
 		{ TEXT("Coat"), LookParam(TEXT("LookCoat"), FLinearColor(0.f, 0.f, 0.f, 0.f)), RGBA },
+		{ TEXT("Shirt"), LookParam(TEXT("LookShirt"), FLinearColor(1.f, 1.f, 1.f, 0.f)), RGBA },
+		{ TEXT("Trousers"), LookParam(TEXT("LookTrousers"), FLinearColor(1.f, 1.f, 1.f, 0.f)), RGBA },
+		{ TEXT("Scarf"), LookParam(TEXT("LookScarf"), FLinearColor(0.45f, 0.02f, 0.02f, 1.f)), RGBA },
 		{ TEXT("HairOn"), G.Scalar(TEXT("HairTint"), 1.f), 0 },
 		{ TEXT("P"), Interp, 0 },
 		{ TEXT("WP"), G.WorldPos(WPT_CameraRelative), 0 },
@@ -4684,6 +4696,11 @@ bool ImportBlenderPirate()
 	Materials.Add(FSkeletalMaterial(BodyMaterial, FName(TEXT("Pirate")), FName(TEXT("Pirate"))));
 	Materials.Add(FSkeletalMaterial(CoatMaterial, FName(TEXT("Coat")), FName(TEXT("Coat"))));
 	Materials.Add(FSkeletalMaterial(CoatMaterial, FName(TEXT("CoatSkirt")), FName(TEXT("CoatSkirt"))));
+	// Clothes the Character page puts on and takes off (UPirateLookComponent shows or hides their sections).
+	Materials.Add(FSkeletalMaterial(BodyMaterial, FName(TEXT("Hat")), FName(TEXT("Hat"))));
+	Materials.Add(FSkeletalMaterial(BodyMaterial, FName(TEXT("Bandana")), FName(TEXT("Bandana"))));
+	Materials.Add(FSkeletalMaterial(BodyMaterial, FName(TEXT("Sash")), FName(TEXT("Sash"))));
+	// The hairs last: LOD2 has none, and a LOD's sections take the slots in order (export_unreal.py writes them so).
 	Materials.Add(FSkeletalMaterial(BeardMaterial, FName(TEXT("Beard")), FName(TEXT("Beard"))));
 	SKM->SetImportedBounds(FBoxSphereBounds(Bounds));
 	FStaticToSkeletalMeshConverter::FInitializationParams Params;

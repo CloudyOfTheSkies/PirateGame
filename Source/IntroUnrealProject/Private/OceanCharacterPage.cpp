@@ -21,6 +21,8 @@ struct FPageState
 {
 	TWeakObjectPtr<AProceduralOceanWorld> World;
 	TArray<TPair<TSharedPtr<SPixelText>, TFunction<FString(const FPirateLook&)>>> Lines;
+	/** Which half of the board shows: his body, or his clothes. */
+	bool bClothes = false;
 
 	/** What the lines show now (to notice changes made elsewhere: the tour, or a look loaded later). */
 	mutable FPirateLook Shown;
@@ -239,6 +241,29 @@ TSharedRef<SWidget> MakeBoard(const TSharedRef<FPageState>& State, const FBoardS
 	{
 		return TAttribute<FLinearColor>::CreateLambda([State, bFemale]() { return State->Get().bFemale == bFemale ? ChosenTint : PlainTint; });
 	};
+	// Planks side by side, one of them chosen.
+	auto Choice = [&Plank, Change, State](const TArray<FString>& Names, FGetI Get, FPutI Put) -> TSharedRef<SWidget>
+	{
+		TSharedRef<SHorizontalBox> Box = SNew(SHorizontalBox);
+		for (int32 i = 0; i < Names.Num(); ++i)
+		{
+			Box->AddSlot().FillWidth(1.f).Padding(i > 0 ? 6.f : 0.f, 0.f, i + 1 < Names.Num() ? 6.f : 0.f, 0.f)
+			[
+				Plank(Names[i], TAttribute<FLinearColor>::CreateLambda([State, Get, i]() { return Get(State->Get()) == i ? ChosenTint : PlainTint; }),
+					[Change, Put, i]() { Change([&](FPirateLook& L) { Put(L, i); }); })
+			];
+		}
+		return Box;
+	};
+	// The board's two halves: rows of one show, the other's are collapsed (and the rows below move up).
+	auto OnHalf = [State](bool bClothes)
+	{
+		return TAttribute<EVisibility>::CreateLambda([State, bClothes]() { return State->bClothes == bClothes ? EVisibility::Visible : EVisibility::Collapsed; });
+	};
+	auto Half = [State](bool bClothes)
+	{
+		return TAttribute<FLinearColor>::CreateLambda([State, bClothes]() { return State->bClothes == bClothes ? ChosenTint : PlainTint; });
+	};
 
 	const float Gap = 12.f * S.Gap;
 	const TSharedRef<SWidget> Body = SNew(SHorizontalBox)
@@ -250,6 +275,15 @@ TSharedRef<SWidget> MakeBoard(const TSharedRef<FPageState>& State, const FBoardS
 		+ SHorizontalBox::Slot().FillWidth(1.f).Padding(6.f, 0.f, 0.f, 0.f)
 		[
 			Plank(TEXT("Woman"), Chosen(true), [Change]() { Change([](FPirateLook& L) { L.bFemale = true; }); })
+		];
+	const TSharedRef<SWidget> Halves = SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0.f, 0.f, 6.f, 0.f)
+		[
+			Plank(TEXT("Body"), Half(false), [State]() { State->bClothes = false; })
+		]
+		+ SHorizontalBox::Slot().FillWidth(1.f).Padding(6.f, 0.f, 0.f, 0.f)
+		[
+			Plank(TEXT("Clothes"), Half(true), [State]() { State->bClothes = true; })
 		];
 	const TSharedRef<SWidget> Dice = SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0.f, 0.f, 6.f, 0.f)
@@ -278,28 +312,45 @@ TSharedRef<SWidget> MakeBoard(const TSharedRef<FPageState>& State, const FBoardS
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap * 1.2f, 0.f, 0.f)
 			[
-				Row(TEXT("Body"), [](const FPirateLook& L) { return FString(L.bFemale ? TEXT("A woman") : TEXT("A man")); }, Body)
+				Halves
+			]
+			// His body.
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap * 1.2f, 0.f, 0.f)
+			[
+				SNew(SBox).Visibility(OnHalf(false))
+				[
+					Row(TEXT("Body"), [](const FPirateLook& L) { return FString(L.bFemale ? TEXT("A woman") : TEXT("A man")); }, Body)
+				]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[
-				Row(TEXT("Height"), [](const FPirateLook& L) { return FString::Printf(TEXT("%.2f m"), L.GetMetres()); },
-					Slider([](const FPirateLook& L) { return L.Height; }, [](FPirateLook& L, float V) { L.Height = V; }))
+				SNew(SBox).Visibility(OnHalf(false))
+				[
+					Row(TEXT("Height"), [](const FPirateLook& L) { return FString::Printf(TEXT("%.2f m"), L.GetMetres()); },
+						Slider([](const FPirateLook& L) { return L.Height; }, [](FPirateLook& L, float V) { L.Height = V; }))
+				]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[
-				Row(TEXT("Build"), [](const FPirateLook& L) { return L.WeightName(); },
-					Slider([](const FPirateLook& L) { return L.Weight; }, [](FPirateLook& L, float V) { L.Weight = V; }))
+				SNew(SBox).Visibility(OnHalf(false))
+				[
+					Row(TEXT("Build"), [](const FPirateLook& L) { return L.WeightName(); },
+						Slider([](const FPirateLook& L) { return L.Weight; }, [](FPirateLook& L, float V) { L.Weight = V; }))
+				]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[
-				Row(TEXT("Muscle"), [](const FPirateLook& L) { return MuscleName(L.Muscle); },
-					Slider([](const FPirateLook& L) { return L.Muscle; }, [](FPirateLook& L, float V) { L.Muscle = V; }))
+				SNew(SBox).Visibility(OnHalf(false))
+				[
+					Row(TEXT("Muscle"), [](const FPirateLook& L) { return MuscleName(L.Muscle); },
+						Slider([](const FPirateLook& L) { return L.Muscle; }, [](FPirateLook& L, float V) { L.Muscle = V; }))
+				]
 			]
 			// (not for a woman: the row goes, and the rows below move up)
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[
 				SNew(SBox)
-				.Visibility_Lambda([State]() { return State->Get().bFemale ? EVisibility::Collapsed : EVisibility::Visible; })
+				.Visibility_Lambda([State]() { return State->bClothes || State->Get().bFemale ? EVisibility::Collapsed : EVisibility::Visible; })
 				[
 					Row(TEXT("Beard"), [](const FPirateLook& L) { return L.BeardName(); },
 						Slider([](const FPirateLook& L) { return L.Beard; }, [](FPirateLook& L, float V) { L.Beard = V; }))
@@ -307,18 +358,77 @@ TSharedRef<SWidget> MakeBoard(const TSharedRef<FPageState>& State, const FBoardS
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[
-				Row(TEXT("Skin"), [](const FPirateLook& L) { return FPirateLook::SkinName(L.Skin); },
-					Swatches(FPirateLook::NumSkins(), &FPirateLook::SkinSwatch, [](const FPirateLook& L) { return L.Skin; }, [](FPirateLook& L, int32 I) { L.Skin = I; }))
+				SNew(SBox).Visibility(OnHalf(false))
+				[
+					Row(TEXT("Skin"), [](const FPirateLook& L) { return FPirateLook::SkinName(L.Skin); },
+						Swatches(FPirateLook::NumSkins(), &FPirateLook::SkinSwatch, [](const FPirateLook& L) { return L.Skin; }, [](FPirateLook& L, int32 I) { L.Skin = I; }))
+				]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[
-				Row(TEXT("Hair"), [](const FPirateLook& L) { return FPirateLook::HairName(L.Hair); },
-					Swatches(FPirateLook::NumHairs(), &FPirateLook::HairSwatch, [](const FPirateLook& L) { return L.Hair; }, [](FPirateLook& L, int32 I) { L.Hair = I; }))
+				SNew(SBox).Visibility(OnHalf(false))
+				[
+					Row(TEXT("Hair"), [](const FPirateLook& L) { return FPirateLook::HairName(L.Hair); },
+						Swatches(FPirateLook::NumHairs(), &FPirateLook::HairSwatch, [](const FPirateLook& L) { return L.Hair; }, [](FPirateLook& L, int32 I) { L.Hair = I; }))
+				]
+			]
+			// His clothes.
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap * 1.2f, 0.f, 0.f)
+			[
+				SNew(SBox).Visibility(OnHalf(true))
+				[
+					Row(TEXT("Hat"), [](const FPirateLook& L) { return L.HeadwearName(); },
+						Choice(TArray<FString>{ FString(TEXT("Tricorn")), FString(TEXT("Headscarf")) }, [](const FPirateLook& L) { return L.Headwear; }, [](FPirateLook& L, int32 I) { L.Headwear = I; }))
+				]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[
-				Row(TEXT("Coat"), [](const FPirateLook& L) { return FPirateLook::CoatName(L.Coat); },
-					Swatches(FPirateLook::NumCoats(), &FPirateLook::CoatSwatch, [](const FPirateLook& L) { return L.Coat; }, [](FPirateLook& L, int32 I) { L.Coat = I; }))
+				SNew(SBox).Visibility(OnHalf(true))
+				[
+					Row(TEXT("Coat"), [](const FPirateLook& L) { return L.CoatCutName(); },
+						Choice(TArray<FString>{ FString(TEXT("Long")), FString(TEXT("Short")) }, [](const FPirateLook& L) { return L.CoatCut; }, [](FPirateLook& L, int32 I) { L.CoatCut = I; }))
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+			[
+				SNew(SBox).Visibility(OnHalf(true))
+				[
+					Row(TEXT("Colour"), [](const FPirateLook& L) { return FPirateLook::CoatName(L.Coat); },
+						Swatches(FPirateLook::NumCoats(), &FPirateLook::CoatSwatch, [](const FPirateLook& L) { return L.Coat; }, [](FPirateLook& L, int32 I) { L.Coat = I; }))
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+			[
+				SNew(SBox).Visibility(OnHalf(true))
+				[
+					Row(TEXT("Shirt"), [](const FPirateLook& L) { return FPirateLook::ShirtName(L.Shirt); },
+						Swatches(FPirateLook::NumShirts(), &FPirateLook::ShirtSwatch, [](const FPirateLook& L) { return L.Shirt; }, [](FPirateLook& L, int32 I) { L.Shirt = I; }))
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+			[
+				SNew(SBox).Visibility(OnHalf(true))
+				[
+					Row(TEXT("Trousers"), [](const FPirateLook& L) { return FPirateLook::TrousersName(L.Trousers); },
+						Swatches(FPirateLook::NumTrousers(), &FPirateLook::TrousersSwatch, [](const FPirateLook& L) { return L.Trousers; }, [](FPirateLook& L, int32 I) { L.Trousers = I; }))
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+			[
+				SNew(SBox).Visibility(OnHalf(true))
+				[
+					Row(TEXT("Sash"), [](const FPirateLook& L) { return FString(L.bSash ? TEXT("A sash") : TEXT("None")); },
+						Choice(TArray<FString>{ FString(TEXT("None")), FString(TEXT("Sash")) }, [](const FPirateLook& L) { return L.bSash ? 1 : 0; }, [](FPirateLook& L, int32 I) { L.bSash = I == 1; }))
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+			[
+				SNew(SBox).Visibility(OnHalf(true))
+				[
+					// (the headscarf's and the sash's)
+					Row(TEXT("Scarf"), [](const FPirateLook& L) { return FPirateLook::ScarfName(L.Scarf); },
+						Swatches(FPirateLook::NumScarves(), &FPirateLook::ScarfSwatch, [](const FPirateLook& L) { return L.Scarf; }, [](FPirateLook& L, int32 I) { L.Scarf = I; }))
+				]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap * 1.4f, 0.f, 0.f)
 			[

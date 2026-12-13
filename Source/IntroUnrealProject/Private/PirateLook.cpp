@@ -4,6 +4,8 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 
@@ -59,6 +61,46 @@ const FCoatColour CoatColours[] = {
 	{ TEXT("Brown"), FLinearColor(0.07f, 0.035f, 0.015f), 1.f },
 };
 
+/** Cloth colours (linear, at the cloth's own brightness; Amount 0: the cloth as it was made). */
+struct FDye
+{
+	const TCHAR* Name;
+	FLinearColor Colour;
+	float Amount;
+};
+const FDye ShirtColours[] = {
+	{ TEXT("Linen"), FLinearColor(0.164f, 0.147f, 0.119f), 0.f },
+	{ TEXT("White"), FLinearColor(0.62f, 0.61f, 0.57f), 1.f },
+	{ TEXT("Sky blue"), FLinearColor(0.20f, 0.33f, 0.52f), 1.f },
+	{ TEXT("Grey"), FLinearColor(0.15f, 0.15f, 0.15f), 1.f },
+	{ TEXT("Black"), FLinearColor(0.018f, 0.018f, 0.02f), 1.f },
+	{ TEXT("Red"), FLinearColor(0.40f, 0.04f, 0.035f), 1.f },
+	{ TEXT("Sand"), FLinearColor(0.40f, 0.30f, 0.16f), 1.f },
+};
+const FDye TrouserColours[] = {
+	{ TEXT("Brown"), FLinearColor(0.051f, 0.033f, 0.022f), 0.f },
+	{ TEXT("Black"), FLinearColor(0.012f, 0.012f, 0.014f), 1.f },
+	{ TEXT("Navy"), FLinearColor(0.012f, 0.02f, 0.06f), 1.f },
+	{ TEXT("Grey"), FLinearColor(0.07f, 0.07f, 0.07f), 1.f },
+	{ TEXT("Tan"), FLinearColor(0.22f, 0.14f, 0.07f), 1.f },
+	{ TEXT("Cream"), FLinearColor(0.45f, 0.42f, 0.34f), 1.f },
+	{ TEXT("Red"), FLinearColor(0.20f, 0.02f, 0.02f), 1.f },
+};
+const FDye ScarfColours[] = {
+	{ TEXT("Red"), FLinearColor(0.45f, 0.02f, 0.02f), 1.f },
+	{ TEXT("Blue"), FLinearColor(0.03f, 0.08f, 0.35f), 1.f },
+	{ TEXT("Black"), FLinearColor(0.02f, 0.02f, 0.022f), 1.f },
+	{ TEXT("Green"), FLinearColor(0.04f, 0.20f, 0.06f), 1.f },
+	{ TEXT("Gold"), FLinearColor(0.55f, 0.35f, 0.04f), 1.f },
+	{ TEXT("Purple"), FLinearColor(0.18f, 0.03f, 0.25f), 1.f },
+	{ TEXT("White"), FLinearColor(0.65f, 0.64f, 0.60f), 1.f },
+};
+
+FLinearColor DyeParam(const FDye& D)
+{
+	return FLinearColor(D.Colour.R, D.Colour.G, D.Colour.B, D.Amount);
+}
+
 /** A linear colour as the menu should show it (brightened a little: the textures carry their own shading). */
 FLinearColor Swatch(const FLinearColor& Linear, float Gain)
 {
@@ -92,6 +134,17 @@ FLinearColor FPirateLook::CoatSwatch(int32 I) { return Swatch(CoatColours[FMath:
 FString FPirateLook::SkinName(int32 I) { return SkinTones[FMath::Clamp(I, 0, NumSkins() - 1)].Name; }
 FString FPirateLook::HairName(int32 I) { return HairColours[FMath::Clamp(I, 0, NumHairs() - 1)].Name; }
 FString FPirateLook::CoatName(int32 I) { return CoatColours[FMath::Clamp(I, 0, NumCoats() - 1)].Name; }
+int32 FPirateLook::NumShirts() { return UE_ARRAY_COUNT(ShirtColours); }
+int32 FPirateLook::NumTrousers() { return UE_ARRAY_COUNT(TrouserColours); }
+int32 FPirateLook::NumScarves() { return UE_ARRAY_COUNT(ScarfColours); }
+FLinearColor FPirateLook::ShirtSwatch(int32 I) { return Swatch(ShirtColours[FMath::Clamp(I, 0, NumShirts() - 1)].Colour, 1.4f); }
+FLinearColor FPirateLook::TrousersSwatch(int32 I) { return Swatch(TrouserColours[FMath::Clamp(I, 0, NumTrousers() - 1)].Colour, 2.f); }
+FLinearColor FPirateLook::ScarfSwatch(int32 I) { return Swatch(ScarfColours[FMath::Clamp(I, 0, NumScarves() - 1)].Colour, 1.4f); }
+FString FPirateLook::ShirtName(int32 I) { return ShirtColours[FMath::Clamp(I, 0, NumShirts() - 1)].Name; }
+FString FPirateLook::TrousersName(int32 I) { return TrouserColours[FMath::Clamp(I, 0, NumTrousers() - 1)].Name; }
+FString FPirateLook::ScarfName(int32 I) { return ScarfColours[FMath::Clamp(I, 0, NumScarves() - 1)].Name; }
+FString FPirateLook::HeadwearName() const { return Headwear == 1 ? TEXT("Headscarf") : TEXT("Tricorn hat"); }
+FString FPirateLook::CoatCutName() const { return CoatCut == 1 ? TEXT("Short coat") : TEXT("Long coat"); }
 
 FString FPirateLook::WeightName() const
 {
@@ -125,6 +178,11 @@ void FPirateLook::Sanitize()
 	Skin = FMath::Clamp(Skin, 0, NumSkins() - 1);
 	Hair = FMath::Clamp(Hair, 0, NumHairs() - 1);
 	Coat = FMath::Clamp(Coat, 0, NumCoats() - 1);
+	Headwear = FMath::Clamp(Headwear, 0, 1);
+	CoatCut = FMath::Clamp(CoatCut, 0, 1);
+	Shirt = FMath::Clamp(Shirt, 0, NumShirts() - 1);
+	Trousers = FMath::Clamp(Trousers, 0, NumTrousers() - 1);
+	Scarf = FMath::Clamp(Scarf, 0, NumScarves() - 1);
 }
 
 FPirateLook FPirateLook::Random(FRandomStream& Rand)
@@ -139,6 +197,13 @@ FPirateLook FPirateLook::Random(FRandomStream& Rand)
 	L.Skin = Rand.RandRange(0, NumSkins() - 1);
 	L.Hair = Rand.RandRange(0, NumHairs() - 1);
 	L.Coat = Rand.RandRange(0, NumCoats() - 1);
+	// (so not every pirate dresses alike: about a third in a headscarf, a third in a short coat, two in five with a sash)
+	L.Headwear = Rand.FRand() < 0.35f ? 1 : 0;
+	L.CoatCut = Rand.FRand() < 0.35f ? 1 : 0;
+	L.bSash = Rand.FRand() < 0.4f;
+	L.Shirt = Rand.RandRange(0, NumShirts() - 1);
+	L.Trousers = Rand.RandRange(0, NumTrousers() - 1);
+	L.Scarf = Rand.RandRange(0, NumScarves() - 1);
 	return L;
 }
 
@@ -157,6 +222,7 @@ UPirateLookComponent::UPirateLookComponent()
 void UPirateLookComponent::Watch(USkeletalMeshComponent* InMesh)
 {
 	Mesh = InMesh;
+	AppliedClothes = -1; // (a new mesh shows all its sections)
 	Shown = Wanted(Target);
 	Apply();
 }
@@ -187,6 +253,9 @@ UPirateLookComponent::FShown UPirateLookComponent::Wanted(const FPirateLook& L)
 	S.Grey = HairColours[L.Hair].Grey;
 	S.Coat = CoatColours[L.Coat].Colour;
 	S.CoatAmount = CoatColours[L.Coat].Amount;
+	S.Shirt = DyeParam(ShirtColours[L.Shirt]);
+	S.Trousers = DyeParam(TrouserColours[L.Trousers]);
+	S.Scarf = DyeParam(ScarfColours[L.Scarf]);
 	return S;
 }
 
@@ -213,9 +282,13 @@ void UPirateLookComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 	EaseC(Shown.Hair, W.Hair);
 	// (a coat colour fades in from his own red, not from the last colour's)
 	EaseC(Shown.Coat, W.CoatAmount > 0.f ? W.Coat : Shown.Coat);
+	EaseC(Shown.Shirt, W.Shirt);
+	EaseC(Shown.Trousers, W.Trousers);
+	EaseC(Shown.Scarf, W.Scarf);
 	Apply();
 	bSettled = Shown.Female == W.Female && Shown.Scale == W.Scale && Shown.Weight == W.Weight && Shown.Muscle == W.Muscle && Shown.Beard == W.Beard
-		&& Shown.Grey == W.Grey && Shown.CoatAmount == W.CoatAmount && Shown.Skin == W.Skin && Shown.Hair == W.Hair;
+		&& Shown.Grey == W.Grey && Shown.CoatAmount == W.CoatAmount && Shown.Skin == W.Skin && Shown.Hair == W.Hair
+		&& Shown.Shirt == W.Shirt && Shown.Trousers == W.Trousers && Shown.Scarf == W.Scarf;
 }
 
 void UPirateLookComponent::Apply()
@@ -235,6 +308,7 @@ void UPirateLookComponent::Apply()
 
 	// The colours: parameters of the mesh's own material instances (made the first time).
 	static const FName Skin(TEXT("LookSkin")), Hair(TEXT("LookHair")), Coat(TEXT("LookCoat")), Extra(TEXT("LookExtra"));
+	static const FName Shirt(TEXT("LookShirt")), Trousers(TEXT("LookTrousers")), Scarf(TEXT("LookScarf"));
 	for (int32 i = 0; i < M->GetNumMaterials(); ++i)
 	{
 		UMaterialInterface* Mat = M->GetMaterial(i);
@@ -249,8 +323,12 @@ void UPirateLookComponent::Apply()
 			Mid->SetVectorParameterValue(Hair, FLinearColor(Shown.Hair.R, Shown.Hair.G, Shown.Hair.B, Shown.Beard));
 			Mid->SetVectorParameterValue(Coat, FLinearColor(Shown.Coat.R, Shown.Coat.G, Shown.Coat.B, Shown.CoatAmount));
 			Mid->SetVectorParameterValue(Extra, FLinearColor(Shown.Grey, 0.f, 0.f, 0.f));
+			Mid->SetVectorParameterValue(Shirt, Shown.Shirt);
+			Mid->SetVectorParameterValue(Trousers, Shown.Trousers);
+			Mid->SetVectorParameterValue(Scarf, Shown.Scarf);
 		}
 	}
+	ApplyClothes(M);
 
 	// Heavier legs need the coat's cloth to keep further off them (it collides with the mannequin's physics shapes).
 	const float Collision = 4.5f + 1.3f * FMath::Max(0.f, Shown.Weight - 0.5f) * 2.f + 0.8f * Shown.Muscle;
@@ -277,4 +355,46 @@ void UPirateLookComponent::Apply()
 			AppliedCollision = Collision;
 		}
 	}
+}
+
+void UPirateLookComponent::ApplyClothes(USkeletalMeshComponent* M)
+{
+	const int32 Want = (Target.Headwear == 1 ? 1 : 0) | (Target.CoatCut == 1 ? 2 : 0) | (Target.bSash ? 4 : 0);
+	const FSkeletalMeshRenderData* RenderData = M->GetSkinnedAsset() ? M->GetSkinnedAsset()->GetResourceForRendering() : nullptr;
+	if (Want == AppliedClothes || !RenderData)
+	{
+		return;
+	}
+	// Each piece is a material slot of its own (OceanWorldAssetBuilder's Blender pirate), in every LOD that has it.
+	struct FPiece
+	{
+		const TCHAR* Slot;
+		bool bShow;
+	};
+	const FPiece Pieces[] = {
+		{ TEXT("Hat"), (Want & 1) == 0 },
+		{ TEXT("Bandana"), (Want & 1) != 0 },
+		{ TEXT("CoatSkirt"), (Want & 2) == 0 },
+		{ TEXT("Sash"), (Want & 4) != 0 },
+	};
+	for (const FPiece& Piece : Pieces)
+	{
+		const int32 Slot = M->GetMaterialIndex(FName(Piece.Slot));
+		if (Slot == INDEX_NONE)
+		{
+			continue;
+		}
+		for (int32 Lod = 0; Lod < RenderData->LODRenderData.Num(); ++Lod)
+		{
+			const TArray<FSkelMeshRenderSection>& Sections = RenderData->LODRenderData[Lod].RenderSections;
+			for (int32 s = 0; s < Sections.Num(); ++s)
+			{
+				if (Sections[s].MaterialIndex == Slot)
+				{
+					M->ShowMaterialSection(Slot, s, Piece.bShow, Lod);
+				}
+			}
+		}
+	}
+	AppliedClothes = Want;
 }

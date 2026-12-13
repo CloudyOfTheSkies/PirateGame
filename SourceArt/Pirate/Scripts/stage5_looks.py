@@ -13,8 +13,11 @@
    both eyes and no patch, a smaller, smoother face. --only woman makes her parts and the shape keys again.
 6. The collar (make_collar, paint_collar): a band of the neckerchief's cloth round the whole neck, clear of the skin.
    --only collar makes it, the shape keys and its cloth again.
+7. Clothes (close_shirt, make_clothes, paint_scarf): the shirt closed over the chest; the hat in a section of its own,
+   a headscarf and a sash (sections Bandana and Sash), and kinds in the mask for the cloth the Character page colours.
+   --only clothes does all that and the shape keys again.
 
-blender --background --factory-startup --python stage5_looks.py [-- --only face|head|shapes|skin|woman|collar]
+blender --background --factory-startup --python stage5_looks.py [-- --only face|head|shapes|skin|woman|collar|clothes]
 """
 import math
 import os
@@ -472,17 +475,19 @@ BAKE_IDS = {"Head": 1, "Torso": 2, "Kerchief": 3}
 OTHER_ID = 4
 
 
-def bake_positions():
-    """Where on the model (Blender metres) each texel of the Body atlas is, for the Head, Torso and Kerchief (LOD0);
-    returns (position[h, w, 3], which object[h, w])."""
+def bake_positions(ids=None):
+    """Where on the model (Blender metres) each texel of the Body atlas is, for the Head, Torso and Kerchief (LOD0), or
+    the objects ids names (1..9; anything else is OTHER_ID); returns (position[h, w, 3], which object[h, w])."""
+    ids = BAKE_IDS if ids is None else ids
     setup_cycles()
     scene = bpy.context.scene
     img = bpy.data.images.new("PosBake", 4096, 4096, alpha=True, float_buffer=True)
     img.colorspace_settings.name = "Non-Color"
     img.generated_color = (0, 0, 0, 0)
     saved = {}
-    todo = {o.name: BAKE_IDS.get(o.name, OTHER_ID) for o in LODS[0].objects
-            if o.type == "MESH" and o.get("atlas") == "Body" and "UVMap" in o.data.uv_layers}
+    todo = {o.name: ids.get(o.name, OTHER_ID) for o in LODS[0].objects
+            if o.type == "MESH" and o.get("atlas") == "Body" and "UVMap" in o.data.uv_layers
+            and o.name not in ("Eye_R", "Lids_R", "LongHair")}  # (mirrors: their texels are the left eye's, the hair's)
     for o in bpy.data.objects:
         saved[o.name] = o.hide_render
         o.hide_render = o.name not in todo
@@ -1140,7 +1145,7 @@ def keep_base(o, attr, values):
 def shape_head():
     for col in LODS:
         for o in sorted(col.objects, key=lambda o: o.name):
-            if o.type != "MESH" or o.get("section") in (None, "CoatSkirt") or base_name(o) in LONG_HAIR + ("Collar", "Lids_R"):
+            if o.type != "MESH" or o.get("section") in (None, "CoatSkirt") or base_name(o) in LONG_HAIR + ("Collar", "Lids_R", "Bandana", "Sash"):
                 continue  # (her long hair and the collar are made again on the new head)
             me = o.data
             n = len(me.vertices)
@@ -1953,20 +1958,26 @@ def neck_radius(bvhs, th, z):
     return r
 
 
-def collar_block():
-    """Where the collar's cloth goes in the Body atlas (texels: x, y, w, h); found once, then kept in the .blend."""
-    if "looks_collar_block" in bpy.context.scene:
-        return [int(v) for v in bpy.context.scene["looks_collar_block"]]
+def atlas_block(key, sizes):
+    """A free block of the Body atlas (texels: x, y, w, h; sizes in cells of 8 texels, the first that fits); found
+    once, then kept in the .blend's scene[key]."""
+    if key in bpy.context.scene:
+        return [int(v) for v in bpy.context.scene[key]]
     grid = atlas_coverage()
-    for w, h in ((48, 8), (32, 6), (24, 5)):
+    for w, h in sizes:
         try:
             x, y = find_free(grid, w, h, [])
         except RuntimeError:
             continue
         block = [x * 8, y * 8, w * 8, h * 8]
-        bpy.context.scene["looks_collar_block"] = block
+        bpy.context.scene[key] = block
         return block
-    raise RuntimeError("no room in the Body atlas for the collar")
+    raise RuntimeError("no room in the Body atlas for " + key)
+
+
+def collar_block():
+    """Where the collar's cloth goes in the Body atlas (texels: x, y, w, h)."""
+    return atlas_block("looks_collar_block", ((48, 8), (32, 6), (24, 5)))
 
 
 def make_collar():
@@ -2112,17 +2123,430 @@ def paint_collar():
     log("COLLAR painted %dx%d texels at %d,%d" % (bw, bh, bx, by))
 
 
+# =====================================================================================================================
+# 7. Clothes (user, 2026-12-13: "why is half the chest showing fix that for all the player models and make it so there
+#    are multiple clothings so not every player is wearing the same thing")
+# =====================================================================================================================
+# The shirt was open to the middle of the chest, the chest hair showing: close_shirt paints it closed. The shirt and the
+# trousers get kinds of their own in the mask (CLS_SHIRT, CLS_TROUSERS), and the headscarf and the sash CLS_SCARF, so the
+# Character page can colour each (the Unreal material takes them as cotton otherwise). The hat goes into a section of its
+# own, "Hat", so it can be swapped for the headscarf ("Bandana") and the sash ("Sash") worn or not: UPirateLookComponent
+# shows or hides those sections, and the coat's tails (CoatSkirt) for a short coat.
+CLS_TROUSERS, CLS_SHIRT, CLS_SCARF = 12, 13, 14
+SCARF_CLEAR = 0.012   # the headscarf over the head (a woman's long hair lies up to 12 mm deep under it)
+
+
+def to_linear(c):
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def to_srgb(c):
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(np.maximum(c, 0.0), 1 / 2.4) - 0.055)
+
+
+def uv_mask(names, res=4096):
+    """The texels the objects' own UV triangles cover (rows bottom to top, as the textures are kept), a texel's
+    width round them too."""
+    out = np.zeros((res, res), bool)
+    for name in names:
+        me = bpy.data.objects[name].data
+        me.calc_loop_triangles()
+        lt = np.empty(len(me.loop_triangles) * 3, np.int32)
+        me.loop_triangles.foreach_get("loops", lt)
+        uv = np.empty(len(me.loops) * 2, np.float32)
+        me.uv_layers["UVMap"].data.foreach_get("uv", uv)
+        tri = uv.reshape(-1, 2)[lt].reshape(-1, 3, 2) * res
+        for a, b, c in tri:
+            x0, y0 = np.floor(np.minimum(np.minimum(a, b), c)).astype(int) - 1
+            x1, y1 = np.ceil(np.maximum(np.maximum(a, b), c)).astype(int) + 1
+            x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, res), min(y1, res)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            yy, xx = np.mgrid[y0:y1, x0:x1] + 0.5
+            d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+            if abs(d) < 1e-12:
+                continue
+            l1 = ((b[1] - c[1]) * (xx - c[0]) + (c[0] - b[0]) * (yy - c[1])) / d
+            l2 = ((c[1] - a[1]) * (xx - c[0]) + (a[0] - c[0]) * (yy - c[1])) / d
+            l3 = 1.0 - l1 - l2
+            e = 1.0 / max(np.linalg.norm(b - a), np.linalg.norm(c - b), np.linalg.norm(a - c), 1.0)  # (a texel's margin)
+            out[y0:y1, x0:x1] |= (l1 > -e) & (l2 > -e) & (l3 > -e)
+    return out
+
+
+def close_shirt():
+    """Paints the open front of the shirt (bare chest) as the shirt round it, carried in through 3D so its folds run
+    on, with a seam and three buttons down the middle; and gives the shirt and the trousers their own kinds."""
+    pos, oid = bake_positions({"Torso": 2, "Trousers": 5})
+    bc, nm, mk = (load_current("T_Pirate_Body_" + n) for n in ("BaseColor", "Normal", "Mask"))
+    cls = np.floor(np.clip(mk[..., 2], 0.0, 1.0) * 16.0).astype(np.int32)
+    torso, trousers = oid == 2, oid == 5
+    x, y, z = pos[..., 0], pos[..., 1], pos[..., 2]
+    torso_uv, trousers_uv = uv_mask(["Torso"]), uv_mask(["Trousers"])
+    shirt = (torso | torso_uv) & ((cls == pc.CLS_COTTON) | (cls == CLS_SHIRT))
+    vee = torso & (cls == pc.CLS_SKIN) & (z > 1.22) & (z < 1.52) & (y < -0.05)
+    if vee.any():
+        src = shirt & (z > 1.22) & (z < 1.52) & (y < -0.05)
+        lo = np.array([-0.13, -0.25, 1.20])
+        lin = to_linear(bc[..., :3])
+        new = fill3d(pos[src], lin[src], pos[vee], lo)
+        ax, zz = np.abs(x[vee]), z[vee]
+        new *= (1.0 - 0.22 * ss(0.0035, 0.0015, ax))[:, None]                 # the seam
+        for zb in (1.455, 1.395, 1.335):                                        # buttons, bone
+            b = ss(0.0045, 0.0032, np.hypot(ax, zz - zb))
+            new = new * (1.0 - b[:, None]) + np.array([0.42, 0.38, 0.30]) * b[:, None]
+        bc[vee, :3] = to_srgb(new)
+        nm[vee, :3] = fill3d(pos[src], nm[src, :3], pos[vee], lo)
+        rough = float(np.median(mk[src, 0]))
+        mk[vee] = np.array([rough, 0.0, 0.0, 0.0], np.float32)
+        log("SHIRT closed %d texels of bare chest from %d of shirt" % (vee.sum(), src.sum()))
+    mk[shirt, 2] = (CLS_SHIRT + 0.5) / 16.0
+    mk[vee, 2] = (CLS_SHIRT + 0.5) / 16.0
+    pants = (trousers | trousers_uv) & (cls == pc.CLS_COTTON)
+    mk[pants, 2] = (CLS_TROUSERS + 0.5) / 16.0
+    log("SHIRT %d shirt texels, %d trouser texels given their own kinds" % ((shirt | vee).sum(), pants.sum()))
+    for name, tex in (("T_Pirate_Body_BaseColor", bc), ("T_Pirate_Body_Normal", nm), ("T_Pirate_Body_Mask", mk)):
+        write_png(name, np.clip(np.round(tex * 255.0), 0, 255).astype(np.uint8))
+
+
+def scarf_block():
+    """The scarf cloth (left half: the headscarf's, white spots; right half: the sash's, plain)."""
+    return atlas_block("looks_scarf_block", ((32, 16), (24, 12), (16, 8)))
+
+
+def paint_scarf():
+    bx, by, bw, bh = scarf_block()
+    bc, mk, nm = load_current("T_Pirate_Body_BaseColor"), load_current("T_Pirate_Body_Mask"), load_current("T_Pirate_Body_Normal")
+    yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float64)
+    rng = np.random.default_rng(9)
+    noise = np.kron(rng.normal(0.0, 1.0, (bh // 2 + 2, bw // 2 + 2)), np.ones((2, 2)))[:bh, :bw]
+    weave = 0.5 + 0.5 * np.sin(xx * 2.1) * np.sin(yy * 2.1)
+    grey = 0.25 * (1.0 + 0.04 * noise + 0.05 * (weave - 0.5))   # (linear: the page's colour is times this over 0.25)
+    sash = xx >= bw / 2
+    grey *= np.where(sash, 1.0 - 0.10 * (np.sin(yy * 0.9) > 0.6), 1.0)   # (the sash's fine ribs)
+    row = np.floor(yy / 9.0)
+    dx = (xx + 4.5 * (row % 2)) % 9.0 - 4.5
+    spots = np.where(sash, 0.0, ss(1.9, 1.2, np.hypot(dx, (yy % 9.0) - 4.5)))
+    sl = (slice(by, by + bh), slice(bx, bx + bw))
+    bc[sl + (slice(0, 3),)] = to_srgb(grey)[..., None]
+    bc[sl + (3,)] = 1.0
+    mk[sl + (0,)] = 0.85
+    mk[sl + (1,)] = 0.0
+    mk[sl + (2,)] = (CLS_SCARF + 0.5) / 16.0
+    mk[sl + (3,)] = spots           # (the material keeps these white whatever the colour)
+    nm[sl] = np.array([0.5, 0.5, 1.0, 1.0], np.float32)
+    for name, tex in (("T_Pirate_Body_BaseColor", bc), ("T_Pirate_Body_Mask", mk), ("T_Pirate_Body_Normal", nm)):
+        write_png(name, np.clip(np.round(tex * 255.0), 0, 255).astype(np.uint8))
+    log("SCARF painted %dx%d texels at %d,%d" % (bw, bh, bx, by))
+
+
+def ray_radius(bvhs, centre, d, far=0.35):
+    """How far out from centre, along d, the outermost of the surfaces is (0 if none)."""
+    start = centre + d * far
+    r = 0.0
+    for b in bvhs:
+        loc, _, _, dist = b.ray_cast(start, -d, far)
+        if loc is not None:
+            r = max(r, far - dist)
+    return r
+
+
+def lod_bvh(names, lod=0):
+    out = []
+    for name in names:
+        o = lod_object(name, lod)
+        if o is None:
+            continue
+        me = o.data
+        me.calc_loop_triangles()
+        out.append(BVHTree.FromPolygons([v.co[:] for v in me.vertices], [t.vertices[:] for t in me.loop_triangles]))
+    return out
+
+
+def grid_faces(cols, rows, wrap):
+    faces = []
+    for c in range(cols if wrap else cols - 1):
+        c2 = (c + 1) % cols if wrap else c + 1
+        for k in range(rows - 1):
+            faces.append((c * rows + k, c2 * rows + k, c2 * rows + k + 1, c * rows + k + 1))
+    return faces
+
+
+def garment(name, lod, verts, faces, uvs, section, weights_from, refs):
+    """A new part in the Body atlas: each face turned to face away from its point in refs (None: left as made), skin
+    weights from the nearest vertex of the objects weights_from (or a fixed {bone: weight} for every vertex)."""
+    old = bpy.data.objects.get(name)
+    if old:
+        bpy.data.objects.remove(old)
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(v) for v in verts], [], faces)
+    me.update()
+    for pl in me.polygons:
+        r = refs[pl.index]
+        if r is not None and pl.normal.dot(Vector(pl.center) - Vector(r)) < 0:
+            pl.flip()
+        pl.use_smooth = True
+    me.update()
+    layer = me.uv_layers.new(name="UVMap")
+    lv = np.empty(len(me.loops), np.int32)
+    me.loops.foreach_get("vertex_index", lv)
+    layer.data.foreach_set("uv", np.array(uvs, np.float32)[lv].ravel())
+    o = bpy.data.objects.new(name, me)
+    LODS[lod].objects.link(o)
+    rig = bpy.data.objects["PirateRig"]
+    o.parent = rig
+    o.modifiers.new("Armature", "ARMATURE").object = rig
+    o["section"], o["atlas"], o["lod"], o["bake_from"] = section, "Body", lod, ""
+    me.materials.append(bpy.data.materials["M_Pirate_Body"])
+    if isinstance(weights_from, dict):
+        for bone, w in weights_from.items():
+            o.vertex_groups.new(name=bone).add(list(range(len(verts))), w, "REPLACE")
+    else:
+        src = [lod_object(n, lod) or bpy.data.objects[n] for n in weights_from]
+        pts, owner = [], []
+        for k, s in enumerate(src):
+            for i, p in enumerate(mesh_co(s)):
+                pts.append(p)
+                owner.append((k, i))
+        kd = KDTree(len(pts))
+        for i, p in enumerate(pts):
+            kd.insert(p, i)
+        kd.balance()
+        groups = {}
+        for i, p in enumerate(verts):
+            _, j, _ = kd.find(p)
+            k, vi = owner[j]
+            s = src[k]
+            names = {g.index: g.name for g in s.vertex_groups}
+            for g in s.data.vertices[vi].groups:
+                if g.weight > 0.0:
+                    gn = names[g.group]
+                    vg = groups.get(gn) or o.vertex_groups.new(name=gn)
+                    groups[gn] = vg
+                    vg.add([i], g.weight, "REPLACE")
+    return o
+
+
+def ribbon(top, down, side, length, width, rows):
+    """A strip hanging from top along down (unit), across side; (verts, quads) both sides."""
+    verts = []
+    for k in range(rows):
+        t = k / (rows - 1)
+        c = top + down * (length * t)
+        w = width * (1.0 - 0.25 * t)
+        verts += [c - side * w * 0.5, c + side * w * 0.5]
+    quads = [(2 * k, 2 * k + 1, 2 * k + 3, 2 * k + 2) for k in range(rows - 1)]
+    return np.array(verts), quads
+
+
+def scarf_edge(th):
+    """The headscarf's lower edge (z) round the head (th 0 in front): over the brows, above the ears, low at the back."""
+    a = abs(math.degrees(th))
+    return float(np.interp(a, (0, 40, 75, 110, 140, 180), (1.776, 1.773, 1.779, 1.779, 1.735, 1.705)))
+
+
+def make_bandana():
+    """A headscarf: a cap round the head and the hair on it, knotted at the back with two short tails."""
+    C = Vector((0.0, -0.005, 1.70))
+    head = lod_bvh(["Head", "HairBack"])
+    axes = (0.098, 0.115, 0.118, 0.130)   # (the dome over the top, where the head is cut open under the hat)
+    bx, by, bw, bh = scarf_block()
+    m = 3
+    half = (bw / 2 - 2 * m)
+
+    def uv(u, v, u0=0.0, u1=1.0):
+        return ((bx + m + (u0 + (u1 - u0) * u) * half) / 4096.0, (by + m + v * (bh - 2 * m)) / 4096.0)
+
+    for lod, (cols, rows) in enumerate(((72, 14), (40, 9), (20, 6))):
+        verts, uvs = [], []
+        for c in range(cols):
+            th = -math.pi + 2 * math.pi * c / cols
+            d0 = Vector((math.sin(th), -math.cos(th), 0.0))
+            ze = scarf_edge(th)
+            re = ray_radius(head, Vector((0.0, -0.005, ze)), d0)
+            edge = Vector((0.0, -0.005, ze)) + d0 * re
+            psi0 = math.atan2(edge.z - C.z, math.hypot(edge.x, edge.y - C.y))
+            col = []
+            for k in range(rows):
+                t = k / (rows - 1)
+                psi = psi0 + (math.radians(86.0) - psi0) * t
+                d = Vector((math.cos(psi) * math.sin(th), -math.cos(psi) * math.cos(th), math.sin(psi)))
+                ay = axes[1] if d.y < 0 else axes[2]
+                rdome = 1.0 / math.sqrt((d.x / axes[0]) ** 2 + (d.y / ay) ** 2 + (d.z / axes[3]) ** 2)
+                rm = ray_radius(head, C, d)
+                clear = 0.004 + (SCARF_CLEAR - 0.004) * ss(0.0, 0.25, t)
+                col.append(max(rm + clear, rdome + 0.004))
+            col = np.array(col)
+            for k in range(rows):
+                t = k / (rows - 1)
+                psi = psi0 + (math.radians(86.0) - psi0) * t
+                d = Vector((math.cos(psi) * math.sin(th), -math.cos(psi) * math.cos(th), math.sin(psi)))
+                verts.append(C + d * col[k])
+                uvs.append(uv(c / cols, 0.08 + 0.92 * t))
+        # (the lowest row tucked in to the head: a tight edge)
+        V = np.array([v[:] for v in verts]).reshape(cols, rows, 3)
+        R = np.linalg.norm(V - np.array(C[:]), axis=2)
+        for _ in range(2):
+            R[:, 1:-1] = 0.25 * R[:, :-2] + 0.5 * R[:, 1:-1] + 0.25 * R[:, 2:]
+            R = 0.25 * np.roll(R, 1, 0) + 0.5 * R + 0.25 * np.roll(R, -1, 0)
+        D = (V - np.array(C[:])) / np.linalg.norm(V - np.array(C[:]), axis=2)[..., None]
+        V = np.array(C[:]) + D * R[..., None]
+        tuck = V[:, 0] - D[:, 0] * 0.0085 - np.array([0.0, 0.0, 0.0015])
+        V = np.concatenate([tuck[:, None], V], 1)
+        U = np.array(uvs).reshape(cols, rows, 2)
+        U = np.concatenate([U[:, :1] - np.array([0.0, 0.06 * (bh - 2 * m) / 4096.0]), U], 1)
+        rows2 = rows + 1
+        verts = V.reshape(-1, 3)
+        uvs = U.reshape(-1, 2)
+        faces = grid_faces(cols, rows2, True)
+        # The crown: a fan to one point on top.
+        top = len(verts)
+        verts = np.vstack([verts, np.array(C[:]) + np.array([0.0, 0.0, 1.0]) * float(np.mean(R[:, -1]))])
+        uvs = np.vstack([uvs, uv(0.5, 1.0)])
+        faces += [(c * rows2 + rows2 - 1, ((c + 1) % cols) * rows2 + rows2 - 1, top) for c in range(cols)]
+        refs = [np.array(C[:])] * len(faces)
+        # The knot at the back, and two tails.
+        # (on the cap itself: the column straight behind, the row nearest the knot's height)
+        back = V[0, 1:]
+        kz = 1.716
+        kp0 = back[np.argmin(np.abs(back[:, 2] - kz))]
+        knot = kp0 + np.array([0.0, 0.007, 0.0])
+        base = len(verts)
+        kv, kq = [], []
+        n_u, n_v = (10, 6) if lod == 0 else (6, 4)
+        for i in range(n_u):
+            a = 2 * math.pi * i / n_u
+            for j in range(n_v):
+                b = -math.pi / 2 + math.pi * j / (n_v - 1)
+                kv.append(knot + np.array([0.013 * math.cos(b) * math.cos(a), 0.009 * math.cos(b) * math.sin(a) + 0.002, 0.010 * math.sin(b)]))
+        kq = [(base + i * n_v + j, base + ((i + 1) % n_u) * n_v + j, base + ((i + 1) % n_u) * n_v + j + 1, base + i * n_v + j + 1)
+              for i in range(n_u) for j in range(n_v - 1)]
+        verts = np.vstack([verts, np.array(kv)])
+        uvs = np.vstack([uvs, [uv(0.5 + 0.08 * math.cos(2 * math.pi * i / n_u), 0.5 + 0.1 * j / n_v) for i in range(n_u) for j in range(n_v)]])
+        faces += kq
+        refs += [knot] * len(kq)
+        for sx in (-1.0, 1.0):
+            down = np.array([0.0, 0.08, -1.0])
+            down = down + np.array([sx * 0.22, 0.0, 0.0])
+            down /= np.linalg.norm(down)
+            side = np.cross(down, np.array([0.0, 1.0, 0.0]))
+            side /= np.linalg.norm(side)
+            rv, rq = ribbon(knot + np.array([sx * 0.006, 0.006, -0.004]), down, side, 0.13, 0.03, 6 if lod == 0 else 3)
+            b0 = len(verts)
+            verts = np.vstack([verts, rv, rv + 0.0])
+            nrv = len(rv)
+            uvs = np.vstack([uvs, [uv(0.15 + 0.7 * (i % 2), (i // 2) / max(nrv // 2 - 1, 1) * 0.9, 0.5, 1.0) for i in range(nrv)] * 2])
+            front = [tuple(b0 + i for i in q) for q in rq]
+            backq = [tuple(b0 + nrv + i for i in reversed(q)) for q in rq]
+            faces += front + backq
+            refs += [None] * (len(front) + len(backq))
+        name = "Bandana" if lod == 0 else "Bandana_LOD%d" % lod
+        garment(name, lod, verts, faces, uvs, "Bandana", {"head": 1.0}, refs)
+        log("SCARF %s: %d vertices" % (name, len(verts)))
+
+
+def make_sash():
+    """A sash round the waist over the belt, knotted at the front by the coat's opening, its ends hanging over the left
+    thigh."""
+    body = lod_bvh(["Coat", "Belt", "BeltBuckle", "BeltKeeper", "Torso", "Baldric", "Trousers"])
+    bx, by, bw, bh = scarf_block()
+    m = 3
+    half = (bw / 2 - 2 * m)
+
+    def uv(u, v):
+        return ((bx + bw / 2 + m + u * half) / 4096.0, (by + m + v * (bh - 2 * m)) / 4096.0)
+
+    z0, z1 = 0.988, 1.062
+    for lod, (cols, rows) in enumerate(((96, 7), (56, 5), (28, 3))):
+        R = np.zeros((cols, rows))
+        for c in range(cols):
+            th = -math.pi + 2 * math.pi * c / cols
+            d = Vector((math.sin(th), -math.cos(th), 0.0))
+            for k in range(rows):
+                z = z0 + (z1 - z0) * k / (rows - 1)
+                R[c, k] = ray_radius(body, Vector((0.0, -0.03, z)), d, 0.30) + 0.004  # (not out to the sleeves beside him)
+        for _ in range(3):
+            R = np.maximum(R, 0.25 * np.roll(R, 1, 0) + 0.5 * R + 0.25 * np.roll(R, -1, 0))
+        R = np.maximum(R, R.max(1, keepdims=True) - 0.006)   # (a band: barely narrower at its edges)
+        verts, uvs = [], []
+        for c in range(cols):
+            th = -math.pi + 2 * math.pi * c / cols
+            d = np.array([math.sin(th), -math.cos(th), 0.0])
+            for k in range(rows):
+                z = z0 + (z1 - z0) * k / (rows - 1)
+                verts.append(np.array([0.0, -0.03, z]) + d * R[c, k])
+                uvs.append(uv(c / cols, k / (rows - 1) * 0.35))
+        # (top and bottom edges tucked in)
+        V = np.array(verts).reshape(cols, rows, 3)
+        U = np.array(uvs).reshape(cols, rows, 2)
+        ctr = np.array([0.0, -0.03, 0.0])
+        def tuck(row, dz):
+            p = row.copy()
+            h = p - ctr
+            h[:, 2] = 0
+            p -= h / np.linalg.norm(h, axis=1)[:, None] * 0.0035
+            p[:, 2] += dz
+            return p
+        V = np.concatenate([tuck(V[:, 0], -0.002)[:, None], V, tuck(V[:, -1], 0.002)[:, None]], 1)
+        U = np.concatenate([U[:, :1], U, U[:, -1:]], 1)
+        rows2 = rows + 2
+        verts, uvs = list(V.reshape(-1, 3)), list(U.reshape(-1, 2))
+        faces = grid_faces(cols, rows2, True)
+        refs = [np.array([0.0, -0.03, V.reshape(-1, 3)[f[0], 2]]) for f in faces]
+        # The knot (front, at x 0.07) and its ends.
+        thk = math.atan2(0.07, 1.0)
+        ck = int(round((thk + math.pi) / (2 * math.pi) * cols)) % cols
+        kp = V[ck, rows2 // 2] + np.array([0.0, -0.012, -0.004])
+        base = len(verts)
+        n_u, n_v = (10, 6) if lod < 2 else (6, 4)
+        for i in range(n_u):
+            a = 2 * math.pi * i / n_u
+            for j in range(n_v):
+                b = -math.pi / 2 + math.pi * j / (n_v - 1)
+                verts.append(kp + np.array([0.022 * math.cos(b) * math.cos(a), -0.012 * math.cos(b) * (0.5 + 0.5 * math.sin(a)), 0.020 * math.sin(b)]))
+                uvs.append(uv(0.2 + 0.1 * math.cos(a), 0.5 + 0.1 * j / n_v))
+        kq = [(base + i * n_v + j, base + ((i + 1) % n_u) * n_v + j, base + ((i + 1) % n_u) * n_v + j + 1, base + i * n_v + j + 1)
+              for i in range(n_u) for j in range(n_v - 1)]
+        faces += kq
+        refs += [kp] * len(kq)
+        for k, (sx, length) in enumerate(((-0.6, 0.20), (1.0, 0.25))):
+            down = np.array([sx * 0.12, -0.05, -1.0])
+            down /= np.linalg.norm(down)
+            side = np.cross(down, np.array([0.0, -1.0, 0.0]))
+            side /= np.linalg.norm(side)
+            rv, rq = ribbon(kp + np.array([sx * 0.008, -0.004, -0.012]), down, side, length, 0.055, 7 if lod == 0 else 4)
+            b0 = len(verts)
+            nrv = len(rv)
+            verts += list(rv) + list(rv)
+            uvs += [uv(0.5 + 0.45 * (i % 2), 0.4 + 0.6 * (i // 2) / max(nrv // 2 - 1, 1)) for i in range(nrv)] * 2
+            front = [tuple(b0 + i for i in q) for q in rq]
+            backq = [tuple(b0 + nrv + i for i in reversed(q)) for q in rq]
+            faces += front + backq
+            refs += [None] * (len(front) + len(backq))
+        name = "Sash" if lod == 0 else "Sash_LOD%d" % lod
+        garment(name, lod, np.array(verts), faces, uvs, "Sash", ["Belt", "Trousers"], refs)
+        log("SASH %s: %d vertices" % (name, len(verts)))
+
+
+def make_clothes():
+    for lod in range(3):
+        lod_object("Hat", lod)["section"] = "Hat"
+    make_bandana()
+    make_sash()
+
+
 if ONLY in ("", "head"):
     shape_head()
 
-if ONLY in ("", "head", "shapes", "woman", "collar"):
+if ONLY in ("", "head", "shapes", "woman", "collar", "clothes"):
     close_pinholes()
     make_collar()
+    make_clothes()
 
-if ONLY in ("", "head", "shapes", "woman", "collar"):
+if ONLY in ("", "head", "shapes", "woman", "collar", "clothes"):
     make_woman()
 
-if ONLY in ("", "head", "shapes", "woman", "collar"):
+if ONLY in ("", "head", "shapes", "woman", "collar", "clothes"):
     make_shapes()
 
 if ONLY in ("", "face", "skin"):
@@ -2134,7 +2558,11 @@ if ONLY in ("", "face", "skin", "woman"):
 if ONLY in ("", "face", "skin", "collar"):
     paint_collar()
 
-if ONLY in ("", "face", "head", "shapes", "woman", "collar"):
+if ONLY in ("", "face", "skin", "clothes"):
+    close_shirt()
+    paint_scarf()
+
+if ONLY in ("", "face", "head", "shapes", "woman", "collar", "clothes"):
     pc.set_active(bpy.data.objects["PirateRig"])
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(pc.ROOT, "Pirate.blend"), compress=True, relative_remap=True)
     log("saved Pirate.blend")

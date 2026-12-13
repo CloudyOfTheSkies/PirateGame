@@ -26,7 +26,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pirate_common as pc
 
-SECTIONS = ["Pirate", "Coat", "CoatSkirt", "Beard", "CoatSim"]
+# (Hat, Bandana, Sash: clothes the game shows or hides. Unreal gives a LOD's sections the material slots in order, so the
+# hairs, which LOD2 hasn't, come last, as in OceanWorldAssetBuilder's list of slots.)
+SECTIONS = ["Pirate", "Coat", "CoatSkirt", "Hat", "Bandana", "Sash", "Beard", "CoatSim"]
 MORPHS = ["Female", "Heavy", "Thin", "Muscle", "Shave"]
 TEX_DIR = os.path.join(pc.ROOT, "Textures")
 

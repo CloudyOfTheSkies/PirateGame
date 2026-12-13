@@ -168,8 +168,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 57211,
-     "triangles": 103993
+     "vertices": 52736,
+     "triangles": 94994
     },
     {
      "name": "Coat",
@@ -180,6 +180,21 @@
      "name": "CoatSkirt",
      "vertices": 15692,
      "triangles": 21559
+    },
+    {
+     "name": "Hat",
+     "vertices": 4475,
+     "triangles": 8999
+    },
+    {
+     "name": "Bandana",
+     "vertices": 1189,
+     "triangles": 2228
+    },
+    {
+     "name": "Sash",
+     "vertices": 980,
+     "triangles": 1684
     },
     {
      "name": "Beard",
@@ -198,8 +213,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 21316,
-     "triangles": 35690
+     "vertices": 19767,
+     "triangles": 32542
     },
     {
      "name": "Coat",
@@ -210,6 +225,21 @@
      "name": "CoatSkirt",
      "vertices": 4249,
      "triangles": 5810
+    },
+    {
+     "name": "Hat",
+     "vertices": 1549,
+     "triangles": 3148
+    },
+    {
+     "name": "Bandana",
+     "vertices": 449,
+     "triangles": 812
+    },
+    {
+     "name": "Sash",
+     "vertices": 484,
+     "triangles": 796
     },
     {
      "name": "Beard",
@@ -223,8 +253,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 7961,
-     "triangles": 12296
+     "vertices": 7518,
+     "triangles": 11217
     },
     {
      "name": "Coat",
@@ -235,6 +265,21 @@
      "name": "CoatSkirt",
      "vertices": 1177,
      "triangles": 1622
+    },
+    {
+     "name": "Hat",
+     "vertices": 443,
+     "triangles": 1079
+    },
+    {
+     "name": "Bandana",
+     "vertices": 189,
+     "triangles": 312
+    },
+    {
+     "name": "Sash",
+     "vertices": 196,
+     "triangles": 284
     }
    ]
   }

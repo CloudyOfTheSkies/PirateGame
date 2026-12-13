@@ -72,6 +72,12 @@
 #include "LevelEditor.h"
 #include "IAssetViewport.h"
 
+namespace
+{
+	/** "north-east" and so on, from one place to another (X is north, Y east). */
+	const TCHAR* ShipCompassName(const FVector& From, const FVector& To);
+}
+
 /** While playing in the editor, catches Esc before the editor's "stop playing" shortcut can. */
 class FOceanEscapeProcessor : public IInputProcessor
 {
@@ -612,7 +618,7 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 		Out.Add(TEXT("/set admin <name>  (lets that player use commands)"));
 		Out.Add(TEXT("/treasure  (where the nearest buried treasure is)   /treasure go  (takes you there)"));
 		Out.Add(TEXT("/where  (your latitude and longitude)   /continent go  (takes you to the nearest continent)"));
-		Out.Add(TEXT("/ships  (the five ships on the water ahead)   /ships cutaway  (a galleon with her side cut away)   /ships clear"));
+		Out.Add(TEXT("/ships  (the ships at sea round you)   /ships board  (onto the nearest)   /ships show  (the five side by side ahead)   /ships cutaway   /ships clear"));
 		Out.Add(TEXT("/clear  (empties this box)"));
 		Out.Add(FString::Printf(TEXT("You are %s%s"), *PlayerName, IsAdmin() ? TEXT(", an admin here.") : (bAdminWorld ? TEXT(", not an admin here.") : TEXT(": commands are off in this world."))));
 		return;
@@ -659,7 +665,69 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 			*Generator->FormatLatLong(Shore.X, Shore.Y)));
 		return;
 	}
-	// --- /ships [cutaway|clear]: the ships out on the water ahead, to look at (they are not in the game yet)
+	// --- /ships [show|cutaway|clear]: the ships at sea round you, or the five out on the water ahead to look at
+	if ((Words[0] == TEXT("ships") || Words[0] == TEXT("ship")) && Words.Num() >= 2 && Words[1] == TEXT("board"))
+	{
+		FVector Loc;
+		FRotator View;
+		AOceanShip* Ship = GetPlayerPosition(Loc, View) ? FindShipToBoard(Loc, true) : nullptr;
+		if (!Ship)
+		{
+			Out.Add(TEXT("!There are no ships near you to board."));
+			return;
+		}
+		const double Dist = FVector::Dist2D(Ship->GetActorLocation(), Loc) / 100.0;
+		if (!BoardShip(Ship))
+		{
+			Out.Add(TEXT("!No clear spot on her deck: try again in a moment."));
+			return;
+		}
+		Out.Add(FString::Printf(TEXT("Aboard the %s (she was %.0f m away)."), *Ship->GetSpec().Name.ToLower(), Dist));
+		return;
+	}
+	if ((Words[0] == TEXT("ships") || Words[0] == TEXT("ship")) && (Words.Num() < 2 || Words[1] == TEXT("where")))
+	{
+		FVector Loc;
+		FRotator View;
+		if (!GetPlayerPosition(Loc, View))
+		{
+			Out.Add(TEXT("!There is no player to look from."));
+			return;
+		}
+		int32 Anchored = 0, Sailing = 0;
+		const AOceanShip* Nearest = nullptr;
+		bool bNearestSailing = false;
+		auto Consider = [&](const AOceanShip* Ship, bool bSail)
+		{
+			if (!Ship)
+			{
+				return;
+			}
+			(bSail ? Sailing : Anchored)++;
+			if (!Nearest || FVector::Dist2D(Ship->GetActorLocation(), Loc) < FVector::Dist2D(Nearest->GetActorLocation(), Loc))
+			{
+				Nearest = Ship;
+				bNearestSailing = bSail;
+			}
+		};
+		for (const TPair<FIntPoint, TWeakObjectPtr<AOceanShip>>& It : AnchoredShips)
+		{
+			Consider(It.Value.Get(), false);
+		}
+		for (const FSailingShip& S : SailingShips)
+		{
+			Consider(S.Ship.Get(), true);
+		}
+		if (!Nearest)
+		{
+			Out.Add(FString::Printf(TEXT("No ships within %.0f km: none at anchor near here, and the sea round you is too shallow to sail. (/ships show puts the five ahead of you.)"), ShipViewDistanceM / 1000.0));
+			return;
+		}
+		Out.Add(FString::Printf(TEXT("%d at anchor and %d under sail within %.0f km. The nearest is a %s %s, %.0f m to the %s."), Anchored, Sailing, ShipViewDistanceM / 1000.0,
+			*Nearest->GetSpec().Name.ToLower(), bNearestSailing ? TEXT("under sail") : TEXT("at anchor"), FVector::Dist2D(Nearest->GetActorLocation(), Loc) / 100.0,
+			ShipCompassName(Loc, Nearest->GetActorLocation())));
+		return;
+	}
 	if (Words[0] == TEXT("ships") || Words[0] == TEXT("ship"))
 	{
 		for (const TWeakObjectPtr<AOceanShip>& Old : ShowShips)
@@ -991,11 +1059,107 @@ void AProceduralOceanWorld::UpdateTreasureAndMap(APlayerController* PC)
 	{
 		return;
 	}
+	const bool bBoarded = UpdateBoarding(PC);
 	const UCharacterMovementComponent* Move = Char->GetCharacterMovement();
 	const bool bOnFoot = Move && (Move->MovementMode == MOVE_Walking || Move->MovementMode == MOVE_NavWalking);
 	const double HalfHeight = Char->GetCapsuleComponent() ? Char->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 90.0;
-	TreasureHunt->UpdateHunt(*Generator, Char->GetActorLocation() - FVector(0.0, 0.0, HalfHeight), bOnFoot, PC->IsInputKeyDown(EKeys::E),
-		PC->WasInputKeyJustPressed(EKeys::E), GetWorld()->GetDeltaSeconds());
+	TreasureHunt->UpdateHunt(*Generator, Char->GetActorLocation() - FVector(0.0, 0.0, HalfHeight), bOnFoot, PC->IsInputKeyDown(EKeys::E) && !bBoarded,
+		PC->WasInputKeyJustPressed(EKeys::E) && !bBoarded, GetWorld()->GetDeltaSeconds());
+}
+
+AOceanShip* AProceduralOceanWorld::FindShipToBoard(const FVector& Feet, bool bAnyDistance) const
+{
+	AOceanShip* Best = nullptr;
+	double BestDist = 0.0;
+	auto Consider = [&](AOceanShip* Ship)
+	{
+		if (!Ship)
+		{
+			return;
+		}
+		const FOceanShipSpec& S = Ship->GetSpec();
+		// In her own frame: alongside her (within a few metres of the hull), and down by the water, not up on her deck.
+		const FVector Local = Ship->GetActorTransform().InverseTransformPosition(Feet);
+		const double Dist = FVector::Dist2D(Ship->GetActorLocation(), Feet);
+		if (!bAnyDistance && (FMath::Abs(Local.X) > S.LengthM * 50.0 + 400.0 || FMath::Abs(Local.Y) > S.BeamM * 50.0 + 400.0 || Local.Z > S.FreeboardM * 100.0 - 60.0))
+		{
+			return;
+		}
+		if (!Best || Dist < BestDist)
+		{
+			Best = Ship;
+			BestDist = Dist;
+		}
+	};
+	for (const TPair<FIntPoint, TWeakObjectPtr<AOceanShip>>& It : AnchoredShips)
+	{
+		Consider(It.Value.Get());
+	}
+	for (const FSailingShip& S : SailingShips)
+	{
+		Consider(S.Ship.Get());
+	}
+	for (const TWeakObjectPtr<AOceanShip>& Ship : ShowShips)
+	{
+		Consider(Ship.Get());
+	}
+	return Best;
+}
+
+bool AProceduralOceanWorld::BoardShip(AOceanShip* Ship)
+{
+	APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
+	ACharacter* Char = PC ? Cast<ACharacter>(PC->GetPawn()) : nullptr;
+	if (!Ship || !Char)
+	{
+		return false;
+	}
+	TArray<FVector> Spots;
+	Ship->GetBoardingSpots(Spots);
+	for (const FVector& Spot : Spots)
+	{
+		// (TeleportTo refuses a spot where the capsule would be stuck in a mast or a bulkhead.)
+		if (Char->TeleportTo(Spot, Char->GetActorRotation()))
+		{
+			if (UCharacterMovementComponent* Move = Char->GetCharacterMovement())
+			{
+				Move->StopMovementImmediately();
+				Move->SetMovementMode(MOVE_Falling);
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+bool AProceduralOceanWorld::UpdateBoarding(APlayerController* PC)
+{
+	ACharacter* Char = Cast<ACharacter>(PC->GetPawn());
+	if (!Char)
+	{
+		return false;
+	}
+	const double HalfHeight = Char->GetCapsuleComponent() ? Char->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 90.0;
+	const FVector Feet = Char->GetActorLocation() - FVector(0.0, 0.0, HalfHeight);
+	// Only from the water (swimming, or wading at the sea's edge).
+	const UCharacterMovementComponent* Move = Char->GetCharacterMovement();
+	const bool bInWater = (Move && Move->MovementMode == MOVE_Swimming) || Feet.Z < 120.0;
+	AOceanShip* Ship = bInWater ? FindShipToBoard(Feet, false) : nullptr;
+	if (!Ship)
+	{
+		return false;
+	}
+	constexpr int32 BoardKey = 0x5B0A;
+	if (PC->WasInputKeyJustPressed(EKeys::E))
+	{
+		if (BoardShip(Ship))
+		{
+			ShowMessage(FString::Printf(TEXT("Aboard the %s."), *Ship->GetSpec().Name.ToLower()), EOceanMessage::Good, 2.5f, BoardKey);
+		}
+		return true;
+	}
+	ShowMessage(FString::Printf(TEXT("E: climb aboard the %s"), *Ship->GetSpec().Name.ToLower()), EOceanMessage::Info, 0.5f, BoardKey);
+	return false;
 }
 
 void AProceduralOceanWorld::ToggleDebugOverlay()
@@ -1503,6 +1667,7 @@ void AProceduralOceanWorld::DestroyGeneratedComponents()
 	for (UActorComponent* C : FarTreeComponents) Kill(C);
 	FarTreeComponents.Empty();
 	for (UActorComponent* C : WreckComponents) Kill(C);
+	DestroySeaShips();
 	LiveMeshes.Empty();
 	MeshPool.Empty();
 	CaveComponents.Empty();
@@ -1618,6 +1783,11 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	}
 	UpdateCaves(View);
 	UpdateWrecks(View);
+	UpdateShips(View, DeltaSeconds);
+	if (W->IsGameWorld())
+	{
+		UpdateFootKick(DeltaSeconds);
+	}
 	UpdateFoliage(View);
 	// The woods past where the trees are drawn: cheap stand-ins out to the render distance (ProcFarTrees.h).
 	if (FarTrees.IsValid() && !FarTrees->Uses(Generator.Get()))
@@ -3135,6 +3305,10 @@ void AProceduralOceanWorld::BuildPirateStops()
 		const FVector Woman = Ground(LookCenter + Right * (-2.5 * 115.0)) + FVector(0, 0, 150.0);
 		const FVector CamWoman = Woman - Fwd * 70.0 + Right * 20.0;
 		TourStops.Add({ TEXT("P11_WomanFace"), CamWoman, Look(CamWoman, Woman) });
+		// The other woman (brown skin) face on: no shadow where a man's beard grows.
+		const FVector Woman2 = Ground(LookCenter + Right * (2.5 * 115.0)) + FVector(0, 0, 143.0);
+		const FVector CamWoman2 = Woman2 - Fwd * 60.0 + FVector(0, 0, 4.0);
+		TourStops.Add({ TEXT("P11_WomanFace2"), CamWoman2, Look(CamWoman2, Woman2) });
 		// The menu's Character page, with the player dressed two ways (the screenshot keeps the menu).
 		TourStops.Add({ TEXT("P12_CharacterPage"), FVector::ZeroVector, FRotator::ZeroRotator });
 		TourStops.Add({ TEXT("P12_CharacterPage2"), FVector::ZeroVector, FRotator::ZeroRotator });
@@ -4428,6 +4602,555 @@ void AProceduralOceanWorld::UpdateWrecks(const FVector& View)
 			}
 			It.RemoveCurrent();
 		}
+	}
+}
+
+// ----------------------------------------------------------------------------------------------------
+// Ships at sea: at anchor off the coasts (the same ones in the same places every time) and under sail round the player
+// ----------------------------------------------------------------------------------------------------
+
+namespace
+{
+	const double ShipCellCm = 250000.0; // a ship at anchor in some of these 2.5 km squares
+	const FIntPoint HomeAnchorage(MAX_int32, MAX_int32); // the ship anchored off the start
+
+	uint32 ShipHash(uint32 A, uint32 B, uint32 C)
+	{
+		uint32 H = (A * 0x9E3779B1u) ^ ((B + 0x7F4A7C15u) * 0x85EBCA77u) ^ ((C + 0x165667B1u) * 0xC2B2AE3Du);
+		H ^= H >> 15;
+		H *= 0x2C1B3C6Du;
+		H ^= H >> 12;
+		H *= 0x297A2D39u;
+		H ^= H >> 15;
+		return H;
+	}
+	double ShipUnit(uint32 H)
+	{
+		return double(H & 0xFFFFFFu) / double(0x1000000u);
+	}
+	/** Sloops and schooners are common, galleons rare. */
+	uint8 PickShipType(double U)
+	{
+		static const double Share[] = { 0.30, 0.25, 0.20, 0.15, 0.10 };
+		for (uint8 i = 0; i < 5; ++i)
+		{
+			if (U < Share[i])
+			{
+				return i;
+			}
+			U -= Share[i];
+		}
+		return 4;
+	}
+	/** "north-east" and so on (X is north, Y east). */
+	const TCHAR* ShipCompassName(const FVector& From, const FVector& To)
+	{
+		static const TCHAR* Names[] = { TEXT("north"), TEXT("north-east"), TEXT("east"), TEXT("south-east"), TEXT("south"), TEXT("south-west"), TEXT("west"), TEXT("north-west") };
+		const double Deg = FMath::RadiansToDegrees(FMath::Atan2(To.Y - From.Y, To.X - From.X));
+		return Names[(FMath::RoundToInt(Deg / 45.0) % 8 + 8) % 8];
+	}
+}
+
+bool AProceduralOceanWorld::ShipFits(const FVector& At, double Yaw, uint8 Type, double ExtraDepthCm) const
+{
+	const FOceanShipSpec& S = OceanShips::Spec(EOceanShipType(Type));
+	const double Need = -(S.DraftM * 100.0 + ExtraDepthCm);
+	const FVector Fw = FRotator(0.0, Yaw, 0.0).Vector(), Rt = FRotator(0.0, Yaw + 90.0, 0.0).Vector();
+	// Her length and the bowsprit, and a little room all round.
+	const double HalfL = S.LengthM * 50.0 + 1200.0, HalfB = S.BeamM * 50.0 + 600.0;
+	for (int32 i = -2; i <= 2; ++i)
+	{
+		for (int32 j = -1; j <= 1; ++j)
+		{
+			const FVector P = At + Fw * (HalfL * i * 0.5) + Rt * (HalfB * j);
+			if (Generator->GetHeight(P.X, P.Y) > Need)
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+const AProceduralOceanWorld::FShipAnchorage& AProceduralOceanWorld::GetAnchorage(const FIntPoint& Cell)
+{
+	if (const FShipAnchorage* Known = Anchorages.Find(Cell))
+	{
+		return *Known;
+	}
+	FShipAnchorage A;
+	const uint32 H0 = ShipHash(ShipSeed, uint32(Cell.X), uint32(Cell.Y));
+	if (ShipUnit(H0) < AnchoredShipChance)
+	{
+		A.Type = PickShipType(ShipUnit(ShipHash(H0, 1u, 2u)));
+		for (int32 Try = 0; Try < 10 && !A.bShip; ++Try)
+		{
+			const uint32 H = ShipHash(H0, 17u + uint32(Try), 3u);
+			const FVector P((Cell.X + 0.05 + 0.9 * ShipUnit(H)) * ShipCellCm, (Cell.Y + 0.05 + 0.9 * ShipUnit(ShipHash(H, 5u, 6u))) * ShipCellCm, 0.0);
+			const double Yaw = 360.0 * ShipUnit(ShipHash(H, 7u, 8u));
+			if (!ShipFits(P, Yaw, A.Type, 200.0))
+			{
+				continue;
+			}
+			// Off a coast, in its lee: land within 800 m, but not within 120 m.
+			bool bLand = false, bTooClose = false;
+			for (int32 d = 0; d < 12 && !bTooClose; ++d)
+			{
+				const FVector Dir = FRotator(0.0, d * 30.0, 0.0).Vector();
+				for (const double R : { 12000.0, 30000.0, 55000.0, 80000.0 })
+				{
+					if (Generator->GetHeight(P.X + Dir.X * R, P.Y + Dir.Y * R) > 0.0)
+					{
+						bLand = true;
+						bTooClose = bTooClose || R < 13000.0;
+						break;
+					}
+				}
+			}
+			if (bLand && !bTooClose)
+			{
+				A.bShip = true;
+				A.Location = P;
+				A.Yaw = float(Yaw);
+			}
+		}
+	}
+	return Anchorages.Add(Cell, A);
+}
+
+void AProceduralOceanWorld::FloatShip(AOceanShip* Ship, const FVector& At, double Yaw, double Heel, bool bWaves) const
+{
+	double Z = 0.0, Pitch = 0.0, Roll = 0.0;
+	if (bWaves && Weather)
+	{
+		// Riding the waves: up and down with the sea under her, bow and stern and both sides (a big hull rides them less).
+		const FOceanShipSpec& S = Ship->GetSpec();
+		const FVector Fw = FRotator(0.0, Yaw, 0.0).Vector(), Rt = FRotator(0.0, Yaw + 90.0, 0.0).Vector();
+		const double HL = S.LengthM * 40.0, HB = S.BeamM * 45.0;
+		const FVector Bow = At + Fw * HL, Stern = At - Fw * HL, Star = At + Rt * HB, Port = At - Rt * HB;
+		const double ZB = Weather->GetSurfaceAt(Bow.X, Bow.Y), ZS = Weather->GetSurfaceAt(Stern.X, Stern.Y);
+		const double ZR = Weather->GetSurfaceAt(Star.X, Star.Y), ZP = Weather->GetSurfaceAt(Port.X, Port.Y);
+		Z = 0.25 * (ZB + ZS + ZR + ZP);
+		const double Damp = FMath::GetMappedRangeValueClamped(FVector2D(15.0, 45.0), FVector2D(0.8, 0.5), double(S.LengthM));
+		Pitch = FMath::RadiansToDegrees(FMath::Atan2(ZB - ZS, 2.0 * HL)) * Damp;
+		Roll = -FMath::RadiansToDegrees(FMath::Atan2(ZR - ZP, 2.0 * HB)) * Damp;
+	}
+	Ship->SetActorLocationAndRotation(FVector(At.X, At.Y, Z), FRotator(Pitch, Yaw, Roll + Heel));
+}
+
+void AProceduralOceanWorld::DestroySeaShips()
+{
+	for (const TPair<FIntPoint, TWeakObjectPtr<AOceanShip>>& It : AnchoredShips)
+	{
+		if (It.Value.IsValid())
+		{
+			It.Value->Destroy();
+		}
+	}
+	for (const FSailingShip& S : SailingShips)
+	{
+		if (S.Ship.IsValid())
+		{
+			S.Ship->Destroy();
+		}
+	}
+	AnchoredShips.Empty();
+	SailingShips.Empty();
+	Anchorages.Empty();
+	LastShipView = FVector(1e30);
+	bShipsStarted = false;
+	SailSpawns = 0;
+}
+
+void AProceduralOceanWorld::UpdateShips(const FVector& View, float DeltaSeconds)
+{
+	UWorld* W = GetWorld();
+	if (!Generator.IsValid() || !W || !W->IsGameWorld())
+	{
+		return;
+	}
+	const double Now = W->GetTimeSeconds();
+	const double Range = ShipViewDistanceM * 100.0;
+	FActorSpawnParameters Params;
+	Params.ObjectFlags |= RF_Transient;
+	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+	if (!bShipsStarted)
+	{
+		bShipsStarted = true;
+		float SpawnYaw = 0.f;
+		const FVector Spawn = Generator->FindSpawnPoint(SpawnYaw);
+		ShipSeed = ShipHash(uint32(int64(Spawn.X)), uint32(int64(Spawn.Y)), 0x5A11u);
+		NextSailSpawn = Now + 1.0;
+		// A brigantine (or, where the water is too shallow for her, a sloop) at anchor off the start, side on to the shore.
+		FShipAnchorage Home;
+		for (const uint8 Type : { uint8(EOceanShipType::Brigantine), uint8(EOceanShipType::Sloop) })
+		{
+			for (double R = 15000.0; R <= 200000.0 && !Home.bShip; R += 5000.0)
+			{
+				for (int32 d = 0; d < 36 && !Home.bShip; ++d)
+				{
+					const double Ang = d * 10.0 + SpawnYaw;
+					const FVector P = FVector(Spawn.X, Spawn.Y, 0.0) + FRotator(0.0, Ang, 0.0).Vector() * R;
+					if (ShipFits(P, Ang + 90.0, Type, 200.0))
+					{
+						Home.bShip = true;
+						Home.Location = P;
+						Home.Yaw = float(Ang + 90.0);
+						Home.Type = Type;
+					}
+				}
+			}
+			if (Home.bShip)
+			{
+				break;
+			}
+		}
+		Anchorages.Add(HomeAnchorage, Home);
+	}
+
+	// At anchor: the ones in reach, looked over every 200 m the player goes.
+	if (FVector::Dist2D(View, LastShipView) > 20000.0)
+	{
+		LastShipView = View;
+		TSet<FIntPoint> Wanted;
+		auto Want = [&](const FIntPoint& Cell)
+		{
+			const FShipAnchorage A = GetAnchorage(Cell);
+			const double Dist = FVector::Dist2D(A.Location, View);
+			TWeakObjectPtr<AOceanShip>* Live = AnchoredShips.Find(Cell);
+			if (!A.bShip || Dist > Range * ((Live && Live->IsValid()) ? 1.15 : 1.0))
+			{
+				return;
+			}
+			Wanted.Add(Cell);
+			if (!Live || !Live->IsValid())
+			{
+				if (AOceanShip* Ship = W->SpawnActor<AOceanShip>(A.Location, FRotator(0.0, A.Yaw, 0.0), Params))
+				{
+					Ship->SetShipType(EOceanShipType(A.Type));
+					AnchoredShips.Add(Cell, Ship);
+				}
+			}
+		};
+		Want(HomeAnchorage);
+		const int32 X0 = FMath::FloorToInt32((View.X - Range) / ShipCellCm), X1 = FMath::FloorToInt32((View.X + Range) / ShipCellCm);
+		const int32 Y0 = FMath::FloorToInt32((View.Y - Range) / ShipCellCm), Y1 = FMath::FloorToInt32((View.Y + Range) / ShipCellCm);
+		for (int32 x = X0; x <= X1; ++x)
+		{
+			for (int32 y = Y0; y <= Y1; ++y)
+			{
+				Want(FIntPoint(x, y));
+			}
+		}
+		for (auto It = AnchoredShips.CreateIterator(); It; ++It)
+		{
+			if (!Wanted.Contains(It->Key) || !It->Value.IsValid())
+			{
+				if (It->Value.IsValid())
+				{
+					It->Value->Destroy();
+				}
+				It.RemoveCurrent();
+			}
+		}
+	}
+	// Riding at anchor: swinging a little round her cable, and up and down with the waves.
+	for (const TPair<FIntPoint, TWeakObjectPtr<AOceanShip>>& It : AnchoredShips)
+	{
+		const FShipAnchorage* A = Anchorages.Find(It.Key);
+		if (A && It.Value.IsValid())
+		{
+			const double Swing = 6.0 * FMath::Sin(Now * 0.03 + double((uint32(It.Key.X) * 13u + uint32(It.Key.Y) * 7u) % 100u));
+			FloatShip(It.Value.Get(), A->Location, A->Yaw + Swing, 0.0, FVector::Dist2D(A->Location, View) < 250000.0);
+		}
+	}
+
+	// Under sail: lost astern past the edge of sight, and new ones out on open water.
+	SailingShips.RemoveAll([&](const FSailingShip& S)
+	{
+		if (S.Ship.IsValid() && FVector::Dist2D(S.Location, View) <= Range * 1.2)
+		{
+			return false;
+		}
+		if (S.Ship.IsValid())
+		{
+			S.Ship->Destroy();
+		}
+		return true;
+	});
+	// Clear water this far ahead of her, deep enough to sail.
+	auto ClearAhead = [this](const FVector& From, double Yaw, double Dist, uint8 Type)
+	{
+		const double Need = -(OceanShips::Spec(EOceanShipType(Type)).DraftM * 100.0 + 400.0);
+		const FVector Dir = FRotator(0.0, Yaw, 0.0).Vector();
+		for (double D = 5000.0; D <= Dist; D += 5000.0)
+		{
+			const FVector P = From + Dir * D;
+			if (Generator->GetHeight(P.X, P.Y) > Need)
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	if (SailingShips.Num() < MaxSailingShips && Now >= NextSailSpawn)
+	{
+		NextSailSpawn = Now + 3.0;
+		// The first few start in sight; the rest come in from out by the edge of it.
+		const bool bOpening = SailSpawns < MaxSailingShips;
+		for (int32 Try = 0; Try < 12; ++Try)
+		{
+			const double R = FMath::FRandRange(bOpening ? 0.2 : 0.75, 0.95) * Range;
+			const FVector P = FVector(View.X, View.Y, 0.0) + FRotator(0.0, FMath::FRandRange(0.0, 360.0), 0.0).Vector() * R;
+			const uint8 Type = PickShipType(FMath::FRand());
+			if (!ShipFits(P, 0.0, Type, 800.0) || !ShipFits(P, 90.0, Type, 800.0))
+			{
+				continue;
+			}
+			const double Yaw0 = FMath::FRandRange(0.0, 360.0);
+			double Yaw = -1.0;
+			for (int32 k = 0; k < 8 && Yaw < 0.0; ++k)
+			{
+				if (ClearAhead(P, Yaw0 + k * 45.0, 60000.0, Type))
+				{
+					Yaw = FMath::Fmod(Yaw0 + k * 45.0, 360.0);
+				}
+			}
+			if (Yaw < 0.0)
+			{
+				continue;
+			}
+			if (AOceanShip* Ship = W->SpawnActor<AOceanShip>(P, FRotator(0.0, Yaw, 0.0), Params))
+			{
+				Ship->SetShipType(EOceanShipType(Type));
+				FSailingShip S;
+				S.Ship = Ship;
+				S.Location = P;
+				S.Yaw = S.WantYaw = Yaw;
+				// Cruising, not racing: about half her best speed (knots to cm/s).
+				S.Speed = Ship->GetSpec().TopSpeedKnots * 51.44 * FMath::FRandRange(0.45, 0.65);
+				S.NextLook = Now;
+				S.NextWander = Now + FMath::FRandRange(30.0, 80.0);
+				SailingShips.Add(S);
+				++SailSpawns;
+			}
+			break;
+		}
+	}
+	for (FSailingShip& S : SailingShips)
+	{
+		AOceanShip* Ship = S.Ship.Get();
+		const FOceanShipSpec& Spec = Ship->GetSpec();
+		const uint8 Type = uint8(Ship->GetShipType());
+		if (Now >= S.NextLook)
+		{
+			// A look ahead for land, half a minute's sailing (and never less than 300 m): bear away from it in good time.
+			S.NextLook = Now + 1.0;
+			const double Look = FMath::Max(S.Speed * 30.0, 30000.0);
+			if (!ClearAhead(S.Location, S.WantYaw, Look, Type))
+			{
+				bool bFound = false;
+				for (int32 k = 1; k <= 9 && !bFound; ++k)
+				{
+					for (const double Side : { 1.0, -1.0 })
+					{
+						const double Y = S.Yaw + Side * k * 20.0;
+						if (ClearAhead(S.Location, Y, Look, Type))
+						{
+							S.WantYaw = Y;
+							bFound = true;
+							break;
+						}
+					}
+				}
+				if (!bFound)
+				{
+					S.WantYaw = S.Yaw + 180.0;
+				}
+			}
+			else if (Now >= S.NextWander)
+			{
+				// Now and then a new course, a little off the old one.
+				S.NextWander = Now + FMath::FRandRange(40.0, 100.0);
+				const double Y = S.Yaw + FMath::FRandRange(-40.0, 40.0);
+				if (ClearAhead(S.Location, Y, Look, Type))
+				{
+					S.WantYaw = Y;
+				}
+			}
+		}
+		const double Diff = FMath::FindDeltaAngleDegrees(S.Yaw, S.WantYaw);
+		const double Turn = Spec.TurnDegPerSec * 0.6 * DeltaSeconds;
+		S.Yaw = FMath::UnwindDegrees(S.Yaw + FMath::Clamp(Diff, -Turn, Turn));
+		S.WantYaw = S.Yaw + FMath::FindDeltaAngleDegrees(S.Yaw, S.WantYaw);
+		// Slower coming round, and leaning over a little with the wind in her sails (more in the turn).
+		const double Slow = FMath::Lerp(1.0, 0.6, FMath::Min(FMath::Abs(Diff) / 90.0, 1.0));
+		S.Location += FRotator(0.0, S.Yaw, 0.0).Vector() * (S.Speed * Slow * DeltaSeconds);
+		const double Heel = 3.0 + FMath::Clamp(Diff, -30.0, 30.0) * 0.1;
+		FloatShip(Ship, S.Location, S.Yaw, Heel, FVector::Dist2D(S.Location, View) < 250000.0);
+	}
+}
+
+// ----------------------------------------------------------------------------------------------------
+// Sand and snow kicked up underfoot
+// ----------------------------------------------------------------------------------------------------
+
+void AProceduralOceanWorld::UpdateFootKick(float DeltaSeconds)
+{
+	constexpr int32 PoolSize = 360; // grains of each kind in flight at most
+	APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	ACharacter* Char = PC ? Cast<ACharacter>(PC->GetPawn()) : nullptr;
+	const UCharacterMovementComponent* Move = Char ? Char->GetCharacterMovement() : nullptr;
+	if (!KickMesh[0])
+	{
+		UStaticMesh* Grain = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+		UMaterialInterface* Paint = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+		if (!Grain || !Paint)
+		{
+			return;
+		}
+		const FLinearColor Colors[2] = { FLinearColor(0.72f, 0.60f, 0.40f), FLinearColor(0.93f, 0.95f, 0.98f) };
+		for (int32 k = 0; k < 2; ++k)
+		{
+			UInstancedStaticMeshComponent* C = NewObject<UInstancedStaticMeshComponent>(this, NAME_None, RF_Transient);
+			C->SetStaticMesh(Grain);
+			UMaterialInstanceDynamic* M = UMaterialInstanceDynamic::Create(Paint, this);
+			M->SetVectorParameterValue(TEXT("Color"), Colors[k]);
+			C->SetMaterial(0, M);
+			C->SetMobility(EComponentMobility::Movable);
+			C->SetUsingAbsoluteLocation(true);
+			C->SetUsingAbsoluteRotation(true);
+			C->SetUsingAbsoluteScale(true);
+			C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			C->SetCanEverAffectNavigation(false);
+			C->SetCastShadow(false);
+			C->SetupAttachment(Root);
+			C->RegisterComponent();
+			TArray<FTransform> Hidden;
+			Hidden.Init(FTransform(FQuat::Identity, FVector(0.0, 0.0, -1e6), FVector::ZeroVector), PoolSize);
+			C->AddInstances(Hidden, false, true);
+			KickMesh[k] = C;
+		}
+	}
+
+	// What is underfoot, a few times a second: only the ground itself (not a ship's deck), and only out of the water.
+	if (Char && Move && Generator.IsValid())
+	{
+		const double Now = FPlatformTime::Seconds();
+		const double HalfHeight = Char->GetCapsuleComponent() ? Char->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 90.0;
+		const FVector Feet = Char->GetActorLocation() - FVector(0.0, 0.0, HalfHeight);
+		const bool bOnGround = Move->MovementMode == MOVE_Walking && Move->CurrentFloor.IsWalkableFloor() && Move->CurrentFloor.HitResult.GetActor() == this;
+		if (Now - KickSampleTime > 0.12)
+		{
+			KickSampleTime = Now;
+			KickSand = KickSnow = 0.f;
+			const double Sea = Weather ? double(Weather->GetSurfaceAt(Feet.X, Feet.Y)) : 0.0;
+			if (bOnGround && Feet.Z > Sea + 8.0)
+			{
+				const FProcWorldSample Smp = Generator->Sample(Feet.X, Feet.Y);
+				const FProcGroundCover G = Generator->GetGroundCover(Smp, Generator->GetNormal(Feet.X, Feet.Y));
+				KickSand = G.Sand;
+				KickSnow = G.Snow;
+			}
+		}
+		const FVector Vel = Char->GetVelocity();
+		const double Speed = Vel.Size2D();
+		const FVector Fwd = Speed > 1.0 ? FVector(Vel.X, Vel.Y, 0.0) / Speed : Char->GetActorForwardVector();
+		const FVector Right(-Fwd.Y, Fwd.X, 0.0);
+		auto Kick = [&](int32 Kind, const FVector& At, int32 Count, double Burst)
+		{
+			for (int32 i = 0; i < Count && KickGrains[Kind].Num() < PoolSize; ++i)
+			{
+				FKickGrain Gr;
+				Gr.P = At + FVector(FMath::FRandRange(-6.0, 6.0), FMath::FRandRange(-6.0, 6.0), 2.0);
+				const double Back = Burst > 0.0 ? 0.0 : FMath::FRandRange(40.0, 120.0) * (0.6 + Speed / 500.0);
+				const FVector Out = Burst > 0.0 ? FRotator(0.0, FMath::FRandRange(0.0, 360.0), 0.0).Vector() * FMath::FRandRange(60.0, 160.0) * Burst : FVector::ZeroVector;
+				Gr.V = -Fwd * Back + Right * FMath::FRandRange(-45.0, 45.0) + Out + FVector(0.0, 0.0, FMath::FRandRange(70.0, 190.0) * (Burst > 0.0 ? 0.8 : 1.0));
+				// (Snow is lighter and fluffier: bigger flakes that hang in the air longer.)
+				Gr.Life = Kind == 0 ? FMath::FRandRange(0.45f, 0.9f) : FMath::FRandRange(0.7f, 1.4f);
+				Gr.Size = Kind == 0 ? FMath::FRandRange(0.9f, 1.9f) : FMath::FRandRange(1.4f, 3.0f);
+				Gr.FloorZ = float(At.Z - 1.0);
+				KickGrains[Kind].Add(Gr);
+			}
+		};
+		// A step every stride: a little spray behind the foot coming off the ground, more running.
+		if (bOnGround && Speed > 60.0 && (KickSand > 0.3f || KickSnow > 0.3f))
+		{
+			KickStride += float(Speed * DeltaSeconds);
+			const float Step = float(70.0 + Speed * 0.12);
+			if (KickStride > Step)
+			{
+				KickStride = 0.f;
+				KickFoot ^= 1;
+				const FVector Foot = Feet + Right * (KickFoot ? 11.0 : -11.0) - Fwd * 8.0;
+				const int32 Count = FMath::RoundToInt32(6.0 + Speed / 45.0);
+				if (KickSand > 0.3f)
+				{
+					Kick(0, Foot, FMath::RoundToInt32(Count * KickSand), 0.0);
+				}
+				if (KickSnow > 0.3f)
+				{
+					Kick(1, Foot, FMath::RoundToInt32(Count * KickSnow), 0.0);
+				}
+			}
+		}
+		// Landing from a jump or a fall: a ring of it.
+		const bool bFalling = Move->MovementMode == MOVE_Falling;
+		if (bKickWasFalling && bOnGround)
+		{
+			if (KickSand > 0.3f)
+			{
+				Kick(0, Feet, 24, 1.0);
+			}
+			if (KickSnow > 0.3f)
+			{
+				Kick(1, Feet, 24, 1.0);
+			}
+		}
+		bKickWasFalling = bFalling;
+	}
+
+	// Flying, falling, settling and gone (sand drops quickly, snow drifts).
+	for (int32 k = 0; k < 2; ++k)
+	{
+		TArray<FKickGrain>& Grains = KickGrains[k];
+		if (Grains.Num() == 0 && KickMesh[k]->PerInstanceSMData.Num() > 0 && KickMesh[k]->PerInstanceSMData[0].Transform.GetOrigin().Z < -1e5)
+		{
+			continue; // (nothing in flight, and the pool already hidden)
+		}
+		const float Gravity = k == 0 ? 980.f : 420.f;
+		const float Drag = k == 0 ? 1.2f : 3.5f;
+		for (int32 i = Grains.Num() - 1; i >= 0; --i)
+		{
+			FKickGrain& Gr = Grains[i];
+			Gr.Age += DeltaSeconds;
+			if (Gr.Age >= Gr.Life)
+			{
+				Grains.RemoveAtSwap(i);
+				continue;
+			}
+			Gr.V *= FMath::Exp(-Drag * DeltaSeconds);
+			Gr.V.Z -= Gravity * DeltaSeconds;
+			Gr.P += Gr.V * DeltaSeconds;
+			if (Gr.P.Z < Gr.FloorZ)
+			{
+				Gr.P.Z = Gr.FloorZ;
+				Gr.V = FVector::ZeroVector;
+			}
+		}
+		TArray<FTransform> Xf;
+		Xf.Reserve(PoolSize);
+		for (const FKickGrain& Gr : Grains)
+		{
+			const float Fade = 1.f - FMath::Square(Gr.Age / Gr.Life);
+			Xf.Add(FTransform(FQuat::Identity, Gr.P, FVector(Gr.Size * 0.01f * Fade)));
+		}
+		while (Xf.Num() < PoolSize)
+		{
+			Xf.Add(FTransform(FQuat::Identity, FVector(0.0, 0.0, -1e6), FVector::ZeroVector));
+		}
+		KickMesh[k]->BatchUpdateInstancesTransforms(0, Xf, true, true, true);
 	}
 }
 

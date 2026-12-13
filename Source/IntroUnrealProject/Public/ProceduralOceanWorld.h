@@ -311,6 +311,18 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Ocean", meta = (ClampMin = "100"))
 	float WreckViewDistanceM = 1500.f;
 
+	/** Ships out on the sea round the player: at anchor off the coasts (always the same ones in the same places) and under sail. */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Ships", meta = (ClampMin = "500"))
+	float ShipViewDistanceM = 3000.f;
+
+	/** How many ships are under sail round the player at once (0: none). */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Ships", meta = (ClampMin = "0"))
+	int32 MaxSailingShips = 4;
+
+	/** The share of 2.5 km squares of coastal water with a ship at anchor in them. */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Ships", meta = (ClampMin = "0", ClampMax = "1"))
+	float AnchoredShipChance = 0.4f;
+
 	/** Glowing plants that light up the inside of the caves. */
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Caves")
 	TObjectPtr<UStaticMesh> CaveGlowPlant;
@@ -526,6 +538,66 @@ protected:
 private:
 	/** Ships put out on the water by /ships, to look at (they are not in the game yet). */
 	TArray<TWeakObjectPtr<class AOceanShip>> ShowShips;
+
+	// --- ships at sea (not saved: they come and go round the player) ---
+	/** Where a ship lies at anchor (worked out once per 2.5 km square). */
+	struct FShipAnchorage
+	{
+		bool bShip = false;
+		FVector Location = FVector::ZeroVector;
+		float Yaw = 0.f;
+		uint8 Type = 0;
+	};
+	struct FSailingShip
+	{
+		TWeakObjectPtr<class AOceanShip> Ship;
+		FVector Location = FVector::ZeroVector;
+		double Yaw = 0.0;       // heading (degrees)
+		double WantYaw = 0.0;   // the heading she is coming round to
+		double Speed = 0.0;     // cm/s
+		double NextLook = 0.0;  // when she next looks ahead for land (game seconds)
+		double NextWander = 0.0;
+	};
+	void UpdateShips(const FVector& View, float DeltaSeconds);
+	const FShipAnchorage& GetAnchorage(const FIntPoint& Cell);
+	/** Deep enough all along her hull for this kind of ship to lie (or sail) here, heading this way. */
+	bool ShipFits(const FVector& At, double Yaw, uint8 Type, double ExtraDepthCm) const;
+	/** Puts her here, riding the waves under her (when bWaves), leaning over by Heel degrees. */
+	void FloatShip(class AOceanShip* Ship, const FVector& At, double Yaw, double Heel, bool bWaves) const;
+	void DestroySeaShips();
+	/** The ship whose side the player is in the water by (or, bAnyDistance, the nearest one), or null. */
+	class AOceanShip* FindShipToBoard(const FVector& Feet, bool bAnyDistance) const;
+	/** Puts the player on her deck; false if there was no clear spot. */
+	bool BoardShip(class AOceanShip* Ship);
+	/** In the water by a ship: a hint, and E climbs aboard. True if E was used for that. */
+	bool UpdateBoarding(APlayerController* PC);
+
+	// --- sand and snow kicked up underfoot ---
+	/** Grains of sand or snow flicked up behind the player's feet as they walk (and a spray when they land). */
+	void UpdateFootKick(float DeltaSeconds);
+	struct FKickGrain
+	{
+		FVector P = FVector::ZeroVector;
+		FVector V = FVector::ZeroVector;
+		float Age = 0.f, Life = 1.f, Size = 1.f;
+		float FloorZ = 0.f;
+	};
+	TArray<FKickGrain> KickGrains[2]; // sand, snow
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> KickMesh[2];
+	double KickSampleTime = 0.0;
+	float KickSand = 0.f, KickSnow = 0.f;
+	float KickStride = 0.f;
+	int32 KickFoot = 0;
+	bool bKickWasFalling = false;
+	TMap<FIntPoint, FShipAnchorage> Anchorages;
+	TMap<FIntPoint, TWeakObjectPtr<class AOceanShip>> AnchoredShips;
+	TArray<FSailingShip> SailingShips;
+	FVector LastShipView = FVector(1e30);
+	double NextSailSpawn = 0.0;
+	bool bShipsStarted = false;
+	int32 SailSpawns = 0;
+	uint32 ShipSeed = 0;
 
 	// --- shared ---
 	void EnsureGenerator();

@@ -167,6 +167,7 @@ struct FProcWorldSample
 	float Quicksand = 0.f;  // 0..1, inside a quicksand pit
 	float Alpine = 0.f;     // 0..1, above the tree line on a mountain
 	float IslandCore = 0.f; // 0..1, the grassy middle of a desert island
+	float Ice = 0.f;        // 0..1, polar sea ice (over the sea, a little above the waves)
 	float HillCountry = 0.f; // 0..1, among rolling hills
 	EProcBiome Biome = EProcBiome::Ocean;
 
@@ -246,8 +247,8 @@ public:
 	// --- Latitude and longitude (X is north, Y is east) ---
 
 	/**
-	 * Degrees north of the equator at a world X (cm), negative to the south. The origin is at 45 degrees north in every
-	 * world. A planet runs from the south pole (-90) to the north pole (90) over its width; an endless world is laid out
+	 * Degrees north of the equator at a world X (cm), negative to the south. The origin (the start) is 35 to 55 degrees
+	 * north, by the seed. A planet runs from the south pole (-90) to the north pole (90) over its width; an endless world is laid out
 	 * like an Earth-sized planet but goes on past the poles (the latitude stops at 90 there).
 	 */
 	double GetLatitudeDeg(double Xcm) const;
@@ -292,6 +293,14 @@ public:
 	float GetPlanetLandFraction() const { return PlanetLandFraction; }
 	/** The nearest continent's shore (m), just inland of the coast, heading for it from a point; false if there are none. */
 	bool FindContinentShoreM(double FromXm, double FromYm, double& OutXm, double& OutYm) const;
+	/** Latitude (degrees) of the start, the world's origin: 35 to 55 north, by the seed. */
+	double GetStartLatitudeDeg() const { return StartLatDeg; }
+	/** 0..1: how well palms grow at a latitude (only in the tropics, fading out by 30 degrees). */
+	float PalmClimate(double Xcm) const;
+	/** Height (m) of the polar sea ice at a point, or a negative number where the sea is open. */
+	double SeaIceM(double Xm, double Ym) const;
+	/** 0..1: how much a point is in the polar snows (all the land past about 65 degrees, even down at the shore). */
+	double PolarSnow(double Xm, double Ym) const;
 
 	const FProcNoise& GetNoise() const { return Noise; }
 
@@ -373,20 +382,16 @@ private:
 	/** Islands, peaks and caves are worked out past the region square too (an endless world or a planet). */
 	bool IsOpen() const { return Settings.bEndless || bPlanet; }
 
-	/** One lobe of a continent: an ellipse (radius along its axis, squashed by Aspect across it) at an angle. */
-	struct FProcContinentLobe
-	{
-		FVector2D Center = FVector2D::ZeroVector;
-		double Radius = 0.0;
-		double Aspect = 1.0;
-		double Cos = 1.0;
-		double Sin = 0.0;
-	};
-	/** Lays out a planet's continents (once, in Initialize, after the coast is calibrated). */
-	void MakeContinents();
-	/** How far (m) inside the coast of the nearest continent a point is: negative at sea, very negative far from any. */
-	double ContinentInsideM(double Xm, double Ym) const;
-	TArray<FProcContinentLobe> ContinentLobes;
+	/**
+	 * A planet of 1,000 km or more has the Earth's continents (EarthMap.h), laid out on it latitude for latitude: picks
+	 * where on them the player starts (at sea a little off a real coast, 35 to 55 degrees north, by the seed).
+	 */
+	void ChooseEarthStart();
+	/** How far (m) inside the coast of a continent a point is: negative at sea. bFade keeps the start's island clear. */
+	double ContinentInsideM(double Xm, double Ym, bool bFade = true) const;
+	/** Metres per degree of latitude (and of longitude: the planet's map is twice as wide as it is tall). */
+	double MetresPerDeg() const { return LatitudeHalfM / 90.0; }
+	bool bEarthContinents = false;
 	int32 NumContinents = 0;
 	/** Off while the coast is calibrated on the islands alone. */
 	bool bContinentsReady = false;
@@ -402,6 +407,15 @@ private:
 	bool bPlanet = false;
 	double PlanetHalfM = 6371000.0;
 	double PlanetCenterXm = -3185500.0;
+	/** Half its width east and west (m), and the Y of its middle (the start need not be in the middle). */
+	double PlanetHalfYM = 6371000.0;
+	double PlanetCenterYm = 0.0;
+	/** Where the player starts, the world's origin (degrees), and the longitude of the planet's west edge. */
+	double StartLatDeg = 45.0;
+	double StartLonDeg = 0.0;
+	double WestEdgeLonDeg = -180.0;
+	/** Half the width (m) the longitudes are laid out over (all 360 degrees span twice this). */
+	double LongitudeHalfM = 6371000.0;
 	/** Half the width (m) of the planet the latitudes are laid out on (a planet's own, or an Earth for an endless world). */
 	double LatitudeHalfM = 6371000.0;
 	float Threshold = 0.f;

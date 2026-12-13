@@ -8,8 +8,9 @@
    They leave the coat's cloth skirt alone, and everything in reach of it (Unreal can't morph the simulated cloth).
 3. The head's own shape (head_shape): a shorter chin, a jaw with corners, a chin and cheekbones (it was an egg).
    --only head reshapes it (from the positions kept the first time, so it can rerun) and makes the shape keys again.
+4. The skin where the beard was, brought up to the cheeks' brightness (even_beard_skin; --only skin does just this).
 
-blender --background --factory-startup --python stage5_looks.py [-- --only face|head|shapes]
+blender --background --factory-startup --python stage5_looks.py [-- --only face|head|shapes|skin]
 """
 import math
 import os
@@ -1229,11 +1230,98 @@ def make_shapes():
             log("SHAPES %-22s %6d verts  " % (o.name, n) + "  ".join("%s %.1fcm" % (m, v * 100) for m, v in big.items()))
 
 
+# =====================================================================================================================
+# 4. The skin where the beard was (user, 2026-12-13: a woman looked like "a man with stubble")
+# =====================================================================================================================
+# fix_textures fills the skin under the beard from bare skin at least 2 cm clear of it: the neck, the nose and the
+# forehead, all darker than the cheeks next to the beard. Round the mouth, on the chin and along the jaw it came out
+# about half as bright as the cheeks: a shadow where the beard was, which reads as stubble on a clean face. This brings
+# what was filled (whatever differs from stage 3's texture) up to the bare skin round it, cheeks above and neck below,
+# keeping its own detail. It works on the textures and the head as they are now, so it can run again.
+EVEN_TOP_Z = 1.735  # bare skin above this (eye sockets, forehead under the hat) is too dark to set the level
+
+
+def even_beard_skin():
+    pos, oid = bake_positions()
+    anything = oid > 0
+    oid[oid == OTHER_ID] = 0
+
+    def load(path):
+        img = bpy.data.images.load(path, check_existing=False)
+        img.colorspace_settings.name = "Non-Color"
+        w, h = img.size
+        px = np.empty(w * h * 4, np.float32)
+        img.pixels.foreach_get(px)
+        bpy.data.images.remove(img)
+        return px.reshape(h, w, 4)
+
+    bc = load(os.path.join(TEX, "T_Pirate_Body_BaseColor.png"))
+    old = load(os.path.join(pc.WORK, "T_Pirate_Body_BaseColor_stage3.png"))
+    mk = load(os.path.join(TEX, "T_Pirate_Body_Mask.png"))
+    cls = np.floor(np.clip(mk[..., 2], 0.0, 1.0) * 16.0).astype(np.int32)
+    lin = np.where(bc[..., :3] <= 0.04045, bc[..., :3] / 12.92, ((bc[..., :3] + 0.055) / 1.055) ** 2.4)
+    lum = lin @ np.array([0.2126, 0.7152, 0.0722])
+    lo = np.array([-0.13, -0.18, 1.42])
+    hi = lo + np.array([0.26, 0.32, 0.42])
+    head = (oid > 0) & (oid != 3) & np.all((pos > lo) & (pos < hi), -1)
+    skin = head & ((cls == pc.CLS_SKIN) | (cls == CLS_LIPS))
+    def grow(m, n):
+        for _ in range(n):
+            g = m.copy()
+            g[1:] |= m[:-1]
+            g[:-1] |= m[1:]
+            g[:, 1:] |= m[:, :-1]
+            g[:, :-1] |= m[:, 1:]
+            m = g
+        return m
+
+    changed = skin & np.any(np.abs(bc[..., :3] - old[..., :3]) > 3.5 / 255.0, -1)
+    # (closed, so the thin lines where the fill happened to match the old colour aren't left out, and a little wider:
+    # skin that is already as bright as round it is left as it is)
+    filled = skin & grow(~grow(~grow(changed, 6), 6), 2)
+    near = grow(filled, 4)  # (the bare skin a few texels clear of it sets the level)
+    plain = skin & (cls != CLS_LIPS)
+    src = plain & ~near & (pos[..., 2] < EVEN_TOP_Z)
+    log("EVEN filled %d texels; %d bare ones set the level" % (filled.sum(), src.sum()))
+    # The level the bare skin round it would carry in, against the level it has (both smooth, a few mm across).
+    want = fill3d(pos[src], lum[src][:, None], pos[filled], lo, voxel=0.003)[:, 0]
+    have = fill3d(pos[plain], lum[plain][:, None], pos[filled], lo, voxel=0.003)[:, 0]
+    gain = np.clip(want / np.maximum(have, 1e-4), 1.0, 3.0)
+    log("EVEN brightness %.3f -> %.3f (median), gain %s (10/50/90%%)" % (
+        float(np.median(lum[filled])), float(np.median(lum[filled] * gain)), np.round(np.percentile(gain, [10, 50, 90]), 2)))
+    lin[filled] = np.minimum(lin[filled] * gain[:, None], 1.0)
+
+    # Freshen the gutters round them (what mip maps blend in), as fix_textures does.
+    gutter = grow(filled, 6) & ~anything
+    known = anything.copy()
+    for _ in range(4):
+        acc = np.zeros(lin.shape, np.float32)
+        cnt = np.zeros(lin.shape[:2], np.float32)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            acc += np.roll(np.roll(lin * known[..., None], dy, 0), dx, 1)
+            cnt += np.roll(np.roll(known.astype(np.float32), dy, 0), dx, 1)
+        upd = gutter & ~known & (cnt > 0)
+        lin[upd] = acc[upd] / cnt[upd][:, None]
+        known |= upd
+
+    srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.maximum(lin, 0), 1 / 2.4) - 0.055)
+    bc[..., :3] = srgb
+    bc[..., 3] = 1.0
+    write_png("T_Pirate_Body_BaseColor", np.clip(np.round(bc * 255.0), 0, 255).astype(np.uint8))
+    log("EVEN saved T_Pirate_Body_BaseColor")
+    for img in bpy.data.images:
+        if img.filepath and os.path.basename(bpy.path.abspath(img.filepath)) == "T_Pirate_Body_BaseColor.png":
+            img.reload()
+
+
 if ONLY in ("", "head"):
     shape_head()
 
 if ONLY in ("", "head", "shapes"):
     make_shapes()
+
+if ONLY in ("", "face", "skin"):
+    even_beard_skin()
 
 if ONLY in ("", "face", "head", "shapes"):
     pc.set_active(bpy.data.objects["PirateRig"])

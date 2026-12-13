@@ -114,6 +114,7 @@ FProcForest::FProcForest(const TArray<FProcFoliageType>& Foliage, float InDensit
 		R.TypeIndex = i;
 		R.Kind = Kind;
 		R.Density = T.DensityPer100m2;
+		R.bPalm = T.Name.Contains(TEXT("palm"));
 		R.bBiomes = T.Biomes.Max() > 0.f;
 		for (int32 b = 0; b < ProcBiomeCount; ++b)
 		{
@@ -296,6 +297,8 @@ int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, FSite& Site) const
 	const FProcGroundCover G = Gen.GetGroundCover(Smp, Nrm);
 	const FProcNoise& Noise = Gen.GetNoise();
 
+	// Palms only near the equator.
+	const float Palms = Gen.PalmClimate(Site.X);
 	// How much each row's trees want this spot (the tree table's rules, as BuildFoliageCell has them).
 	TArray<float, TInlineAllocator<16>> W;
 	W.SetNumZeroed(Rows.Num());
@@ -305,6 +308,10 @@ int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, FSite& Site) const
 		const FRow& R = Rows[r];
 		const float Fuzz = (Rh - 0.5f) * 0.1f * FMath::Max(R.MaxH - R.MinH, 1.f);
 		if (Hm < R.MinH || Hm > R.MaxH + FMath::Min(Fuzz, 0.f) || Nrm.Z < R.MaxSlopeCos || (R.bAvoidQuicksand && Smp.Quicksand > 0.02f))
+		{
+			continue;
+		}
+		if (R.bPalm && Rh >= Palms)
 		{
 			continue;
 		}

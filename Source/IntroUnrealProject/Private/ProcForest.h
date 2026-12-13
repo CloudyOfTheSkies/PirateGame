@@ -88,6 +88,7 @@ private:
 	{
 		int32 TypeIndex = INDEX_NONE;
 		ProcForest::EKind Kind = ProcForest::EKind::None;
+		bool bPalm = false; // only in the tropics (FProcWorldGenerator::PalmClimate)
 		float Density = 0.f; // per 100 m2
 		float Biome[ProcBiomeCount] = {};
 		bool bBiomes = false;

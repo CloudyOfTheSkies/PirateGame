@@ -151,6 +151,10 @@ namespace OceanWorldCmd
 			FPlatformTime::Seconds() - T0, Gen.GetMeasuredLandFraction(), Gen.GetDesertIslands().Num(), Gen.GetLonePeaks().Num(), Gen.GetContinentCount(), Gen.GetPlanetLandFraction());
 
 		{
+			FVector2D Wmin, Wmax;
+			Gen.GetWorldBoundsCm(Wmin, Wmax);
+			UE_LOG(LogOceanWorld, Display, TEXT("Start at %s; the world runs %.0f to %.0f km north, %.0f to %.0f km east"), *Gen.FormatLatLong(0.0, 0.0),
+				Wmin.X / 100000.0, Wmax.X / 100000.0, Wmin.Y / 100000.0, Wmax.Y / 100000.0);
 			double Sx = 0.0, Sy = 0.0;
 			if (Gen.FindContinentShoreM(0.0, 0.0, Sx, Sy))
 			{
@@ -198,6 +202,46 @@ namespace OceanWorldCmd
 				}
 				UE_LOG(LogOceanWorld, Display, TEXT("Profile: %s"), *Line);
 			}
+		}
+		// -PreviewChart: the whole planet as the big map draws it (quick: no full samples), 2:1 like the planet.
+		if (FParse::Param(*Params, TEXT("PreviewChart")))
+		{
+			FVector2D Wmin, Wmax;
+			if (!Gen.GetWorldBoundsCm(Wmin, Wmax))
+			{
+				Wmin = FVector2D(-Half, -Half);
+				Wmax = FVector2D(Half, Half);
+			}
+			const int32 CW = 1600, CH = FMath::Max(1, FMath::RoundToInt32(CW * (Wmax.X - Wmin.X) / (Wmax.Y - Wmin.Y)));
+			TArray<FColor> Chart;
+			Chart.SetNumUninitialized(CW * CH);
+			ParallelFor(CH, [&](int32 Y)
+			{
+				for (int32 X = 0; X < CW; ++X)
+				{
+					const double Wx = Wmax.X - (Y + 0.5) * (Wmax.X - Wmin.X) / CH;
+					const double Wy = Wmin.Y + (X + 0.5) * (Wmax.Y - Wmin.Y) / CW;
+					const float Hm = Gen.MapHeightM(Wx, Wy);
+					FLinearColor C = Hm < 0.f ? FMath::Lerp(FLinearColor(0.10f, 0.30f, 0.55f), FLinearColor(0.02f, 0.07f, 0.22f), FMath::Min(-Hm / 1500.f, 1.f))
+						: FMath::Lerp(FLinearColor(0.35f, 0.55f, 0.22f), FLinearColor(0.50f, 0.42f, 0.32f), FMath::Min(Hm / 1500.f, 1.f));
+					if (Hm >= 0.f)
+					{
+						C = FMath::Lerp(C, FLinearColor(0.95f, 0.96f, 0.98f), float(Gen.PolarSnow(Wx * 0.01, Wy * 0.01)) * 0.9f);
+					}
+					else if (Gen.SeaIceM(Wx * 0.01, Wy * 0.01) > 0.0)
+					{
+						C = FLinearColor(0.80f, 0.88f, 0.94f);
+					}
+					if (FMath::Abs(Gen.GetLatitudeDeg(Wx)) < 0.08 || (Wx * Wx + Wy * Wy) < FMath::Square(60000.0 * 100.0))
+					{
+						C = FLinearColor(0.9f, 0.1f, 0.1f); // the equator, and the start
+					}
+					Chart[Y * CW + X] = C.ToFColor(true);
+				}
+			});
+			FImageUtils::SaveImageByExtension(*OutFile, FImageView(Chart.GetData(), CW, CH));
+			UE_LOG(LogOceanWorld, Display, TEXT("Chart %dx%d written to %s"), CW, CH, *OutFile);
+			return;
 		}
 		const bool bWhole = Size >= 2.0 * Half * 0.999;
 		const bool bShadeOnly = FParse::Param(*Params, TEXT("PreviewShade"));

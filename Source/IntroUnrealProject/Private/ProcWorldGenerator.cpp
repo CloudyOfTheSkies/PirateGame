@@ -1,4 +1,5 @@
 #include "ProcWorldGenerator.h"
+#include "EarthMap.h"
 #include "Misc/ScopeRWLock.h"
 
 #include "Async/ParallelFor.h"
@@ -128,10 +129,26 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 	HalfSizeM = FMath::Min(double(Settings.WorldSizeKm), double(FProcWorldSettings::RegionSizeKm)) * 500.0;
 	bPlanet = !Settings.bEndless && Settings.WorldSizeKm > FProcWorldSettings::RegionSizeKm + 0.5f;
 	PlanetHalfM = bPlanet ? double(Settings.WorldSizeKm) * 500.0 : HalfSizeM;
-	// The origin (where the player starts) is in the middle of the northern hemisphere: the planet's middle, on the
-	// equator, is a quarter of its width south of it.
-	PlanetCenterXm = bPlanet ? -PlanetHalfM * 0.5 : 0.0;
+	// The origin (where the player starts) is 35 to 55 degrees north, by the seed: the planet's middle, on the equator,
+	// is that far south of it. A planet of 1,000 km and more is the Earth (its continents): twice as wide as it is tall,
+	// so a degree of longitude is as long as one of latitude, its west and east edges out in the Pacific (along the
+	// Alaska-Yukon border, 141 W), and the start a little off a real coast (ChooseEarthStart).
+	{
+		FProcRandom R(FProcNoise::Hash(uint32(Settings.Seed), 0x57A7u));
+		StartLatDeg = 35.0 + 20.0 * R.Unit();
+	}
+	StartLonDeg = 0.0;
+	WestEdgeLonDeg = -180.0;
+	bEarthContinents = bPlanet && Settings.WorldSizeKm >= 1000.f;
 	LatitudeHalfM = bPlanet ? PlanetHalfM : double(FProcWorldSettings::DefaultWorldSizeKm) * 500.0;
+	PlanetHalfYM = bEarthContinents ? PlanetHalfM * 2.0 : PlanetHalfM;
+	LongitudeHalfM = bPlanet ? PlanetHalfYM : LatitudeHalfM;
+	if (bEarthContinents)
+	{
+		ChooseEarthStart();
+	}
+	PlanetCenterXm = bPlanet ? -StartLatDeg / 90.0 * PlanetHalfM : 0.0;
+	PlanetCenterYm = bEarthContinents ? (WestEdgeLonDeg + 180.0 - StartLonDeg) * MetresPerDeg() : 0.0;
 	{
 		FProcRandom R(FProcNoise::Hash(uint32(Settings.Seed), 0x3141u));
 		WindAngle = R.Range(0.f, 2.f * PI);
@@ -178,8 +195,8 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 
 	// A planet's continents, now the sea level they rise out of is known (they stay out of the region square, so the
 	// calibration above is the islands' alone).
-	MakeContinents();
-	bContinentsReady = NumContinents > 0;
+	NumContinents = bEarthContinents ? 7 : 0;
+	bContinentsReady = bEarthContinents;
 
 	// The range field's usual gradient on land (see ClimateRaw).
 	{
@@ -277,14 +294,15 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 	if (bPlanet)
 	{
 		constexpr int32 PG = 256;
+		const int32 PGY = bEarthContinents ? PG * 2 : PG;
 		TArray<uint8> IsLand;
-		IsLand.SetNumZeroed(PG * PG);
+		IsLand.SetNumZeroed(PG * PGY);
 		const double PStep = PlanetHalfM * 2.0 / PG;
-		ParallelFor(PG, [&](int32 Y)
+		ParallelFor(PGY, [&](int32 Y)
 		{
 			for (int32 X = 0; X < PG; ++X)
 			{
-				IsLand[Y * PG + X] = RawLandness(PlanetCenterXm - PlanetHalfM + (X + 0.5) * PStep, -PlanetHalfM + (Y + 0.5) * PStep) > Threshold ? 1 : 0;
+				IsLand[Y * PG + X] = RawLandness(PlanetCenterXm - PlanetHalfM + (X + 0.5) * PStep, PlanetCenterYm - PlanetHalfYM + (Y + 0.5) * PStep) > Threshold ? 1 : 0;
 			}
 		});
 		int32 Count = 0;
@@ -292,97 +310,89 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 		{
 			Count += V;
 		}
-		PlanetLandFraction = float(Count) / float(PG * PG);
+		PlanetLandFraction = float(Count) / float(PG * PGY);
 	}
 	bInitialized = true;
 }
 
-void FProcWorldGenerator::MakeContinents()
+void FProcWorldGenerator::ChooseEarthStart()
 {
-	ContinentLobes.Reset();
-	NumContinents = 0;
-	if (!bPlanet || Settings.WorldSizeKm < 1000.f)
-	{
-		return;
-	}
-	// Sized for an Earth (12,742 km), and scaled down with a smaller planet.
+	using namespace ProcWorldGen;
+	// Somewhere at sea 15 to 60 km off a real coast, between 35 and 55 degrees north, out of the Black Sea and the
+	// Caspian and away from the planet's edges (the seed picks; the first spot that fits).
 	const double Scale = PlanetHalfM / 6371000.0;
-	const double Fade = FMath::Clamp(Scale * 4.0, 0.3, 1.0);
-	const int32 Want = Settings.WorldSizeKm >= 5000.f ? 7 : 4;
-	FProcRandom R(FProcNoise::Hash(uint32(Settings.Seed), 0xC0471u));
-	TArray<FVector3d> Placed; // centre X, Y and radius
-	for (int32 Try = 0; Try < 400 && Placed.Num() < Want; ++Try)
+	const double Lat0 = StartLatDeg;
+	FProcRandom R(FProcNoise::Hash(uint32(Settings.Seed), 0xEA27u));
+	WestEdgeLonDeg = -141.0;
+	for (int32 Try = 0; Try < 20000; ++Try)
 	{
-		const double Radius = (900000.0 + 1100000.0 * R.Unit()) * Scale;
-		FVector2D C;
-		if (Placed.Num() == 0)
-		{
-			// The first lies a few hundred km off the start, so there is a continent's coast within sailing distance.
-			const double A = R.Unit() * 2.0 * PI;
-			C = FVector2D(FMath::Cos(A), FMath::Sin(A)) * (Radius + 260000.0 * Fade);
-		}
-		else
-		{
-			C = FVector2D(PlanetCenterXm + (R.Unit() * 2.0 - 1.0) * PlanetHalfM * 0.75, (R.Unit() * 2.0 - 1.0) * PlanetHalfM * 0.75);
-			if (C.Size() < Radius + 500000.0 * Fade)
-			{
-				continue;
-			}
-		}
-		// Clear of the polar seas and the planet's rim, and apart from the others (some may touch).
-		if (FMath::Abs(C.X - PlanetCenterXm) + Radius > PlanetHalfM * 0.88 || FMath::Abs(C.Y) + Radius > PlanetHalfM * 0.88)
+		const double Lat = Try < 6000 ? FMath::Clamp(Lat0 + (R.Unit() - 0.5) * 4.0, 35.0, 55.0) : 35.0 + 20.0 * R.Unit();
+		const double Lon = -180.0 + 360.0 * R.Unit();
+		const double EdgeGap = FMath::Abs(FMath::Fmod(Lon - WestEdgeLonDeg + 540.0, 360.0) - 180.0);
+		if (EdgeGap > 170.0 || EarthMap::IsInlandSea(Lat, Lon))
 		{
 			continue;
 		}
-		bool bApart = true;
-		for (const FVector3d& Q : Placed)
-		{
-			bApart = bApart && FVector2D::Distance(C, FVector2D(Q.X, Q.Y)) > (Radius + Q.Z) * 0.95;
-		}
-		if (!bApart)
+		const double Inside = EarthMap::InsideDeg(Lat, Lon) * MetresPerDeg();
+		if (Inside > -15000.0 * Scale || Inside < -60000.0 * Scale)
 		{
 			continue;
 		}
-		Placed.Add(FVector3d(C.X, C.Y, Radius));
-		// The main body and two or three lobes round it, long or round, at all angles, so no two look alike.
-		const int32 Lobes = R.RangeInt(3, 4);
-		for (int32 k = 0; k < Lobes; ++k)
+		// The same with the coast's own wiggles (ContinentInsideM, from the origin there).
+		StartLatDeg = Lat;
+		StartLonDeg = Lon;
+		const double Here = ContinentInsideM(0.0, 0.0, false);
+		if (Here < -12000.0 * Scale && Here > -70000.0 * Scale)
 		{
-			FProcContinentLobe Lb;
-			const double A = R.Unit() * 2.0 * PI;
-			Lb.Center = C + FVector2D(FMath::Cos(A), FMath::Sin(A)) * (k == 0 ? 0.0 : Radius * R.Range(0.55f, 0.95f));
-			Lb.Radius = k == 0 ? Radius : Radius * R.Range(0.4f, 0.7f);
-			Lb.Aspect = R.Range(1.f, 2.1f);
-			const double Angle = R.Unit() * PI;
-			Lb.Cos = FMath::Cos(Angle);
-			Lb.Sin = FMath::Sin(Angle);
-			ContinentLobes.Add(Lb);
+			return;
 		}
 	}
-	NumContinents = Placed.Num();
+	// (Never happens with the real map: somewhere in the Bay of Biscay.)
+	StartLatDeg = 45.3;
+	StartLonDeg = -2.5;
 }
 
 bool FProcWorldGenerator::FindContinentShoreM(double FromXm, double FromYm, double& OutXm, double& OutYm) const
 {
-	if (ContinentLobes.Num() == 0)
+	if (!bEarthContinents)
 	{
 		return false;
 	}
-	// Head for the lobe whose edge is nearest, and stop at the first dry land a couple of km inside its coast.
-	const FVector2D From(FromXm, FromYm);
-	const FProcContinentLobe* Best = nullptr;
-	for (const FProcContinentLobe& Lb : ContinentLobes)
+	// The nearest point a little inside a real coast on the planet (a quarter-degree search of the map), then out from
+	// there along the way from the start point until there is dry land a couple of km in.
+	const double MPD = MetresPerDeg();
+	FVector2D Best(0.0, 0.0);
+	double BestD = -1.0;
+	for (double Lat = -89.875; Lat < 90.0; Lat += 0.25)
 	{
-		if (!Best || FVector2D::Distance(From, Lb.Center) - Lb.Radius < FVector2D::Distance(From, Best->Center) - Best->Radius)
+		const double Xm = (Lat - StartLatDeg) * MPD;
+		for (double Lon = WestEdgeLonDeg + 0.125; Lon < WestEdgeLonDeg + 360.0; Lon += 0.25)
 		{
-			Best = &Lb;
+			const double Ym = (Lon - StartLonDeg) * MPD;
+			const double Ymw = Ym + (Ym < PlanetCenterYm - PlanetHalfYM ? 360.0 * MPD : (Ym > PlanetCenterYm + PlanetHalfYM ? -360.0 * MPD : 0.0));
+			const double D = FMath::Square(Xm - FromXm) + FMath::Square(Ymw - FromYm);
+			if (BestD >= 0.0 && D >= BestD)
+			{
+				continue;
+			}
+			const double In = EarthMap::InsideDeg(Lat, Lon);
+			if (In > 0.08 && In < 0.6 && PlanetEdgeDistance(Xm, Ymw) < 0.95)
+			{
+				Best = FVector2D(Xm, Ymw);
+				BestD = D;
+			}
 		}
 	}
-	const FVector2D Dir = (Best->Center - From).GetSafeNormal();
-	const double Far = FVector2D::Distance(From, Best->Center);
-	for (double R = 0.0; R < Far; R += 2000.0)
+	if (BestD < 0.0)
 	{
-		const FVector2D P = From + Dir * R;
+		return false;
+	}
+	const FVector2D From(FromXm, FromYm);
+	const FVector2D Dir = (Best - From).GetSafeNormal();
+	const double Far = FVector2D::Distance(From, Best);
+	for (double Rr = FMath::Max(Far - 150000.0, 0.0); Rr < Far + 150000.0; Rr += 2000.0)
+	{
+		const FVector2D P = From + Dir * Rr;
 		if (ContinentInsideM(P.X, P.Y) > 2000.0 && RawLandness(P.X, P.Y) > Threshold + 0.05f * LandScale)
 		{
 			OutXm = P.X;
@@ -390,53 +400,84 @@ bool FProcWorldGenerator::FindContinentShoreM(double FromXm, double FromYm, doub
 			return true;
 		}
 	}
-	return false;
+	OutXm = Best.X;
+	OutYm = Best.Y;
+	return true;
 }
 
-double FProcWorldGenerator::ContinentInsideM(double Xm, double Ym) const
+double FProcWorldGenerator::ContinentInsideM(double Xm, double Ym, bool bFade) const
 {
 	using namespace ProcWorldGen;
-	if (ContinentLobes.Num() == 0)
+	if (!bEarthContinents)
 	{
 		return -1e9;
 	}
 	const double Scale = PlanetHalfM / 6371000.0;
-	// Far from every continent (more than the warp can bring one): open ocean, without working out the warp.
-	const double Reach = 950000.0 * Scale;
-	bool bNear = false;
-	for (const FProcContinentLobe& Lb : ContinentLobes)
+	// The map's coasts, made more ragged: bays, headlands and coves, warped at three scales.
+	const double F1 = 1.0 / (420000.0 * Scale), F2 = 1.0 / (110000.0 * Scale), F3 = 1.0 / (28000.0 * Scale);
+	const double Wx = Xm + Scale * (55000.0 * Noise.Fbm2(Xm * F1 + 3.1, Ym * F1 - 7.7, 3) + 16000.0 * Noise.Fbm2(Xm * F2 - 12.4, Ym * F2 + 4.6, 3)
+		+ 5000.0 * Noise.Fbm2(Xm * F3 + 9.9, Ym * F3 + 1.7, 2));
+	const double Wy = Ym + Scale * (55000.0 * Noise.Fbm2(Xm * F1 - 15.2, Ym * F1 + 2.9, 3) + 16000.0 * Noise.Fbm2(Xm * F2 + 6.8, Ym * F2 - 9.3, 3)
+		+ 5000.0 * Noise.Fbm2(Xm * F3 - 4.4, Ym * F3 - 13.6, 2));
+	const double MPD = MetresPerDeg();
+	double Dm = EarthMap::InsideDeg(FMath::Clamp(StartLatDeg + Wx / MPD, -90.0, 90.0), StartLonDeg + Wy / MPD) * MPD;
+	// The start's own island stays an island (the coast is never closer than a dozen km to it).
+	if (bFade)
 	{
-		if (FVector2D::Distance(FVector2D(Xm, Ym), Lb.Center) < Lb.Radius + Reach)
-		{
-			bNear = true;
-			break;
-		}
+		Dm -= (1.0 - SmoothStep(6000.0, 12000.0, FMath::Sqrt(Xm * Xm + Ym * Ym))) * 60000.0;
 	}
-	if (!bNear)
-	{
-		return -1e9;
-	}
-	// Warped at three scales: great bays and peninsulas, gulfs, and headlands.
-	const double F1 = 1.0 / (2600000.0 * Scale), F2 = 1.0 / (700000.0 * Scale), F3 = 1.0 / (180000.0 * Scale);
-	const double Wx = Xm + Scale * (600000.0 * Noise.Fbm2(Xm * F1 + 3.1, Ym * F1 - 7.7, 3) + 170000.0 * Noise.Fbm2(Xm * F2 - 12.4, Ym * F2 + 4.6, 3)
-		+ 45000.0 * Noise.Fbm2(Xm * F3 + 9.9, Ym * F3 + 1.7, 2));
-	const double Wy = Ym + Scale * (600000.0 * Noise.Fbm2(Xm * F1 - 15.2, Ym * F1 + 2.9, 3) + 170000.0 * Noise.Fbm2(Xm * F2 + 6.8, Ym * F2 - 9.3, 3)
-		+ 45000.0 * Noise.Fbm2(Xm * F3 - 4.4, Ym * F3 - 13.6, 2));
-	// The lobes blend smoothly into one land mass (no creases where they meet).
-	const double Kd = 120000.0 * Scale;
-	double Sum = 0.0;
-	for (const FProcContinentLobe& Lb : ContinentLobes)
-	{
-		const double Px = Wx - Lb.Center.X, Py = Wy - Lb.Center.Y;
-		const double U = Px * Lb.Cos + Py * Lb.Sin;
-		const double V = (-Px * Lb.Sin + Py * Lb.Cos) * Lb.Aspect;
-		Sum += FMath::Exp(FMath::Clamp((Lb.Radius - FMath::Sqrt(U * U + V * V)) / Kd, -40.0, 40.0));
-	}
-	double Dm = Sum > 0.0 ? FMath::Loge(Sum) * Kd : -1e9;
-	// Never close to the start: its island and the seas round it stay as they were.
-	const double Fade = FMath::Clamp(Scale * 4.0, 0.3, 1.0);
-	Dm -= (1.0 - SmoothStep(90000.0 * Fade, 220000.0 * Fade, FMath::Sqrt(Xm * Xm + Ym * Ym))) * 600000.0;
 	return Dm;
+}
+
+float FProcWorldGenerator::PalmClimate(double Xcm) const
+{
+	using namespace ProcWorldGen;
+	return float(1.0 - SmoothStep(23.0, 30.0, FMath::Abs(GetLatitudeDeg(Xcm))));
+}
+
+double FProcWorldGenerator::PolarSnow(double Xm, double Ym) const
+{
+	using namespace ProcWorldGen;
+	if (!IsOpen())
+	{
+		return 0.0;
+	}
+	// A ragged line round about 62 to 66 degrees (wandering hundreds of km).
+	if (FMath::Abs(GetLatitudeDeg(Xm * 100.0)) < 58.5)
+	{
+		return 0.0;
+	}
+	const double Lat = FMath::Abs(GetLatitudeDeg(Xm * 100.0)) + 2.5 * Noise.Fbm2(Xm / 260000.0 + 4.4, Ym / 260000.0 - 8.1, 3)
+		+ 0.4 * DetailNoise.Fbm2(Xm / 4000.0 - 1.3, Ym / 4000.0 + 6.6, 2);
+	return SmoothStep(62.0, 66.0, Lat);
+}
+
+double FProcWorldGenerator::SeaIceM(double Xm, double Ym) const
+{
+	using namespace ProcWorldGen;
+	if (!IsOpen())
+	{
+		return -1.0;
+	}
+	// The pack ice: solid past about 75 degrees, broken into floes towards its edge at 68 or so.
+	if (FMath::Abs(GetLatitudeDeg(Xm * 100.0)) < 64.5)
+	{
+		return -1.0;
+	}
+	const double Lat = FMath::Abs(GetLatitudeDeg(Xm * 100.0)) + 2.0 * Noise.Fbm2(Xm / 300000.0 - 6.2, Ym / 300000.0 + 1.9, 3);
+	if (Lat < 67.0)
+	{
+		return -1.0;
+	}
+	const double Solid = SmoothStep(67.0, 75.0, Lat);
+	// Floes a few hundred metres across with leads of open water between them, fewer and smaller towards the edge.
+	const double Floe = Noise.Fbm2(Xm / 700.0 + 2.3, Ym / 700.0 - 5.1, 3) + 0.35 * DetailNoise.Fbm2(Xm / 160.0, Ym / 160.0, 2);
+	if (Floe + Solid * 1.6 - 0.8 < 0.0)
+	{
+		return -1.0;
+	}
+	// A metre or so out of the water, a little uneven (pressure ridges here and there).
+	return 1.1 + 0.25 * DetailNoise.Fbm2(Xm / 45.0 + 7.7, Ym / 45.0 - 2.2, 2) + 0.9 * FMath::Max(DetailNoise.Ridged2(Xm / 300.0 - 3.3, Ym / 300.0 + 9.1, 2) - 0.75, 0.0);
 }
 
 bool FProcWorldGenerator::MakeLonePeak(int32 Cx, int32 Cy, FProcPeak& Out) const
@@ -651,7 +692,9 @@ float FProcWorldGenerator::RawLandness(double Xm, double Ym) const
 		const double Off = -Dm;
 		const double Fade = FMath::Clamp(PlanetHalfM / 6371000.0 * 4.0, 0.3, 1.0);
 		const double NearStart = SmoothStep(80000.0 * Fade, 200000.0 * Fade, FMath::Sqrt(Xm * Xm + Ym * Ym));
-		L += (0.10 * (1.0 - SmoothStep(300000.0 * CS, 700000.0 * CS, Off)) - 0.15 * SmoothStep(900000.0 * CS, 1800000.0 * CS, Off)) * NearStart;
+		// Out in the open ocean only scattered island groups (like the Pacific's), with empty sea between them.
+		const double Groups = SmoothStep(0.12, 0.42, Noise.Fbm2(Xm / (900000.0 * CS) + 17.3, Ym / (900000.0 * CS) - 5.8, 3));
+		L += (0.10 * (1.0 - SmoothStep(300000.0 * CS, 700000.0 * CS, Off)) - SmoothStep(150000.0 * CS, 550000.0 * CS, Off) * (0.42 - 0.34 * Groups)) * NearStart;
 		if (Dm > -500000.0 * CS)
 		{
 			double Lc;
@@ -688,7 +731,7 @@ float FProcWorldGenerator::RawLandness(double Xm, double Ym) const
 double FProcWorldGenerator::PlanetEdgeDistance(double Xm, double Ym) const
 {
 	const double Ax = FMath::Abs(Xm - PlanetCenterXm) / PlanetHalfM;
-	const double Ay = FMath::Abs(Ym) / PlanetHalfM;
+	const double Ay = FMath::Abs(Ym - PlanetCenterYm) / PlanetHalfYM;
 	const double Ax2 = Ax * Ax;
 	const double Ay2 = Ay * Ay;
 	return FMath::Pow(Ax2 * Ax2 + Ay2 * Ay2, 0.25);
@@ -702,7 +745,7 @@ double FProcWorldGenerator::GetTerrainHalfSizeCm() const
 	}
 	// The region square doubled until it holds the whole planet (the same finest chunks as an endless world: 64 times
 	// the region holds an Earth-sized planet's northern half, 256 times all of it).
-	const double Need = bPlanet ? FMath::Abs(PlanetCenterXm) + PlanetHalfM : HalfSizeM * 64.0;
+	const double Need = bPlanet ? FMath::Max(FMath::Abs(PlanetCenterXm) + PlanetHalfM, FMath::Abs(PlanetCenterYm) + PlanetHalfYM) : HalfSizeM * 64.0;
 	double Half = HalfSizeM;
 	while (Half < Need * 0.999)
 	{
@@ -714,13 +757,13 @@ double FProcWorldGenerator::GetTerrainHalfSizeCm() const
 double FProcWorldGenerator::GetLatitudeDeg(double Xcm) const
 {
 	const double Xm = Xcm * 0.01;
-	const double Lat = BuildsRoundPlayer() ? 45.0 + Xm / LatitudeHalfM * 90.0 : 45.0 + Xm / HalfSizeM * 45.0;
+	const double Lat = BuildsRoundPlayer() ? StartLatDeg + Xm / LatitudeHalfM * 90.0 : StartLatDeg + Xm / HalfSizeM * 45.0;
 	return FMath::Clamp(Lat, -90.0, 90.0);
 }
 
 double FProcWorldGenerator::GetXAtLatitudeCm(double LatDeg) const
 {
-	return (BuildsRoundPlayer() ? (LatDeg - 45.0) / 90.0 * LatitudeHalfM : (LatDeg - 45.0) / 45.0 * HalfSizeM) * 100.0;
+	return (BuildsRoundPlayer() ? (LatDeg - StartLatDeg) / 90.0 * LatitudeHalfM : (LatDeg - StartLatDeg) / 45.0 * HalfSizeM) * 100.0;
 }
 
 double FProcWorldGenerator::GetEquatorXcm() const
@@ -730,7 +773,13 @@ double FProcWorldGenerator::GetEquatorXcm() const
 
 double FProcWorldGenerator::GetLongitudeDeg(double Ycm) const
 {
-	double Lon = Ycm * 0.01 / (BuildsRoundPlayer() ? LatitudeHalfM : HalfSizeM) * 180.0;
+	double Lon = Ycm * 0.01 / (BuildsRoundPlayer() ? LongitudeHalfM : HalfSizeM) * 180.0;
+	if (bEarthContinents)
+	{
+		// (The real longitude: the world's west edge is out in the Pacific, so it goes past 180 east and comes round.)
+		Lon = FMath::Fmod(StartLonDeg + Lon + 540.0, 360.0);
+		return (Lon < 0.0 ? Lon + 360.0 : Lon) - 180.0;
+	}
 	if (!Settings.bEndless)
 	{
 		return FMath::Clamp(Lon, -180.0, 180.0);
@@ -748,8 +797,8 @@ bool FProcWorldGenerator::GetWorldBoundsCm(FVector2D& OutMin, FVector2D& OutMax)
 	}
 	if (bPlanet)
 	{
-		OutMin = FVector2D(PlanetCenterXm - PlanetHalfM, -PlanetHalfM) * 100.0;
-		OutMax = FVector2D(PlanetCenterXm + PlanetHalfM, PlanetHalfM) * 100.0;
+		OutMin = FVector2D(PlanetCenterXm - PlanetHalfM, PlanetCenterYm - PlanetHalfYM) * 100.0;
+		OutMax = FVector2D(PlanetCenterXm + PlanetHalfM, PlanetCenterYm + PlanetHalfYM) * 100.0;
 	}
 	else
 	{
@@ -1377,11 +1426,13 @@ double FProcWorldGenerator::HeightM(double Xm, double Ym) const
 	const double Floor = SeaFloorM(Xm, Ym, -D / OceanScale);
 	double H;
 	float Core;
-	if (DesertIslandHeightM(Xm, Ym, Floor, H, Core))
+	double Out = DesertIslandHeightM(Xm, Ym, Floor, H, Core) ? H : Floor;
+	// The polar seas freeze over.
+	if (Out < 1.0)
 	{
-		return H;
+		Out = FMath::Max(Out, SeaIceM(Xm, Ym));
 	}
-	return Floor;
+	return Out;
 }
 
 FString FProcWorldGenerator::DebugHeightParts(double Xcm, double Ycm) const
@@ -1524,6 +1575,17 @@ FProcWorldSample FProcWorldGenerator::Sample(double Xcm, double Ycm) const
 	float Core = 0.f;
 	const bool bIsland = DesertIslandHeightM(Xm, Ym, Floor, H, Core) && H > 0.0;
 	S.HeightCm = H * 100.0;
+	const double Ice = H < 1.0 ? SeaIceM(Xm, Ym) : -1.0;
+	if (Ice > H)
+	{
+		// Pack ice: white, flat and a little above the waves.
+		S.HeightCm = Ice * 100.0;
+		S.Landness = 0.01f;
+		S.W[int32(EProcBiome::Ocean)] = 1.f;
+		S.Biome = EProcBiome::Ocean;
+		S.Ice = 1.f;
+		return S;
+	}
 	if (bIsland)
 	{
 		S.Landness = 0.01f;
@@ -1553,6 +1615,11 @@ FProcGroundCover FProcWorldGenerator::GetGroundCover(const FProcWorldSample& S, 
 		G.Sand = 1.f;
 		return G;
 	}
+	if (S.Ice > 0.f)
+	{
+		G.Snow = 1.f;
+		return G;
+	}
 	const double Xm = S.Xcm * 0.01, Ym = S.Ycm * 0.01;
 	const double Slope = 1.0 - Normal.Z;
 	// Rock on cliffs and steep slopes; sand holds up to its angle of repose.
@@ -1580,7 +1647,13 @@ FProcGroundCover FProcWorldGenerator::GetGroundCover(const FProcWorldSample& S, 
 		// (High up it plasters steep faces too, so the summits stand out white from far off; sheer cliffs stay bare.)
 		Snow = SnowH * (1.0 - SmoothStep(0.22 + 0.18 * Deep + Breakup, 0.38 + 0.16 * Deep + Breakup, Slope));
 	}
-	const double Sand = FMath::Max(SandHere * (1.0 - Rock), double(S.Quicksand));
+	// Round the poles the snow lies everywhere, right down to the shore (but not on cliffs).
+	const double Polar = PolarSnow(Xm, Ym);
+	if (Polar > 0.0)
+	{
+		Snow = FMath::Max(Snow, Polar * (1.0 - SmoothStep(0.42 + Breakup, 0.58 + Breakup, Slope)));
+	}
+	const double Sand = FMath::Max(SandHere * (1.0 - Rock) * (1.0 - Snow), double(S.Quicksand));
 	G.Rock = float(Rock);
 	G.Snow = float(Snow);
 	G.Sand = float(Sand);

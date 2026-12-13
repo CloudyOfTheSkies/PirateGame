@@ -8,8 +8,8 @@ class UProceduralMeshComponent;
 class UMaterialInterface;
 
 /**
- * The ships of the Golden Age of Piracy. Defined here, with a model each, but not in the game yet: nothing spawns them
- * and they cannot be placed in a level (take NotPlaceable off AOceanShip, and spawn them, when sailing comes in).
+ * The ships of the Golden Age of Piracy, with a model each: AProceduralOceanWorld puts them out on the sea round the
+ * player (at anchor and under sail). They cannot be placed in a level.
  */
 UENUM(BlueprintType)
 enum class EOceanShipType : uint8
@@ -111,6 +111,8 @@ public:
 	void SetCutaway(bool bInCutaway);
 	/** Bunks the model has room for and holds (her spec's, unless the berth deck is too small). */
 	int32 GetBunksBuilt() const { return BunksBuilt; }
+	/** Places (world) just over her deck to put someone climbing aboard, the best first. */
+	void GetBoardingSpots(TArray<FVector>& Out) const;
 	const FOceanShipSpec& GetSpec() const { return OceanShips::Spec(Type); }
 
 	virtual void OnConstruction(const FTransform& Transform) override;

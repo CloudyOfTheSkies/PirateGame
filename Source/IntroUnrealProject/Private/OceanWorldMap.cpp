@@ -316,6 +316,23 @@ TSharedPtr<UOceanWorldMap::FChartPixels> UOceanWorldMap::DrawPixels(TSharedPtr<F
 				Hm = Gen.MapHeightM(Wx, Wy);
 				C = Hm < 0.f ? Mix(Sea, Deep, -Hm / 600.f) : Mix(Sea, RoughColor(Gen, Hm), 0.8f);
 			}
+			// The polar snows and the pack ice.
+			if (!bBounded || (Wx >= Min.X && Wx <= Max.X && Wy >= Min.Y && Wy <= Max.Y))
+			{
+				if (Hm >= 0.f)
+				{
+					const double Polar = Gen.PolarSnow(Wx * 0.01, Wy * 0.01);
+					if (Polar > 0.0)
+					{
+						C = Mix(C, FColor(238, 242, 246), float(Polar) * 0.85f);
+					}
+				}
+				else if (Gen.SeaIceM(Wx * 0.01, Wy * 0.01) > 0.0)
+				{
+					C = FColor(214, 228, 238);
+					Hm = 0.5f;
+				}
+			}
 			Heights[Y * W + X] = Hm;
 			R->Pixels[Y * W + X] = C;
 		}

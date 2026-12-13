@@ -811,6 +811,12 @@ namespace ProcWorldBuild
 		const double Half = Gen.GetTerrainHalfSizeCm();
 		const double MaxSlopeCos = FMath::Cos(FMath::DegreesToRadians(Type.MaxSlopeDeg));
 		const FProcNoise& Noise = Gen.GetNoise();
+		// Palms only near the equator (none at all in a cell too far from it).
+		const bool bPalm = Type.Name.Contains(TEXT("palm"));
+		if (bPalm && Gen.PalmClimate(Cx + CellSize * 0.5) <= 0.f)
+		{
+			return;
+		}
 		FProcRandom Rng(FProcNoise::Hash(uint32(Gen.GetSettings().Seed), uint32(Cell.X), uint32(Cell.Y), uint32(TypeIndex) * 7919u + 17u));
 
 		// A stand of a few variants per cell (or all of them).
@@ -858,6 +864,10 @@ namespace ProcWorldBuild
 				const float Hm = float(Hc * 0.01);
 				const float Fuzz = (Rh - 0.5f) * 0.1f * FMath::Max(Type.MaxHeightM - Type.MinHeightM, 1.f);
 				if (Hm < Type.MinHeightM || Hm > Type.MaxHeightM + FMath::Min(Fuzz, 0.f))
+				{
+					continue;
+				}
+				if (bPalm && Rh >= Gen.PalmClimate(X))
 				{
 					continue;
 				}

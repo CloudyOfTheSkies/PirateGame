@@ -4,6 +4,7 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "UObject/ConstructorHelpers.h"
 #include "Templates/Function.h"
+#include "Engine/CollisionProfile.h"
 
 // ----------------------------------------------------------------------------------------------------
 // The kinds of ship
@@ -236,7 +237,11 @@ AOceanShip::AOceanShip()
 	PrimaryActorTick.bCanEverTick = false;
 	Model = CreateDefaultSubobject<UProceduralMeshComponent>(TEXT("Model"));
 	RootComponent = Model;
-	Model->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	// Solid to walk on (the hull, decks, castles, masts and guns: not the sails, rigging or glass), from complex collision.
+	Model->SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
+	Model->bUseComplexAsSimpleCollision = true;
+	Model->bUseAsyncCooking = true;
+	Model->SetCanEverAffectNavigation(false);
 	static ConstructorHelpers::FObjectFinder<UMaterialInterface> Material(TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
 	PaintMaterial = Material.Object;
 }
@@ -932,12 +937,48 @@ void AOceanShip::BuildModel()
 		}
 		TArray<FVector2D> UV;
 		UV.SetNumZeroed(P[k].V.Num());
-		Model->CreateMeshSection(k, P[k].V, P[k].T, P[k].N, UV, TArray<FColor>(), TArray<FProcMeshTangent>(), false);
+		const bool bSolid = k != Canvas && k != Rope && k != Glass && k != White && k != Wool && k != Black;
+		Model->CreateMeshSection(k, P[k].V, P[k].T, P[k].N, UV, TArray<FColor>(), TArray<FProcMeshTangent>(), bSolid);
 		if (PaintMaterial)
 		{
 			UMaterialInstanceDynamic* M = UMaterialInstanceDynamic::Create(PaintMaterial, this);
 			M->SetVectorParameterValue(TEXT("Color"), Colors[k]);
 			Model->SetMaterial(k, M);
+		}
+	}
+}
+
+void AOceanShip::GetBoardingSpots(TArray<FVector>& Out) const
+{
+	// Between the masts (clear of them and the hatches on the centreline), the middle of the ship first, a man's height
+	// over the deck: dropped there, a sailor lands on the planks.
+	const FOceanShipSpec& S = GetSpec();
+	const double L = S.LengthM * 100.0, B = S.BeamM * 100.0, F = S.FreeboardM * 100.0;
+	TArray<float> Masts = S.MastAt;
+	Masts.Sort();
+	TArray<double> Ts;
+	for (int32 i = 0; i + 1 < Masts.Num(); ++i)
+	{
+		Ts.Add(0.5 * (Masts[i] + Masts[i + 1]));
+	}
+	Ts.Add(Masts.Num() > 0 ? FMath::Max(double(Masts[0]) - 0.07, 0.2) : 0.5);
+	Ts.Add(Masts.Num() > 0 ? FMath::Min(double(Masts.Last()) + 0.07, 0.8) : 0.4);
+	Ts.Sort([](double A, double Bt) { return FMath::Abs(A - 0.5) < FMath::Abs(Bt - 0.5); });
+	const FTransform& Xf = GetActorTransform();
+	for (const double T : Ts)
+	{
+		double Z = F * (1.0 + 0.3 * FMath::Square(2.0 * T - 1.0)) + 150.0;
+		if (S.SternCastle > 0.f && T < S.SternCastle)
+		{
+			Z += S.SternCastleM * 100.0;
+		}
+		if (S.Forecastle > 0.f && T > 1.0 - S.Forecastle)
+		{
+			Z += F * 0.45;
+		}
+		for (const double Side : { 0.0, 0.2, -0.2 })
+		{
+			Out.Add(Xf.TransformPosition(FVector(-L * 0.5 + T * L, Side * B, Z)));
 		}
 	}
 }

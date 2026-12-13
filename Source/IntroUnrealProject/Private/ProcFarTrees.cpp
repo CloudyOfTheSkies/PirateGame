@@ -464,6 +464,10 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 						continue;
 					}
 				}
+				if (K.Look == 2)
+				{
+					Mult *= Gen.PalmClimate(X); // (palms only near the equator)
+				}
 				Per[K.Look] += K.PerM2 * Mult;
 			}
 			// As thick as the trees' own woods (thicker deep in them), and of the same kinds: palms as the table has them,

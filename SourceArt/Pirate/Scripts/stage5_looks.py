@@ -9,8 +9,12 @@
 3. The head's own shape (head_shape): a shorter chin, a jaw with corners, a chin and cheekbones (it was an egg).
    --only head reshapes it (from the positions kept the first time, so it can rerun) and makes the shape keys again.
 4. The skin where the beard was, brought up to the cheeks' brightness (even_beard_skin; --only skin does just this).
+5. The woman's own look (make_woman, woman_face): long hair that only she has (folded away inside the head on a man),
+   both eyes and no patch, a smaller, smoother face. --only woman makes her parts and the shape keys again.
+6. The collar (make_collar, paint_collar): a band of the neckerchief's cloth round the whole neck, clear of the skin.
+   --only collar makes it, the shape keys and its cloth again.
 
-blender --background --factory-startup --python stage5_looks.py [-- --only face|head|shapes|skin]
+blender --background --factory-startup --python stage5_looks.py [-- --only face|head|shapes|skin|woman|collar]
 """
 import math
 import os
@@ -959,7 +963,7 @@ def body_fields(P, W, morph):
         d += wt[:, None] * trunk(P, -0.10 * waist, -0.05 * waist)
         d[:, 1] += wt * 0.04 * belly
         shoulder = (wt * ss(1.34, 1.42, z) * ss(0.08, 0.16, np.abs(P[:, 0])) + (ual + uar))
-        d[:, 0] -= np.sign(P[:, 0]) * 0.018 * np.clip(shoulder, 0, 1) * ss(1.25, 1.40, z)
+        d[:, 0] -= np.sign(P[:, 0]) * 0.03 * np.clip(shoulder, 0, 1) * ss(1.25, 1.40, z)
         d += arms(None, None, None, lambda t: -0.12 + 0 * t, lambda t: -0.12 + 0 * t)
         for hw, b in ((hal, "hand_l"), (har, "hand_r")):
             d += (hw * 0.10)[:, None] * (BONE[b] - P)
@@ -1136,8 +1140,8 @@ def keep_base(o, attr, values):
 def shape_head():
     for col in LODS:
         for o in sorted(col.objects, key=lambda o: o.name):
-            if o.type != "MESH" or o.get("section") in (None, "CoatSkirt"):
-                continue
+            if o.type != "MESH" or o.get("section") in (None, "CoatSkirt") or base_name(o) in LONG_HAIR + ("Collar", "Lids_R"):
+                continue  # (her long hair and the collar are made again on the new head)
             me = o.data
             n = len(me.vertices)
             co = np.empty(n * 3, np.float32)
@@ -1174,15 +1178,63 @@ def shape_head():
                 log("HEAD %-22s %6d verts  moved %.1fcm at most" % (o.name, n, moved.max() * 100))
 
 
+def follow_skin(o, skin):
+    """The collar's shape keys: each vertex moves as the neck's skin under it does (the neck's own shapes widen it by
+    distance from its middle, which would let the skin through a collar standing clear of it)."""
+    sco, sdeltas = skin
+    kd = KDTree(len(sco))
+    for i, p in enumerate(sco):
+        kd.insert(p, i)
+    kd.balance()
+    A = head_base(o, "collar_anchor")
+    idx, wts = [], []
+    for a in A:
+        near = kd.find_n(a, 6)
+        d = np.array([max(x[2], 1e-5) for x in near])
+        idx.append([x[1] for x in near])
+        wts.append(1.0 / d ** 2)
+    idx, wts = np.array(idx), np.array(wts)
+    wts /= wts.sum(1, keepdims=True)
+    deltas = {m: (sdeltas[m][idx] * wts[..., None]).sum(1) for m in sdeltas}
+    set_keys(o, deltas)
+    big = {m: float(np.linalg.norm(d, axis=1).max()) for m, d in deltas.items()}
+    log("SHAPES %-22s %6d verts  " % (o.name, len(A)) + "  ".join("%s %.1fcm" % (m, v * 100) for m, v in big.items()) + " (as the neck)")
+
+
 def make_shapes():
     bvh = skin_surface()
     for lod, col in enumerate(LODS):
+        later, skin = [], None
         for o in sorted(col.objects, key=lambda o: o.name):
             if o.type != "MESH" or o.get("section") in (None, "CoatSkirt"):
                 continue
             name = base_name(o)
             me = o.data
             n = len(me.vertices)
+            if name == "Collar":
+                later.append(o)
+                continue
+            if name in LONG_HAIR:
+                # Hers alone: the Female shape lets it down; the others move it as they move her (where it hangs).
+                co = mesh_co(o)
+                fco = head_base(o, "female_co")
+                W = region_weights(o)
+                deltas, cdeltas = {}, {}
+                for m in MORPHS:
+                    if m == "Female":
+                        deltas[m] = fco - co
+                    elif m != "Shave":
+                        deltas[m] = head_fields(fco, m) + body_fields(fco, W, m)
+                if name == "LongHairStrands":
+                    mid = head_base(o, "centre")
+                    fmid = head_base(o, "female_centre")
+                    for m in deltas:
+                        cdeltas[m] = fmid - mid if m == "Female" else head_fields(fmid, m) + body_fields(fmid, W, m)
+                    set_keys(o, deltas, cdeltas)
+                else:
+                    set_keys(o, deltas)
+                log("SHAPES %-22s %6d verts (her long hair)" % (o.name, n))
+                continue
             if name in HAIR:
                 co, mid, root, t = strands(o)
                 P0, M0 = head_base(o, current=co), head_base(o, "head_base_centre", current=mid)
@@ -1197,11 +1249,17 @@ def make_shapes():
                         deltas[m], cdeltas[m] = target - co, target - mid
                         continue
                     rigid = head_fields(root0, m)
+                    if m == "Female":
+                        rigid += woman_face(root)
                     deltas[m], cdeltas[m] = rigid.copy(), rigid.copy()
+                    if m == "Female" and name == "PonytailStrands":
+                        # Folded away under her long hair, into the knot.
+                        knot = np.array([0.0, 0.095, 1.664])
+                        deltas[m], cdeltas[m] = knot - co, knot - mid
                     if m == "Female" and name == "BrowStrands":
                         # Finer brows: shorter hairs.
-                        deltas[m] += (root - co) * 0.6
-                        cdeltas[m] += (root - mid) * 0.6
+                        deltas[m] += (root - co) * 0.75
+                        cdeltas[m] += (root - mid) * 0.75
                 set_keys(o, deltas, cdeltas)
                 log("SHAPES %-22s %6d verts (hairs)" % (o.name, n))
                 continue
@@ -1219,15 +1277,25 @@ def make_shapes():
                         deltas[m] = shaved(P, bvh, old=P0) - P
                     continue
                 d = (head_fields(P0, m) + body_fields(P0, W, m)) * L
+                if m == "Female":
+                    d += woman_face(P)
+                    if name == "Head":
+                        d += woman_smooth(o, P)
+                    if name == "EyePatch":
+                        d = (np.array(HEAD_CENTRE[:]) - P) * 0.35  # (folded away into her head)
                 if name.startswith(RIGID):
                     d[:] = d.mean(0)  # props move without bending
                 if name.startswith("Brow_") and m == "Female":
                     zc = P[:, 2].mean()
-                    d[:, 2] += (zc - P[:, 2]) * 0.5
+                    d[:, 2] += (zc - P[:, 2]) * 0.7
                 deltas[m] = d
             set_keys(o, deltas)
             big = {m: float(np.linalg.norm(d, axis=1).max()) for m, d in deltas.items()}
             log("SHAPES %-22s %6d verts  " % (o.name, n) + "  ".join("%s %.1fcm" % (m, v * 100) for m, v in big.items()))
+            if name == "Torso":
+                skin = (P, deltas)
+        for o in later:
+            follow_skin(o, skin)
 
 
 # =====================================================================================================================
@@ -1314,16 +1382,759 @@ def even_beard_skin():
             img.reload()
 
 
+# =====================================================================================================================
+# 5. The woman's own look (user, 2026-12-13: she was "the man with a few tweaks")
+# =====================================================================================================================
+# Her face (woman_face, on the head as it is now, added to the Female shape): a smaller head on a longer neck, bigger
+# eyes, a small nose, fuller lips turned up a little at the corners, rounder cheeks, brows a little higher, and the
+# wrinkles smoothed out of the skin (woman_smooth). Both eyes and no patch: Eye_R is the left eye mirrored (under the
+# patch there was only the socket), and the patch folds away into her head.
+# Long hair, hers alone (make_woman): in the mesh it is folded up small inside the head, so nothing of it shows on a man,
+# and the Female shape lets it down. It is grown on her shape (head, neck and coat as the Female shape makes them),
+# parted in the middle under the hat, over the ears and down behind the shoulders to the shoulder blades. LongHairStrands
+# are separate hairs like stage 4's; LongHair is a dark undercoat of broad locks under them (and all of it there is at
+# LOD2). make_shapes reads the grown shape from their "female_co" (and "female_centre") attributes. Her ponytail folds away
+# under it.
+LONG_HAIR = ("LongHairStrands", "LongHair")
+EYE_L = np.array([0.0361, -0.102, 1.7363])  # the middle of the left eye (the right one is its mirror)
+FOLD = 0.05                                  # the long hair's size in the mesh, as a share of hers (any smaller and
+                                             # Unreal's import drops its triangles as too small)
+LONG_COUNT = {0: 5500, 1: 1500}              # hairs
+LONG_SEGMENTS = {0: 8, 1: 4}
+LOCKS = {0: 72, 1: 56, 2: 44}                # undercoat locks
+LOCK_SEGMENTS = {0: 8, 1: 5, 2: 4}
+HAIR_BONES = (("spine_05", 1.46), ("neck_01", 1.53), ("neck_02", 1.58), ("head", 1.635))
+
+
+def woman_face(P):
+    x, y, z = P[:, 0], P[:, 1], P[:, 2]
+    ax = np.abs(x)
+    d = np.zeros_like(P)
+    front = ss(-0.05, -0.085, y)
+    # Bigger eyes: each eye and its lids 12% bigger round its middle.
+    for sx in (1.0, -1.0):
+        c = EYE_L * np.array([sx, 1.0, 1.0])
+        r = np.linalg.norm(P - c, axis=1)
+        d += (P - c) * (0.12 * ss(0.028, 0.015, r) * ss(-0.07, -0.085, y))[:, None]
+    # A small nose: drawn back towards its root, narrower, and the tip turned up a little.
+    nose = np.exp(-((x / 0.030) ** 2 + ((z - 1.710) / 0.024) ** 2)) * ss(-0.122, -0.134, y)
+    d[:, 0] -= x * 0.40 * nose
+    d[:, 1] += (-0.128 - y) * 0.42 * nose
+    d[:, 2] += (0.002 + (1.712 - z) * 0.15) * nose
+    # Fuller lips, the corners turned up a little.
+    _, _, zm, half = mouth_params()
+    band = np.exp(-((x / (half * 1.1)) ** 4)) * ss(0.014, 0.006, np.abs(z - zm)) * ss(-0.11, -0.122, y)
+    d[:, 2] += (z - zm) * 0.35 * band
+    d[:, 1] -= 0.0016 * band
+    d[:, 0] -= x * 0.08 * band
+    d[:, 2] += 0.004 * np.clip(ax / half, 0.0, 1.2) ** 2 * band
+    # Narrower nostrils.
+    wings = np.exp(-(((ax - 0.020) / 0.010) ** 2 + ((z - 1.693) / 0.010) ** 2)) * ss(-0.115, -0.128, y)
+    d[:, 0] -= x * 0.30 * wings
+    # A narrower jaw and a smaller, rounder chin.
+    d[:, 0] -= x * 0.10 * ss(1.70, 1.64, z) * ss(0.04, -0.02, y) * ss(1.55, 1.59, z)
+    chin = np.exp(-((x / 0.03) ** 2 + ((z - 1.615) / 0.02) ** 2)) * ss(-0.05, -0.09, y)
+    d[:, 2] += 0.003 * chin
+    d[:, 1] += 0.003 * chin
+    # Rounder cheeks, and the brows a little higher.
+    d[:, 1] -= 0.003 * np.exp(-(((ax - 0.050) / 0.020) ** 2 + ((z - 1.695) / 0.020) ** 2)) * front
+    d[:, 2] += 0.002 * gauss(z, 1.764, 0.010) * ss(0.008, 0.02, ax) * ss(0.075, 0.05, ax) * front
+    # A smaller head (hat, hair and all) on a longer neck.
+    d += (np.array([0.0, -0.005, 1.62]) - P) * (0.05 * ss(1.58, 1.66, z))[:, None]
+    d[:, 2] += 0.008 * ss(1.50, 1.60, z)
+    return d
+
+
+def wrinkle_mask(P):
+    """Where the skin is smoothed for her: the forehead, round the eyes, the cheeks, the lines from the nose to the mouth
+    and where the beard was; not the eyes, the nose or the lips."""
+    x, y, z = P[:, 0], P[:, 1], P[:, 2]
+    ax = np.abs(x)
+    forehead = ss(1.752, 1.768, z)
+    crows = np.exp(-(((ax - 0.068) / 0.016) ** 2 + ((z - 1.735) / 0.018) ** 2))
+    lower = ss(1.60, 1.62, z) * ss(1.715, 1.70, z) * ss(0.012, 0.025, ax)
+    m = ss(-0.04, -0.07, y) * np.maximum(np.maximum(forehead, crows), lower)
+    for sx in (1.0, -1.0):
+        m *= ss(0.017, 0.024, np.linalg.norm(P - EYE_L * np.array([sx, 1.0, 1.0]), axis=1))
+    m *= 1.0 - ss(0.3, 0.7, np.exp(-((x / 0.026) ** 2 + ((z - 1.712) / 0.022) ** 2)))
+    _, _, zm, half = mouth_params()
+    return m * (1.0 - ss(half + 0.008, half, ax) * ss(0.011, 0.006, np.abs(z - zm)))
+
+
+def woman_smooth(o, P):
+    """Taubin smoothing (no shrinking) of the head's skin where wrinkle_mask says; the boundary stays."""
+    me = o.data
+    n = len(P)
+    ev = np.empty(len(me.edges) * 2, np.int32)
+    me.edges.foreach_get("vertices", ev)
+    ev = ev.reshape(-1, 2)
+    le = np.empty(len(me.loops), np.int32)
+    me.loops.foreach_get("edge_index", le)
+    open_edges = np.bincount(le, minlength=len(me.edges)) < 2
+    m = wrinkle_mask(P)
+    m[ev[open_edges].ravel()] = 0.0
+    deg = np.maximum(np.bincount(ev.ravel(), minlength=n), 1).astype(np.float64)
+    Q = P.copy()
+    for _ in range(14):
+        for lam in (0.55, -0.58):
+            acc = np.zeros_like(Q)
+            np.add.at(acc, ev[:, 0], Q[ev[:, 1]])
+            np.add.at(acc, ev[:, 1], Q[ev[:, 0]])
+            Q += (lam * m)[:, None] * (acc / deg[:, None] - Q)
+    return Q - P
+
+
+def mesh_co(o):
+    n = len(o.data.vertices)
+    co = np.empty(n * 3, np.float32)
+    o.data.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3).astype(np.float64)
+
+
+def female_positions(o):
+    """The object as the Female shape makes it (near enough: not the smoothing)."""
+    P = mesh_co(o)
+    P0 = head_base(o, current=P)
+    P0 = P if P0 is None else P0
+    d = (head_fields(P0, "Female") + body_fields(P0, region_weights(o), "Female")) * lock(P0)[:, None] + woman_face(P)
+    if o.name == "EyePatch":
+        d = (np.array(HEAD_CENTRE[:]) - P) * 0.35
+    return P + d
+
+
+def bvh_of(names):
+    co, tri, base = [], [], 0
+    for name in names:
+        o = bpy.data.objects[name]
+        P = female_positions(o)
+        me = o.data
+        me.calc_loop_triangles()
+        t = np.empty(len(me.loop_triangles) * 3, np.int32)
+        me.loop_triangles.foreach_get("vertices", t)
+        co.append(P)
+        tri.append(t.reshape(-1, 3) + base)
+        base += len(P)
+    co, tri = np.concatenate(co), np.concatenate(tri)
+    return BVHTree.FromPolygons(co.tolist(), tri.tolist())
+
+
+def outward(nrm, loc):
+    axis = Vector((0.0, -0.005, loc.z)) if loc.z < 1.6 else HEAD_CENTRE
+    return -nrm if nrm.dot(loc - axis) < 0.0 else nrm
+
+
+def make_lids_r():
+    """The right eye's lids: under the patch the socket was only a cut, bigger than the eye, so the inside of the head
+    showed round it. Lids_R is the skin round the left eye mirrored, laid over it (its edge drawn onto the cheek round
+    it); on a man the patch covers it."""
+    E = EYE_L * np.array([-1.0, 1.0, 1.0])
+    flip = np.array([-1.0, 1.0, 1.0])
+    for lod in range(3):
+        head = lod_object("Head", lod)
+        name = "Lids_R" if lod == 0 else "Lids_R_LOD%d" % lod
+        old = bpy.data.objects.get(name)
+        if old:
+            bpy.data.objects.remove(old)
+        H = mesh_co(head)
+        hm = head.data
+        hm.calc_loop_triangles()
+        lv = np.empty(len(hm.loop_triangles) * 3, np.int32)
+        hm.loop_triangles.foreach_get("vertices", lv)
+        lv = lv.reshape(-1, 3)
+        right = BVHTree.FromPolygons(H.tolist(), lv[(H[lv, 0] < -0.003).all(1)].tolist())
+        o = head.copy()
+        o.data = head.data.copy()
+        o.name = o.data.name = name
+        for c in head.users_collection:
+            c.objects.link(o)
+        if o.data.shape_keys:
+            o.shape_key_clear()
+        bm = bmesh.new()
+        bm.from_mesh(o.data)
+        far = [f for f in bm.faces if any(v.co.x < 0.003 or (Vector(v.co) - Vector(EYE_L)).length > 0.022 for v in f.verts)]
+        bmesh.ops.delete(bm, geom=far, context="FACES")
+        bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context="VERTS")
+        bm.to_mesh(o.data)
+        bm.free()
+        me = o.data
+        P = mesh_co(o) * flip
+        r = np.linalg.norm(P - E, axis=1)
+        edge = ss(0.015, 0.021, r)
+        for i in np.nonzero(edge > 0.0)[0]:
+            loc, nrm, _, _ = right.find_nearest(Vector(P[i]))
+            if loc is not None:
+                nrm = outward(nrm, loc)
+                P[i] += (np.array(loc + nrm * 0.0003) - P[i]) * edge[i]
+        me.vertices.foreach_set("co", P.astype(np.float32).ravel())
+        if "head_base" in me.attributes:  # (the left eye's: its shapes are read where it is now)
+            me.attributes.remove(me.attributes["head_base"])
+        if "custom_normal" in me.attributes:
+            me.attributes.remove(me.attributes["custom_normal"])
+        me.flip_normals()
+        me.update()
+        log("WOMAN %s: %d faces" % (name, len(me.polygons)))
+
+
+def close_pinholes():
+    """Pinholes in the face (a few mm, at the corners of the mouth, left when the old mouth was cut): closed, their new
+    faces taking the UVs round them."""
+    for lod in range(3):
+        o = lod_object("Head", lod)
+        bm = bmesh.new()
+        bm.from_mesh(o.data)
+        uvl = bm.loops.layers.uv["UVMap"]
+        small = []
+        for comp in boundary_loops(bm):
+            pts = np.array([v.co[:] for e in comp for v in e.verts])
+            if len(comp) <= 9 and np.ptp(pts, 0).max() < 0.008:
+                small += comp
+        if not small:
+            bm.free()
+            continue
+        made = bmesh.ops.holes_fill(bm, edges=small, sides=9)["faces"]
+        for f in made:
+            for l in f.loops:
+                near = [m for m in l.vert.link_loops if m.face not in made]
+                if near:
+                    l[uvl].uv = near[0][uvl].uv
+            f.smooth = True
+        bm.to_mesh(o.data)
+        bm.free()
+        o.data.update()
+        log("FACE %s: closed %d pinholes" % (o.name, len(made)))
+
+
+def make_eye_r():
+    """The right eye: the left one mirrored (the head's right socket is its mirror too)."""
+    flip = np.array([-1.0, 1.0, 1.0])
+    for lod in range(3):
+        src = lod_object("Eye", lod)
+        name = "Eye_R" if lod == 0 else "Eye_R_LOD%d" % lod
+        old = bpy.data.objects.get(name)
+        if old:
+            bpy.data.objects.remove(old)
+        o = src.copy()
+        o.data = src.data.copy()
+        o.name = o.data.name = name
+        for c in src.users_collection:
+            c.objects.link(o)
+        if o.data.shape_keys:
+            o.shape_key_clear()
+        me = o.data
+        me.vertices.foreach_set("co", (mesh_co(o) * flip).astype(np.float32).ravel())
+        hb = head_base(o)
+        if hb is not None:
+            me.attributes["head_base"].data.foreach_set("vector", (hb * flip).astype(np.float32).ravel())
+        if "custom_normal" in me.attributes:
+            me.attributes.remove(me.attributes["custom_normal"])
+        me.flip_normals()
+        me.update()
+        # (left and right bones swap; the eye only follows the head, but to be sure)
+        groups = list(o.vertex_groups)
+        for g in groups:
+            g.name = g.name + "~"
+        for g in groups:
+            b = g.name[:-1]
+            g.name = b[:-2] + ("_r" if b.endswith("_l") else "_l") if b.endswith(("_l", "_r")) else b
+        log("WOMAN %s made" % name)
+
+
+def hair_texel():
+    """A UV in the middle of the hair (HairBack's biggest hair-coloured piece of the Body atlas)."""
+    mk = read_png("T_Pirate_Body_Mask")
+    h, w, _ = mk.shape
+    me = bpy.data.objects["HairBack"].data
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers["UVMap"].data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2)
+    best, out = 0.0, None
+    for p in me.polygons:
+        u = uv[p.loop_start:p.loop_start + p.loop_total]
+        c = u.mean(0)
+        px = mk[int(np.clip(c[1], 0, 0.9999) * h), int(np.clip(c[0], 0, 0.9999) * w)]
+        e = np.ptp(u, axis=0)
+        area = e[0] * e[1]
+        if int(px[2] / 255.0 * 16.0) == pc.CLS_HAIR and area > best:
+            best, out = area, c
+    return out
+
+
+def hair_weights(o, z):
+    """Head at the top, then the neck, the chest bone below (by height)."""
+    hz = np.array([b[1] for b in HAIR_BONES])
+    for k, (bone, _) in enumerate(HAIR_BONES):
+        w = np.interp(z, hz, np.eye(len(HAIR_BONES))[k])
+        idx = np.nonzero(w > 0.001)[0]
+        g = o.vertex_groups.new(name=bone)
+        for i in idx:
+            g.add([int(i)], float(w[i]), "REPLACE")
+
+
+def long_roots(scalp, count, rng, around=0.0):
+    """Roots under the hat's brim: parted at the front, down to the temples, over the ears, the nape at the back
+    (only from around degrees, from the front, round to the back)."""
+    pts, nrm, ang = [], [], []
+    while len(pts) < count:
+        th = rng.uniform(-math.pi, math.pi)
+        if abs(math.degrees(th)) < around:
+            continue
+        z = rng.uniform(1.62, 1.795)
+        a = abs(math.degrees(th))
+        low = 1.782 if a < 40 else 1.748 if a < 75 else 1.772 if a < 108 else 1.70 if a < 122 else 1.625
+        if z < low:
+            continue
+        d = Vector((math.sin(th), -math.cos(th), 0.0))
+        start = Vector((0.0, 0.0, z)) + d * 0.3
+        loc, n, _, _ = scalp.ray_cast(start, -d, 0.35)
+        if loc is None:
+            continue
+        pts.append(loc[:])
+        nrm.append(outward(n, loc)[:])
+        ang.append(th)
+    return np.array(pts), np.array(nrm), np.array(ang)
+
+
+def drape(body, roots, normals, angles, length, layer, segs, rng):
+    """Each hair from its root: combed away from the parting along the head, then hanging, kept out of her body (each
+    at its own height over it, so they lie in layers)."""
+    count = len(roots)
+    curves = np.zeros((count, segs + 1, 3))
+    for i in range(count):
+        a = abs(math.degrees(angles[i]))
+        sx = math.copysign(1.0, roots[i][0] if abs(roots[i][0]) > 1e-4 else rng.uniform(-1, 1))
+        side = ss(40.0, 70.0, np.array(a)).item()
+        back = ss(105.0, 135.0, np.array(a)).item()
+        comb = Vector((sx * 1.0, 0.45, -0.25)) * (1 - side) + Vector((sx * 0.15, 0.75, -0.65)) * side
+        comb = comb * (1 - back) + Vector((sx * 0.10, 0.25, -1.0)) * back
+        # (hanging, a little back behind the shoulders at the sides, and in against her back at the back)
+        fall = Vector((sx * 0.08, 0.30 * (1 - back) - 0.12 * back, -1.0)).normalized()
+        n = Vector(normals[i])
+        q = Vector(roots[i])
+        curves[i, 0] = q - n * 0.002
+        step = length[i] / segs
+        off = layer[i]
+        for k in range(1, segs + 1):
+            w = min(1.0, (k - 0.5) / segs / 0.4)
+            d = (comb.normalized() * (1.0 - w) + fall * w).normalized()
+            q2 = q + d * step
+            loc, sn, _, _ = body.find_nearest(q2)
+            if loc is not None:
+                sn = outward(sn, loc)
+                h = (q2 - loc).dot(sn)
+                if h < off or h < off + (0.012 if loc.z > 1.60 else 0.006):  # (out of her; lying on her)
+                    q2 = loc + sn * off
+            q = q2
+            curves[i, k] = q[:]
+    return curves
+
+
+def hang(body, rng, count, segs, scalp, guides=None, pull=0.55, lay=(0.003, 0.009), around=0.0):
+    roots, normals, angles = long_roots(scalp, count, rng, around)
+    a = np.abs(np.degrees(angles))
+    length = (0.29 + 0.07 * ss(100.0, 150.0, a)) * rng.uniform(0.88, 1.1, count)
+    layer = lay[0] + lay[1] * rng.random(count) ** 0.7
+    curves = drape(body, roots, normals, angles, length, layer, segs, rng)
+    if guides is not None:
+        g_curves, g_roots = guides
+        x0, x1 = np.linspace(0, 1, g_curves.shape[1]), np.linspace(0, 1, segs + 1)
+        g = np.stack([[np.interp(x1, x0, gc[:, k]) for k in range(3)] for gc in g_curves]).transpose(0, 2, 1)
+        d2 = ((roots[:, None, :] - g_roots[None]) ** 2).sum(-1)
+        near = d2.argmin(1)
+        close = np.exp(-d2[np.arange(count), near] / (0.012 ** 2))
+        t = np.linspace(0, 1, segs + 1) ** 1.3
+        curves += (g[near] - curves) * (pull * close[:, None] * t[None])[..., None]
+    return curves, roots
+
+
+def fold_point(roots):
+    """Where a hair is folded up in the mesh: well inside the head, under the hat."""
+    c = np.array([0.0, -0.005, 1.68])
+    return c + (roots - c) * 0.55
+
+
+def new_part(name, lod, verts, faces, section, material, z_for_weights):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts.tolist(), [], faces.tolist())
+    me.update()
+    for p in me.polygons:
+        p.use_smooth = True
+    o = bpy.data.objects.new(name, me)
+    bpy.data.collections["LOD%d" % lod].objects.link(o)
+    rig = bpy.data.objects["PirateRig"]
+    o.parent = rig
+    o.modifiers.new("Armature", "ARMATURE").object = rig
+    hair_weights(o, z_for_weights)
+    o["section"], o["atlas"], o["lod"], o["bake_from"] = section, ("Body" if section == "Pirate" else ""), lod, ""
+    me.materials.append(material)
+    return o
+
+
+def set_point(me, name, values):
+    a = me.attributes.get(name) or me.attributes.new(name, "FLOAT_VECTOR", "POINT")
+    a.data.foreach_set("vector", values.reshape(-1, 3).astype(np.float32).ravel())
+
+
+def set_uv(me, uv):
+    layer = me.uv_layers.new(name="UVMap")
+    lv = np.empty(len(me.loops), np.int32)
+    me.loops.foreach_get("vertex_index", lv)
+    layer.data.foreach_set("uv", uv.reshape(-1, 2)[lv].astype(np.float32).ravel())
+
+
+def long_strands(name, lod, curves, roots, rng):
+    """Hairs as stage 4 makes them (combed tight: they hardly swing), folded up small at fold_point."""
+    count, rows = curves.shape[0], curves.shape[1]
+    tang = np.gradient(curves, axis=1)
+    tang /= np.maximum(np.linalg.norm(tang, axis=2), 1e-9)[..., None]
+    across = np.cross(tang, curves - np.array([0.0, 0.0, 1.62]))
+    across /= np.maximum(np.linalg.norm(across, axis=2), 1e-9)[..., None]
+    t = np.linspace(0, 1, rows)
+    width = (0.00034 if lod == 0 else 0.0007) * (1.0 - 0.75 * t * t)
+    seeds = rng.random(count)
+    per = 2 * (rows - 1) + 1
+    verts, centre, hair = np.zeros((count, per, 3)), np.zeros((count, per, 3)), np.zeros((count, per, 3))
+    uv, tt = np.zeros((count, per, 2)), np.zeros((count, per))
+    for k in range(rows):
+        last = k == rows - 1
+        for s in ((0,) if last else (0, 1)):
+            j = 2 * k + s
+            off = 0.0 if last else width[k] * (1 if s else -1)
+            verts[:, j] = curves[:, k] + across[:, k] * off
+            centre[:, j] = curves[:, k]
+            hair[:, j] = tang[:, k]
+            uv[:, j, 0] = s + 0.98 * seeds
+            uv[:, j, 1] = 1.0 - (t[k] + 2.0)
+            tt[:, j] = t[k]
+    local = []
+    for k in range(rows - 2):
+        local += [(2 * k, 2 * k + 1, 2 * k + 3), (2 * k, 2 * k + 3, 2 * k + 2)]
+    local.append((2 * (rows - 2), 2 * (rows - 2) + 1, 2 * (rows - 1)))
+    faces = (np.array(local)[None] + (np.arange(count) * per)[:, None, None]).reshape(-1, 3)
+    fp = fold_point(roots)[:, None, :]
+    base_v, base_c = fp + FOLD * (verts - fp), fp + FOLD * (centre - fp)
+    o = new_part(name, lod, base_v.reshape(-1, 3), faces, "Beard", bpy.data.materials["M_Pirate_Beard"], centre.reshape(-1, 3)[:, 2])
+    me = o.data
+    set_uv(me, uv)
+    set_point(me, "hair", hair)
+    set_point(me, "centre", base_c)
+    set_point(me, "female_co", verts)
+    set_point(me, "female_centre", centre)
+    # (the colours stage 4 gives its hairs, for Blender's own renders: brown, darker at the root)
+    base = np.array([0.052, 0.030, 0.019]) * (0.35 + 1.6 * ((seeds * 7.31) % 1.0))[:, None]
+    col = np.repeat(base, per, 0) * (0.25 + 0.75 * np.clip(tt.reshape(-1) / 0.4, 0, 1) + 0.5 * tt.reshape(-1) ** 2)[:, None]
+    ca = me.color_attributes.new("HairColour", "FLOAT_COLOR", "POINT")
+    ca.data.foreach_set("color", np.c_[col, np.ones(len(col))].astype(np.float32).ravel())
+    log("WOMAN %s: %d hairs, %d vertices" % (name, count, len(me.vertices)))
+
+
+def long_locks(name, lod, curves, roots, texel):
+    """The undercoat: broad flat locks lying on her (facing out from her middle), both sides (their own vertices, so the
+    normals don't cancel)."""
+    count, rows = curves.shape[0], curves.shape[1]
+    tang = np.gradient(curves, axis=1)
+    tang /= np.maximum(np.linalg.norm(tang, axis=2), 1e-9)[..., None]
+    up = curves.copy()
+    up[..., 1] -= np.where(curves[..., 2] > 1.60, -0.005, spine_y(curves[..., 2]))
+    up[..., 2] = 0.0
+    across = np.cross(tang, up)
+    across /= np.maximum(np.linalg.norm(across, axis=2), 1e-9)[..., None]
+    t = np.linspace(0, 1, rows)
+    width = 0.009 * (1.0 - 0.6 * t)
+    left = curves - across * width[None, :, None]
+    right = curves + across * width[None, :, None]
+    one = np.stack([left, right], 2).reshape(count, rows * 2, 3)   # (row k: 2k left, 2k+1 right)
+    verts = np.concatenate([one, one], 1)                         # (and again for the back)
+    per = rows * 4
+    local = []
+    for k in range(rows - 1):
+        a, b, c, d = 2 * k, 2 * k + 1, 2 * k + 3, 2 * k + 2
+        local += [(a, b, c), (a, c, d)]
+        o2 = rows * 2
+        local += [(o2 + a, o2 + c, o2 + b), (o2 + a, o2 + d, o2 + c)]
+    faces = (np.array(local)[None] + (np.arange(count) * per)[:, None, None]).reshape(-1, 3)
+    fp = fold_point(roots)[:, None, :]
+    base_v = fp + FOLD * (verts - fp)
+    o = new_part(name, lod, base_v.reshape(-1, 3), faces, "Pirate", bpy.data.materials["M_Pirate_Body"], verts.reshape(-1, 3)[:, 2])
+    me = o.data
+    set_uv(me, np.tile(texel, (len(me.vertices), 1)))
+    set_point(me, "female_co", verts)
+    log("WOMAN %s: %d locks, %d vertices" % (name, count, len(me.vertices)))
+
+
+def load_current(name):
+    """The texture in Textures/ as it is now (0..1 floats, rows bottom to top as Blender keeps them)."""
+    img = bpy.data.images.load(os.path.join(TEX, name + ".png"), check_existing=False)
+    img.colorspace_settings.name = "Non-Color"
+    w, h = img.size
+    px = np.empty(w * h * 4, np.float32)
+    img.pixels.foreach_get(px)
+    bpy.data.images.remove(img)
+    return px.reshape(h, w, 4)
+
+
+def paint_right_eye():
+    """The skin round the right eye was baked under the patch (dark, and the socket's insides): it is painted again as
+    the left eye's skin, mirrored. On a man the patch covers all of it."""
+    E = EYE_L * np.array([-1.0, 1.0, 1.0])
+    patch = mesh_co(bpy.data.objects["EyePatch"])
+    cup = patch[(patch[:, 1] < -0.08) & (patch[:, 0] < 0)]
+    log("EYE the patch reaches %.1f cm from the right eye's middle (repainted up to 3.0)" % (np.linalg.norm(cup - E, axis=1).max() * 100))
+    pos, oid = bake_positions()
+    head = oid == 1
+    r_dst = np.linalg.norm(pos - E, axis=-1)
+    dst = head & (pos[..., 0] < 0) & (pos[..., 1] < -0.06) & (r_dst < 0.030)
+    r_src = np.linalg.norm(pos - EYE_L, axis=-1)
+    src = head & (pos[..., 0] > 0) & (pos[..., 1] < -0.06) & (r_src < 0.036)
+    tree = KDTree(int(src.sum()))
+    for i, p in enumerate(pos[src]):
+        tree.insert((-p[0], p[1], p[2]), i)
+    tree.balance()
+    near = np.array([tree.find(tuple(p))[1] for p in pos[dst]])
+    w = ss(0.030, 0.024, r_dst[dst])[:, None]
+    for name, flat in (("T_Pirate_Body_BaseColor", None), ("T_Pirate_Body_Mask", None), ("T_Pirate_Body_Normal", (0.5, 0.5, 1.0, 1.0))):
+        tex = load_current(name)
+        new = tex[src][near] if flat is None else np.tile(np.array(flat, np.float32), (len(near), 1))
+        if name == "T_Pirate_Body_Mask":
+            tex[dst] = np.where(w > 0.5, new, tex[dst])  # (the surface's kind isn't blended)
+        else:
+            tex[dst] = tex[dst] * (1.0 - w) + new * w
+        write_png(name, np.clip(np.round(tex * 255.0), 0, 255).astype(np.uint8))
+    log("EYE repainted %d texels round the right eye from %d round the left" % (dst.sum(), src.sum()))
+    for img in bpy.data.images:
+        if img.filepath and os.path.basename(bpy.path.abspath(img.filepath)).startswith("T_Pirate_Body_"):
+            img.reload()
+
+
+def make_woman():
+    make_eye_r()
+    make_lids_r()
+    for o in [o for o in bpy.data.objects if base_name(o) in LONG_HAIR]:
+        bpy.data.objects.remove(o)
+    scalp = bvh_of(["Head", "HairBack"])
+    body = bvh_of(["Head", "HairBack", "Kerchief", "Torso", "Coat", "Collar"])
+    texel = hair_texel()
+    log("WOMAN hair texel %s" % np.round(texel, 4))
+    rng = np.random.default_rng(31)
+    guides = hang(body, rng, 120, LONG_SEGMENTS[0], scalp)
+    for lod in (0, 1):
+        curves, roots = hang(body, rng, LONG_COUNT[lod], LONG_SEGMENTS[lod], scalp, guides)
+        long_strands("LongHairStrands" + ("_LOD%d" % lod if lod else ""), lod, curves, roots, rng)
+    for lod in (0, 1, 2):
+        curves, roots = hang(body, rng, LOCKS[lod], LOCK_SEGMENTS[lod], scalp, guides, pull=0.8, lay=(0.0022, 0.0), around=70.0)
+        # (under the hairs, and none in front of the ears: a flat lock beside her face reads as a ribbon)
+        long_locks("LongHair" + ("_LOD%d" % lod if lod else ""), lod, curves, roots, texel)
+
+
+# =====================================================================================================================
+# 6. The collar (user, 2026-12-13: "the collar is not part of the skin")
+# =====================================================================================================================
+# The neckerchief went round the neck at the skin's own height, under it at the sides and the back: only its front showed,
+# like a patch painted on the neck with a ragged top. The collar is a band of the same dotted navy cloth all the way round,
+# 3 mm clear of the skin and the neckerchief, with a rolled top edge tucked in to the neck (higher in front, lower behind,
+# its foot inside the coat), on its own piece of the Body atlas. The neckerchief's ragged top is tucked down under it; its
+# front hangs below as before. It is a part like any other: the shape keys move it with the neck.
+COLLAR_GAP = 0.003
+
+
+def collar_line(th):
+    """(foot, top) of the collar at angle th round the neck (0 in front)."""
+    c = math.cos(th)
+    return 1.533 - 0.008 * c, 1.586 + 0.006 * c
+
+
+def neck_radius(bvhs, th, z):
+    d = Vector((math.sin(th), -math.cos(th), 0.0))
+    start = Vector((0.0, -0.004, z)) + d * 0.25
+    r = 0.0
+    for b in bvhs:
+        loc, _, _, dist = b.ray_cast(start, -d, 0.25)
+        if loc is not None:
+            r = max(r, 0.25 - dist)
+    return r
+
+
+def collar_block():
+    """Where the collar's cloth goes in the Body atlas (texels: x, y, w, h); found once, then kept in the .blend."""
+    if "looks_collar_block" in bpy.context.scene:
+        return [int(v) for v in bpy.context.scene["looks_collar_block"]]
+    grid = atlas_coverage()
+    for w, h in ((48, 8), (32, 6), (24, 5)):
+        try:
+            x, y = find_free(grid, w, h, [])
+        except RuntimeError:
+            continue
+        block = [x * 8, y * 8, w * 8, h * 8]
+        bpy.context.scene["looks_collar_block"] = block
+        return block
+    raise RuntimeError("no room in the Body atlas for the collar")
+
+
+def make_collar():
+    for o in [o for o in bpy.data.objects if base_name(o) == "Collar"]:
+        bpy.data.objects.remove(o)
+    # Under the collar the neckerchief lies on the skin (its front hangs below as it was), and its top is tucked down.
+    tme = bpy.data.objects["Torso"].data
+    tme.calc_loop_triangles()
+    torso = BVHTree.FromPolygons([v.co[:] for v in tme.vertices], [t.vertices[:] for t in tme.loop_triangles])
+    for lod in range(3):
+        k = lod_object("Kerchief", lod)
+        P = mesh_co(k)
+        th = np.arctan2(P[:, 0], -(P[:, 1] + 0.004))
+        line = np.array([collar_line(t) for t in th])
+        r = np.hypot(P[:, 0], P[:, 1] + 0.004)
+        w = ss(line[:, 0] - 0.006, line[:, 0] + 0.004, P[:, 2])  # (gathered in under the collar's foot)
+        for i in np.nonzero(w > 0.0)[0]:
+            skin = neck_radius([torso], th[i], P[i, 2])
+            if skin > 0.0 and r[i] > skin + 0.0008:
+                f = 1.0 - w[i] * (1.0 - (skin + 0.0008) / r[i])
+                P[i, 0] *= f
+                P[i, 1] = -0.004 + (P[i, 1] + 0.004) * f
+        P[:, 2] = np.minimum(P[:, 2], line[:, 1] - 0.002)
+        k.data.vertices.foreach_set("co", P.astype(np.float32).ravel())
+        k.data.update()
+    bvhs = []
+    for name in ("Torso", "Kerchief"):
+        o = bpy.data.objects[name]
+        me = o.data
+        me.calc_loop_triangles()
+        bvhs.append(BVHTree.FromPolygons([v.co[:] for v in me.vertices], [t.vertices[:] for t in me.loop_triangles]))
+    bx, by, bw, bh = collar_block()
+    m = 4
+    for lod, (cols, rows) in enumerate(((128, 9), (64, 6), (32, 4))):
+        ths = np.linspace(-math.pi, math.pi, cols + 1)      # (from the back round to the back: a seam there)
+        prof = []                                          # per column: list of (z, r)
+        for th in ths:
+            foot, top = collar_line(th)
+            zs = np.linspace(foot, top, rows)
+            R = np.array([neck_radius(bvhs, th, z) for z in zs])
+            prof.append((zs, R))
+        Rall = np.array([p[1] for p in prof])
+        for _ in range(3):                                 # (smooth round the neck: no bumps from the mesh under it)
+            Rall[:-1] = 0.25 * np.roll(Rall[:-1], 1, 0) + 0.5 * Rall[:-1] + 0.25 * np.roll(Rall[:-1], -1, 0)
+            Rall[-1] = Rall[0]
+        verts, uvs, anchors = [], [], []
+        nrow = rows + 3
+        for c, th in enumerate(ths):
+            zs, R = prof[c][0], Rall[c]
+            ring = [(zs[0] - 0.0012, R[0] + 0.0004)]
+            ring += [(z, r + COLLAR_GAP) for z, r in zip(zs, R)]
+            ring += [(zs[-1] + 0.0014, R[-1] + 0.0020), (zs[-1] + 0.0010, R[-1] + 0.0004)]
+            under = [R[0]] + list(R) + [R[-1], R[-1]]
+            for (z, _), r in zip(ring, under):
+                anchors.append((math.sin(th) * r, -0.004 - math.cos(th) * r, z))
+            arc = np.concatenate([[0.0], np.cumsum([math.hypot(ring[k + 1][0] - ring[k][0], ring[k + 1][1] - ring[k][1]) for k in range(len(ring) - 1)])])
+            arc /= arc[-1]
+            for (z, r), a in zip(ring, arc):
+                verts.append((math.sin(th) * r, -0.004 - math.cos(th) * r, z))
+                uvs.append(((bx + m + (c / cols) * (bw - 2 * m)) / 4096.0, (by + m + a * (bh - 2 * m)) / 4096.0))
+        faces = []
+        for c in range(cols):
+            for k in range(nrow - 1):
+                a, b = c * nrow + k, (c + 1) * nrow + k
+                faces.append((a, b, b + 1, a + 1))
+        name = "Collar" if lod == 0 else "Collar_LOD%d" % lod
+        me = bpy.data.meshes.new(name)
+        me.from_pydata(verts, [], faces)
+        me.update()
+        # (outwards: the first face's normal should point away from the neck)
+        f0 = me.polygons[nrow // 2]
+        if f0.normal.dot(Vector((f0.center.x, f0.center.y + 0.004, 0.0))) < 0:
+            me.flip_normals()
+        for pl in me.polygons:
+            pl.use_smooth = True
+        layer = me.uv_layers.new(name="UVMap")
+        lv = np.empty(len(me.loops), np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        layer.data.foreach_set("uv", np.array(uvs, np.float32)[lv].ravel())
+        o = bpy.data.objects.new(name, me)
+        LODS[lod].objects.link(o)
+        rig = bpy.data.objects["PirateRig"]
+        o.parent = rig
+        o.modifiers.new("Armature", "ARMATURE").object = rig
+        o["section"], o["atlas"], o["lod"], o["bake_from"] = "Pirate", "Body", lod, ""
+        me.materials.append(bpy.data.materials["M_Pirate_Body"])
+        set_point(me, "collar_anchor", np.array(anchors))  # (the skin under each vertex: make_shapes moves it as that moves)
+        # Skin weights from the nearest bit of the neck.
+        torso = lod_object("Torso", lod)
+        tco = mesh_co(torso)
+        kd = KDTree(len(tco))
+        for i, p in enumerate(tco):
+            kd.insert(p, i)
+        kd.balance()
+        names = {g.index: g.name for g in torso.vertex_groups}
+        groups = {}
+        for i, p in enumerate(verts):
+            _, j, _ = kd.find(p)
+            for g in torso.data.vertices[j].groups:
+                if g.weight > 0.0:
+                    vg = groups.get(g.group) or o.vertex_groups.new(name=names[g.group])
+                    groups[g.group] = vg
+                    vg.add([i], g.weight, "REPLACE")
+        log("COLLAR %s: %d vertices" % (name, len(verts)))
+
+
+def paint_collar():
+    """The collar's cloth: the neckerchief's navy with its white dots, on its own block of the Body atlas."""
+    bx, by, bw, bh = collar_block()
+    bc, mk = load_current("T_Pirate_Body_BaseColor"), load_current("T_Pirate_Body_Mask")
+    me = bpy.data.objects["Kerchief"].data
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers["UVMap"].data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2)
+    ij = np.clip((uv * 4096).astype(int), 0, 4095)
+    cols, rough = bc[ij[:, 1], ij[:, 0], :3], mk[ij[:, 1], ij[:, 0], 0]
+    navy = cols[:, 2] > cols[:, 0] * 1.15
+    base = np.median(cols[navy], 0)
+    lum = cols @ np.array([0.2126, 0.7152, 0.0722])
+    dot = cols[lum >= np.percentile(lum, 97)].mean(0)
+    r = float(np.median(rough[navy]))
+    log("COLLAR navy %s, dots %s, roughness %.2f" % (np.round(base, 3), np.round(dot, 3), r))
+    yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float64)
+    v = (yy - 4) / max(bh - 8, 1)
+    rng = np.random.default_rng(5)
+    noise = rng.normal(0.0, 1.0, (bh // 4 + 2, bw // 4 + 2))
+    noise = np.kron(noise, np.ones((4, 4)))[:bh, :bw]
+    col = base[None, None] * (1.0 + 0.035 * noise[..., None])
+    col *= (0.82 + 0.18 * ss(0.0, 0.2, v) * ss(1.0, 0.82, v))[..., None]   # (a little shade into the folds at its edges)
+    row = np.floor(yy / 10.0)
+    dx = (xx + 5.5 * (row % 2)) % 11.0 - 5.5
+    dy = (yy % 10.0) - 5.0
+    dots = ss(2.0, 1.2, np.hypot(dx, dy)) * ss(0.05, 0.15, v) * ss(0.95, 0.85, v)
+    col = col * (1.0 - dots[..., None]) + dot[None, None] * dots[..., None]
+    sl = (slice(by, by + bh), slice(bx, bx + bw))
+    bc[sl + (slice(0, 3),)] = np.clip(col, 0, 1)
+    bc[sl + (3,)] = 1.0
+    mk[sl] = np.array([r, 0.0, (pc.CLS_COTTON + 0.5) / 16.0, 0.0], np.float32)
+    nm = load_current("T_Pirate_Body_Normal")
+    nm[sl] = np.array([0.5, 0.5, 1.0, 1.0], np.float32)
+    for name, tex in (("T_Pirate_Body_BaseColor", bc), ("T_Pirate_Body_Mask", mk), ("T_Pirate_Body_Normal", nm)):
+        write_png(name, np.clip(np.round(tex * 255.0), 0, 255).astype(np.uint8))
+    log("COLLAR painted %dx%d texels at %d,%d" % (bw, bh, bx, by))
+
+
 if ONLY in ("", "head"):
     shape_head()
 
-if ONLY in ("", "head", "shapes"):
+if ONLY in ("", "head", "shapes", "woman", "collar"):
+    close_pinholes()
+    make_collar()
+
+if ONLY in ("", "head", "shapes", "woman", "collar"):
+    make_woman()
+
+if ONLY in ("", "head", "shapes", "woman", "collar"):
     make_shapes()
 
 if ONLY in ("", "face", "skin"):
     even_beard_skin()
 
-if ONLY in ("", "face", "head", "shapes"):
+if ONLY in ("", "face", "skin", "woman"):
+    paint_right_eye()
+
+if ONLY in ("", "face", "skin", "collar"):
+    paint_collar()
+
+if ONLY in ("", "face", "head", "shapes", "woman", "collar"):
     pc.set_active(bpy.data.objects["PirateRig"])
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(pc.ROOT, "Pirate.blend"), compress=True, relative_remap=True)
     log("saved Pirate.blend")

@@ -1871,6 +1871,7 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 		}
 		UpdateTour();
 		KeepCameraOutOfCrowns(DeltaSeconds);
+		HidePlayerFromInsideCamera();
 		HandleGameKeys();
 	}
 }
@@ -3312,6 +3313,13 @@ void AProceduralOceanWorld::BuildPirateStops()
 		// The menu's Character page, with the player dressed two ways (the screenshot keeps the menu).
 		TourStops.Add({ TEXT("P12_CharacterPage"), FVector::ZeroVector, FRotator::ZeroRotator });
 		TourStops.Add({ TEXT("P12_CharacterPage2"), FVector::ZeroVector, FRotator::ZeroRotator });
+		// The player close up, dressed tall, heavy and strong: the belly from the front and from the side, and what their
+		// own camera sees with its arm pulled in (backed against a wall, a rock or a tree). Placed when they come up.
+		TourStops.Add({ TEXT("P13_PlayerBelly"), FVector(1.0, 0.0, 0.0), FRotator::ZeroRotator });
+		TourStops.Add({ TEXT("P13_PlayerBellySide"), FVector(1.0, 0.0, 0.0), FRotator::ZeroRotator });
+		TourStops.Add({ TEXT("P13_PlayerCamClose"), FVector(1.0, 0.0, 0.0), FRotator::ZeroRotator });
+		TourStops.Add({ TEXT("P13_PlayerCamNear"), FVector(1.0, 0.0, 0.0), FRotator::ZeroRotator });
+		TourStops.Add({ TEXT("P13_PlayerCamIn"), FVector(1.0, 0.0, 0.0), FRotator::ZeroRotator });
 	}
 	// -OceanWorldTourOnly=P9+P10: only the stops whose names start like one of these.
 	FString Only;
@@ -3611,6 +3619,37 @@ void AProceduralOceanWorld::UpdateTour()
 		const FVector At = PC->GetPawn()->GetActorLocation() + FVector(0, 0, 10.0);
 		TourStops[TourIndex].Location = At + PC->GetPawn()->GetActorForwardVector().GetSafeNormal2D() * 300.0 + FVector(0, 0, 30.0);
 		TourStops[TourIndex].Rotation = (At - TourStops[TourIndex].Location).Rotation();
+	}
+	if (StopName.StartsWith(TEXT("P13_")) && PC->GetPawn())
+	{
+		APawn* Pawn = PC->GetPawn();
+		FPirateLook L;
+		L.Height = 1.f;
+		L.Weight = 1.f;
+		L.Muscle = 1.f;
+		L.Hair = 4;
+		SetPlayerLook(L, false);
+		const FVector Fw = Pawn->GetActorForwardVector().GetSafeNormal2D();
+		const FVector Rt = FVector::CrossProduct(FVector::UpVector, Fw);
+		const ACharacter* Char = Cast<ACharacter>(Pawn);
+		const double Feet = Pawn->GetActorLocation().Z - (Char ? Char->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 90.0);
+		const FVector Belly(Pawn->GetActorLocation().X, Pawn->GetActorLocation().Y, Feet + 125.0);
+		if (StopName.StartsWith(TEXT("P13_PlayerBelly")))
+		{
+			const FVector Cam = StopName == TEXT("P13_PlayerBelly") ? Belly + Fw * 60.0 + FVector(0, 0, 10.0) : Belly + Rt * 60.0 + Fw * 25.0;
+			TourStops[TourIndex].Location = Cam;
+			TourStops[TourIndex].Rotation = (Belly - Cam).Rotation();
+		}
+		else if (USpringArmComponent* Arm = Pawn->FindComponentByClass<USpringArmComponent>())
+		{
+			// Their own camera, from behind, close (he should show), then with its arm all but gone (he should not).
+			Arm->TargetArmLength = StopName == TEXT("P13_PlayerCamIn") ? 0.f : (StopName == TEXT("P13_PlayerCamNear") ? 30.f : 90.f);
+			PC->SetControlRotation(FRotator(-12.f, Fw.Rotation().Yaw, 0.f));
+			PC->SetViewTarget(Pawn);
+			UE_LOG(LogOceanWorldActor, Display, TEXT("%s: arm at %s (pawn %s), length %.0f, socket %s, target %s, probe %.0f"), *StopName, *Arm->GetComponentLocation().ToString(),
+				*Pawn->GetActorLocation().ToString(), Arm->TargetArmLength, *Arm->SocketOffset.ToString(), *Arm->TargetOffset.ToString(), Arm->ProbeSize);
+			return;
+		}
 	}
 	if (TourStops[TourIndex].Season >= 0.f && SkyCycle)
 	{
@@ -5242,6 +5281,45 @@ void AProceduralOceanWorld::KeepCameraOutOfCrowns(float DeltaSeconds)
 	const float Length = FMath::FInterpTo(Arm->TargetArmLength, Want, DeltaSeconds, Want < Arm->TargetArmLength ? 12.f : 3.5f);
 	Arm->TargetArmLength = FMath::IsNearlyEqual(Length, Want, 1.f) ? Want : Length;
 	CrownArmSet = Arm->TargetArmLength;
+}
+
+void AProceduralOceanWorld::HidePlayerFromInsideCamera()
+{
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const ACharacter* Char = PC ? Cast<ACharacter>(PC->GetPawn()) : nullptr;
+	USkeletalMeshComponent* Body = Char ? Char->GetMesh() : nullptr;
+	if (!Body || !PC->PlayerCameraManager)
+	{
+		return;
+	}
+	bool bHide = false;
+	if (PC->GetViewTarget() == Char)
+	{
+		// Where the camera is in his own space (cm as modelled: his size on the Character page divides out; he faces
+		// +Y, the origin between his feet). Inside an upright oval round him, as wide as his arms and as deep as his
+		// belly and coat tails plus the camera's near clip, he would be cut open; a little further out he shows again.
+		const FVector C = Body->GetComponentTransform().InverseTransformPosition(PC->PlayerCameraManager->GetCameraLocation());
+		const double Oval = FMath::Square(C.X / 46.0) + FMath::Square(C.Y / 34.0);
+		const bool bTall = C.Z > -12.0 && C.Z < 205.0;
+		bHide = bTall && Oval < (bPlayerHiddenFromCamera ? 1.25 : 1.0);
+	}
+	if (bHide == bPlayerHiddenFromCamera)
+	{
+		return;
+	}
+	bPlayerHiddenFromCamera = bHide;
+	// Only from the player's own view (the Character page and other cameras still see him), keeping his shadow.
+	TArray<USceneComponent*> Parts;
+	Body->GetChildrenComponents(true, Parts);
+	Parts.Add(Body);
+	for (USceneComponent* Part : Parts)
+	{
+		if (UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(Part))
+		{
+			Prim->SetCastHiddenShadow(true);
+			Prim->SetOwnerNoSee(bHide);
+		}
+	}
 }
 
 bool AProceduralOceanWorld::HasRoots(const FProcFoliageType& Type) const

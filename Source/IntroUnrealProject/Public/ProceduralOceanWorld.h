@@ -703,6 +703,12 @@ private:
 	double NearCrownsTime = 0.0;
 	float CrownArmSet = -1.f;  // the camera arm's length as we last set it
 	float CrownArmFull = 0.f;  // and as it is when there is nothing in the way
+	/**
+	 * Hides the player's pirate from their own camera while the camera is inside him or right up against him (its arm
+	 * pulled in by a wall, a tree, or the ground when they look up), where it would show his insides. His shadow stays.
+	 */
+	void HidePlayerFromInsideCamera();
+	bool bPlayerHiddenFromCamera = false;
 	/** True for the trees, whose roots are laid along the slope of the ground (two custom floats per instance, see M_OW_Vegetation). */
 	bool HasRoots(const FProcFoliageType& Type) const;
 	/**

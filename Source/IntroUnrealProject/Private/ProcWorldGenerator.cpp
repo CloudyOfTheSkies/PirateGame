@@ -130,9 +130,9 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 	bPlanet = !Settings.bEndless && Settings.WorldSizeKm > FProcWorldSettings::RegionSizeKm + 0.5f;
 	PlanetHalfM = bPlanet ? double(Settings.WorldSizeKm) * 500.0 : HalfSizeM;
 	// The origin (where the player starts) is 35 to 55 degrees north, by the seed: the planet's middle, on the equator,
-	// is that far south of it. A planet of 1,000 km and more is the Earth (its continents): twice as wide as it is tall,
-	// so a degree of longitude is as long as one of latitude, its west and east edges out in the Pacific (along the
-	// Alaska-Yukon border, 141 W), and the start a little off a real coast (ChooseEarthStart).
+	// is that far south of it. A planet of 1,000 km and more has continents like the Earth's: it is twice as wide as it
+	// is tall, so a degree of longitude is as long as one of latitude, its west and east edges cross as little land as
+	// they can, and the start is a little off a coast (ChooseEarthStart).
 	{
 		FProcRandom R(FProcNoise::Hash(uint32(Settings.Seed), 0x57A7u));
 		StartLatDeg = 35.0 + 20.0 * R.Unit();
@@ -143,8 +143,11 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 	LatitudeHalfM = bPlanet ? PlanetHalfM : double(FProcWorldSettings::DefaultWorldSizeKm) * 500.0;
 	PlanetHalfYM = bEarthContinents ? PlanetHalfM * 2.0 : PlanetHalfM;
 	LongitudeHalfM = bPlanet ? PlanetHalfYM : LatitudeHalfM;
+	Continents.Reset();
 	if (bEarthContinents)
 	{
+		Continents = MakeShared<FEarthLikeMap, ESPMode::ThreadSafe>();
+		Continents->Build(Settings.Seed);
 		ChooseEarthStart();
 	}
 	PlanetCenterXm = bPlanet ? -StartLatDeg / 90.0 * PlanetHalfM : 0.0;
@@ -195,7 +198,7 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 
 	// A planet's continents, now the sea level they rise out of is known (they stay out of the region square, so the
 	// calibration above is the islands' alone).
-	NumContinents = bEarthContinents ? 7 : 0;
+	NumContinents = Continents.IsValid() ? Continents->GetContinentCount() : 0;
 	bContinentsReady = bEarthContinents;
 
 	// The range field's usual gradient on land (see ClimateRaw).
@@ -318,22 +321,22 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 void FProcWorldGenerator::ChooseEarthStart()
 {
 	using namespace ProcWorldGen;
-	// Somewhere at sea 15 to 60 km off a real coast, between 35 and 55 degrees north, out of the Black Sea and the
-	// Caspian and away from the planet's edges (the seed picks; the first spot that fits).
+	// Somewhere at sea 15 to 60 km off a coast, between 35 and 55 degrees north, out of the inland seas and away from
+	// the planet's edges (the seed picks; the first spot that fits). The edges go where the fewest land masses are cut.
 	const double Scale = PlanetHalfM / 6371000.0;
 	const double Lat0 = StartLatDeg;
 	FProcRandom R(FProcNoise::Hash(uint32(Settings.Seed), 0xEA27u));
-	WestEdgeLonDeg = -141.0;
+	WestEdgeLonDeg = Continents->GetQuietestMeridian();
 	for (int32 Try = 0; Try < 20000; ++Try)
 	{
 		const double Lat = Try < 6000 ? FMath::Clamp(Lat0 + (R.Unit() - 0.5) * 4.0, 35.0, 55.0) : 35.0 + 20.0 * R.Unit();
 		const double Lon = -180.0 + 360.0 * R.Unit();
 		const double EdgeGap = FMath::Abs(FMath::Fmod(Lon - WestEdgeLonDeg + 540.0, 360.0) - 180.0);
-		if (EdgeGap > 170.0 || EarthMap::IsInlandSea(Lat, Lon))
+		if (EdgeGap < 30.0 || Continents->IsInlandSea(Lat, Lon))
 		{
 			continue;
 		}
-		const double Inside = EarthMap::InsideDeg(Lat, Lon) * MetresPerDeg();
+		const double Inside = Continents->InsideDeg(Lat, Lon) * MetresPerDeg();
 		if (Inside > -15000.0 * Scale || Inside < -60000.0 * Scale)
 		{
 			continue;
@@ -344,21 +347,22 @@ void FProcWorldGenerator::ChooseEarthStart()
 		const double Here = ContinentInsideM(0.0, 0.0, false);
 		if (Here < -12000.0 * Scale && Here > -70000.0 * Scale)
 		{
-			return;
+			break;
 		}
+		// (Hardly ever: a world with no coast at those latitudes starts in the open sea, in the middle.)
+		StartLonDeg = WestEdgeLonDeg + 180.0;
 	}
-	// (Never happens with the real map: somewhere in the Bay of Biscay.)
-	StartLatDeg = 45.3;
-	StartLonDeg = -2.5;
+	// East of the west edge, within the 360 degrees round from it.
+	StartLonDeg = WestEdgeLonDeg + FMath::Fmod(FMath::Fmod(StartLonDeg - WestEdgeLonDeg, 360.0) + 360.0, 360.0);
 }
 
 bool FProcWorldGenerator::FindContinentShoreM(double FromXm, double FromYm, double& OutXm, double& OutYm) const
 {
-	if (!bEarthContinents)
+	if (!Continents.IsValid())
 	{
 		return false;
 	}
-	// The nearest point a little inside a real coast on the planet (a quarter-degree search of the map), then out from
+	// The nearest point a little inside a coast on the planet (a quarter-degree search of the map), then out from
 	// there along the way from the start point until there is dry land a couple of km in.
 	const double MPD = MetresPerDeg();
 	FVector2D Best(0.0, 0.0);
@@ -375,7 +379,7 @@ bool FProcWorldGenerator::FindContinentShoreM(double FromXm, double FromYm, doub
 			{
 				continue;
 			}
-			const double In = EarthMap::InsideDeg(Lat, Lon);
+			const double In = Continents->InsideDeg(Lat, Lon);
 			if (In > 0.08 && In < 0.6 && PlanetEdgeDistance(Xm, Ymw) < 0.95)
 			{
 				Best = FVector2D(Xm, Ymw);
@@ -408,19 +412,19 @@ bool FProcWorldGenerator::FindContinentShoreM(double FromXm, double FromYm, doub
 double FProcWorldGenerator::ContinentInsideM(double Xm, double Ym, bool bFade) const
 {
 	using namespace ProcWorldGen;
-	if (!bEarthContinents)
+	if (!Continents.IsValid())
 	{
 		return -1e9;
 	}
 	const double Scale = PlanetHalfM / 6371000.0;
-	// The map's coasts, made more ragged: bays, headlands and coves, warped at three scales.
+	// The coasts, made more ragged: bays, headlands and coves, warped at three scales.
 	const double F1 = 1.0 / (420000.0 * Scale), F2 = 1.0 / (110000.0 * Scale), F3 = 1.0 / (28000.0 * Scale);
 	const double Wx = Xm + Scale * (55000.0 * Noise.Fbm2(Xm * F1 + 3.1, Ym * F1 - 7.7, 3) + 16000.0 * Noise.Fbm2(Xm * F2 - 12.4, Ym * F2 + 4.6, 3)
 		+ 5000.0 * Noise.Fbm2(Xm * F3 + 9.9, Ym * F3 + 1.7, 2));
 	const double Wy = Ym + Scale * (55000.0 * Noise.Fbm2(Xm * F1 - 15.2, Ym * F1 + 2.9, 3) + 16000.0 * Noise.Fbm2(Xm * F2 + 6.8, Ym * F2 - 9.3, 3)
 		+ 5000.0 * Noise.Fbm2(Xm * F3 - 4.4, Ym * F3 - 13.6, 2));
 	const double MPD = MetresPerDeg();
-	double Dm = EarthMap::InsideDeg(FMath::Clamp(StartLatDeg + Wx / MPD, -90.0, 90.0), StartLonDeg + Wy / MPD) * MPD;
+	double Dm = Continents->InsideDeg(FMath::Clamp(StartLatDeg + Wx / MPD, -90.0, 90.0), StartLonDeg + Wy / MPD) * MPD;
 	// The start's own island stays an island (the coast is never closer than a dozen km to it).
 	if (bFade)
 	{
@@ -776,7 +780,7 @@ double FProcWorldGenerator::GetLongitudeDeg(double Ycm) const
 	double Lon = Ycm * 0.01 / (BuildsRoundPlayer() ? LongitudeHalfM : HalfSizeM) * 180.0;
 	if (bEarthContinents)
 	{
-		// (The real longitude: the world's west edge is out in the Pacific, so it goes past 180 east and comes round.)
+		// (The longitude round the globe: the world's west edge is somewhere out at sea, so it goes past 180 east and comes round.)
 		Lon = FMath::Fmod(StartLonDeg + Lon + 540.0, 360.0);
 		return (Lon < 0.0 ? Lon + 360.0 : Lon) - 180.0;
 	}

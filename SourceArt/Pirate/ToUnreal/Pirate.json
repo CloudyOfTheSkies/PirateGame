@@ -168,8 +168,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 52195,
-     "triangles": 97337
+     "vertices": 57211,
+     "triangles": 103993
     },
     {
      "name": "Coat",
@@ -183,8 +183,8 @@
     },
     {
      "name": "Beard",
-     "vertices": 188320,
-     "triangles": 154080
+     "vertices": 281820,
+     "triangles": 236580
     },
     {
      "name": "CoatSim",
@@ -198,8 +198,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 19033,
-     "triangles": 33010
+     "vertices": 21316,
+     "triangles": 35690
     },
     {
      "name": "Coat",
@@ -213,8 +213,8 @@
     },
     {
      "name": "Beard",
-     "vertices": 34160,
-     "triangles": 24400
+     "vertices": 47660,
+     "triangles": 34900
     }
    ]
   },
@@ -223,8 +223,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 6720,
-     "triangles": 11055
+     "vertices": 7961,
+     "triangles": 12296
     },
     {
      "name": "Coat",

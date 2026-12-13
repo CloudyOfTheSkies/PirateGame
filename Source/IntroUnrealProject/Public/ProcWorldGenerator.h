@@ -383,8 +383,8 @@ private:
 	bool IsOpen() const { return Settings.bEndless || bPlanet; }
 
 	/**
-	 * A planet of 1,000 km or more has the Earth's continents (EarthMap.h), laid out on it latitude for latitude: picks
-	 * where on them the player starts (at sea a little off a real coast, 35 to 55 degrees north, by the seed).
+	 * A planet of 1,000 km or more has continents like the Earth's, made up from the seed (EarthMap.h) and laid out on it
+	 * latitude for latitude: picks where the player starts (at sea a little off a coast, 35 to 55 degrees north).
 	 */
 	void ChooseEarthStart();
 	/** How far (m) inside the coast of a continent a point is: negative at sea. bFade keeps the start's island clear. */
@@ -392,6 +392,7 @@ private:
 	/** Metres per degree of latitude (and of longitude: the planet's map is twice as wide as it is tall). */
 	double MetresPerDeg() const { return LatitudeHalfM / 90.0; }
 	bool bEarthContinents = false;
+	TSharedPtr<class FEarthLikeMap, ESPMode::ThreadSafe> Continents;
 	int32 NumContinents = 0;
 	/** Off while the coast is calibrated on the islands alone. */
 	bool bContinentsReady = false;

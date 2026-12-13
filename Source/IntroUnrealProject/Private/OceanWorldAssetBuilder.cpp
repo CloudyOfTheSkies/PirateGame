@@ -4143,6 +4143,10 @@ UMaterial* BuildBlenderPirateMaterial(UTexture2D* BaseColor, UTexture2D* NormalM
 		return T;
 	};
 	auto* BC = TexParam(TEXT("BaseColorTex"), BaseColor);
+	// The same colour two mip levels softer: a woman's skin is taken from it, so the man's painted wrinkles fade.
+	auto* BCSoft = TexParam(TEXT("BaseColorSoftTex"), BaseColor);
+	BCSoft->MipValueMode = TMVM_MipBias;
+	BCSoft->ConstMipValue = 2;
 	auto* NM = TexParam(TEXT("NormalTex"), NormalMap);
 	auto* MK = TexParam(TEXT("MaskTex"), Mask);
 	auto* ToWorld = G.Add<UMaterialExpressionTransform>(-1000);
@@ -4187,6 +4191,10 @@ if (chest)
 }
 else if (skinlike)
 {
+	if (c == 1)
+	{
+		col = lerp(col, BCSoft, 0.85 * female); // (smooth skin: the painted wrinkles are his)
+	}
 	col *= Skin.rgb;
 	// Stubble where the beard grows (the mask's alpha), darkest under a full beard, dotted when short.
 	float stub = Mask.a * (0.55 * saturate(Hair.a * 4.0) + 0.35 * Hair.a);
@@ -4211,8 +4219,8 @@ else if (c == 2 && Coat.a > 0.0)
 float3 dpdx = ddx(WP);
 float3 dpdy = ddy(WP);
 float px = max(length(dpdx), length(dpdy));
-float h = Detail.Height(c, P, px) * (skinlike ? 1.0 - 0.6 * female : 1.0);
-float3 n = normalize(skinlike ? lerp(N, VN, 0.6 * female) : N);
+float h = Detail.Height(c, P, px) * (skinlike ? 1.0 - 0.85 * female : 1.0);
+float3 n = normalize(skinlike ? lerp(N, VN, 0.85 * female) : N);
 float3 r1 = cross(dpdy, n);
 float3 r2 = cross(n, dpdx);
 float det = dot(dpdx, r1);
@@ -4238,6 +4246,7 @@ Metallic = Mask.g > 0.5 ? 1.0 : 0.0;
 return col * (1.0 - 0.6 * cloth * saturate((folds + wool * hang) * 1.5));
 )"), CMOT_Float3, {
 		{ TEXT("BC"), BC, 0 },
+		{ TEXT("BCSoft"), BCSoft, 0 },
 		{ TEXT("Mask"), MK, RGBA },
 		{ TEXT("N"), ToWorld, 0 },
 		{ TEXT("VN"), G.Add<UMaterialExpressionVertexNormalWS>(-1700), 0 },

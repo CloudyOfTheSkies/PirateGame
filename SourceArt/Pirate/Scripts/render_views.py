@@ -26,6 +26,14 @@ res = int(opts.get("res", 700))
 views = opts.get("views", "front,side,back,threequarter").split(",")
 color = opts.get("color", "vertex").upper()
 
+for img in bpy.data.images:
+    # (textures saved with a path from before the project moved: look for them in Textures/ here)
+    if img.source == "FILE" and img.filepath and not os.path.exists(bpy.path.abspath(img.filepath)):
+        here = os.path.join(pc.ROOT, "Textures", os.path.basename(bpy.path.abspath(img.filepath)))
+        if os.path.exists(here):
+            img.filepath = here
+            img.reload()
+
 rig = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
 if rig and "pose" in opts:
     pc.apply_pose(rig, pc.load_skeleton(), opts["pose"])

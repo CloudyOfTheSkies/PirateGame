@@ -23,8 +23,11 @@ struct FProcFoliageType;
  */
 namespace OceanFarTrees
 {
-	/** Kinds: 0 broadleaf clump, 1 conifer clump, 2 broadleaf tree, 3 conifer, 4 palm. */
-	constexpr int32 NumKinds = 5;
+	/**
+	 * Kinds: 0 broadleaf clump, 1 conifer clump, 2 broadleaf tree, 3 conifer, 4 palm, 5 and 6 the same as 0 and 2 for
+	 * broad-leaved trees that keep their leaves all year (olives, the rainforest's trees).
+	 */
+	constexpr int32 NumKinds = 7;
 	constexpr int32 NumVariants = 4;
 
 	/** /Game/OceanWorld/Meshes/<name>. */
@@ -46,7 +49,11 @@ namespace OceanFarTrees
 		float MinBiome = 0.f;
 		float MinH = 0.f, MaxH = 1e6f;      // metres
 		float DryMin = 0.f, DryMax = 1.f;
-		int32 Look = 0;                     // 0 broadleaf, 1 conifer, 2 palm
+		int32 Look = 0;                     // 0 broadleaf, 1 conifer, 2 palm, 3 broadleaf that keeps its leaves
+		float Size = 1.f;                   // how big its trees are next to the stand-ins (the rainforest's are giants)
+		bool bClimate = false;              // only in its own climate (ProcForest::ClimateFit)
+		float MinTempC = -100.f, MaxTempC = 100.f;
+		bool bNorthOnly = false;
 	};
 	/** The kinds of the tree table that stand-ins are made for (not dead trees, nor what grows round other trees). */
 	TArray<FTreeKind> TreeKinds(const TArray<FProcFoliageType>& Foliage, TFunctionRef<bool(const FProcFoliageType&)> IsTree);

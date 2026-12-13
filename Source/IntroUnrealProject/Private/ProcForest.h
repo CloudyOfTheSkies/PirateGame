@@ -18,30 +18,43 @@ enum class EProcGroundRule : uint8;
  * 2. Each spot gets a tree, or not, as thick as the tree table makes the woods there; deep in the woods nearly every
  *    spot gets one (ForestFill).
  * 3. Which kind: palms, acacias and dead trees as often as the table has them. The rest are evergreen or broadleaf by
- *    height: stands of evergreens (a slow noise) take a bigger share the higher the ground, from about one tree in six
- *    by the sea to every tree near the tree line. Then the kind of evergreen or broadleaf that suits the spot best.
+ *    the climate: the evergreens (pines, spruces and firs) only grow where it is colder than temperate, and only north
+ *    of the equator, in stands (a slow noise) that take nearly all the woods where it is cold (far north, or high up
+ *    the mountains). Then the kind of evergreen or broadleaf that suits the spot best: each row of the table has the
+ *    climate it grows in too (olives temperate, the canopy trees only in the rainforest by the equator).
  */
 namespace ProcForest
 {
 	enum class EKind : uint8
 	{
 		None,      // not a tree (bushes, grass, rocks...), or something that lies round trees
-		Evergreen, // pines, spruces, firs, cedars
-		Deciduous, // broadleaf trees, willows, poplars, fruit trees
+		Evergreen, // pines, spruces and firs
+		Deciduous, // broadleaf trees, willows, poplars, fruit trees, olives, the rainforest's canopy trees
 		Other,     // palms, acacias and dead trees: placed as the table has them, whatever the height
 	};
 
 	/** How a row of the foliage table counts in the woods. */
 	EKind KindOf(const FProcFoliageType& Type);
 
-	/** Share of the woods (not counting palms and the like) that are evergreens at a height (m), 0.15 by the sea .. 1. */
-	float EvergreenShare(float HeightM, float TreeLineM);
+	/**
+	 * Share of the woods (not counting palms and the like) that are evergreens at a place: none where it is temperate or
+	 * warmer, or south of the equator; nearly all where it is cold (FProcWorldGenerator::MeanTempC).
+	 */
+	float EvergreenShareAt(const FProcWorldGenerator& Gen, double Xcm, float HeightM);
 
 	/**
 	 * Is a tree at this place an evergreen (rather than broadleaf)? Stands of them: true where a slow noise is under
-	 * EvergreenShare, with Rand (0..1, the tree's own) softening the stands' edges.
+	 * Share (EvergreenShareAt), with Rand (0..1, the tree's own) softening the stands' edges.
 	 */
-	bool IsEvergreenSpot(const FProcNoise& Noise, double Xcm, double Ycm, float HeightM, float TreeLineM, float Rand);
+	bool IsEvergreenSpot(const FProcNoise& Noise, double Xcm, double Ycm, float Share, float Rand);
+
+	/**
+	 * 0..1: how well a row with that climate (FProcFoliageType::MinTempC, MaxTempC, bNorthOnly) grows at a place, with
+	 * soft edges a degree and a half wide. A plant grows where its own random number (0..1) is under this.
+	 */
+	float ClimateFit(const FProcWorldGenerator& Gen, float MinTempC, float MaxTempC, bool bNorthOnly, double Xcm, float HeightM);
+	/** The row has a climate of its own (not all of them do). */
+	bool HasClimate(float MinTempC, float MaxTempC, bool bNorthOnly);
 
 	/**
 	 * How many trees per 100 m2 there are where the table says TablePer100m2: more in the thick of the woods (by the
@@ -100,6 +113,9 @@ private:
 		float MaxSlopeCos = 0.f;
 		float ForestMin = 0.f, ForestMax = 1.f;
 		float PatchSizeM = 0.f, PatchCoverage = 0.5f;
+		bool bClimate = false; // only in its own climate (ProcForest::ClimateFit)
+		float MinTempC = -100.f, MaxTempC = 100.f;
+		bool bNorthOnly = false;
 	};
 
 	/** The square tiles the spots are worked out (and kept) in. */

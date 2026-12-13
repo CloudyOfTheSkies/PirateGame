@@ -830,6 +830,17 @@ void UOceanWorldDebugOverlay::RefreshWeatherAndBiome(const FVector& Loc, bool bH
 			B += FString::Printf(TEXT("Trees %d%%   ground: %s\n"), FMath::RoundToInt32(S.TreeCover * 100.f), *Ground);
 		}
 		B += FString::Printf(TEXT("Climate: %s"), ClimateWords(S.Biome));
+		{
+			// The climate band the trees go by: which grow here (see ProcForest::ClimateFit).
+			const float MeanC = Gen->MeanTempC(Loc.X, FMath::Max(S.HeightCm * 0.01, 0.0));
+			const bool bNorth = Gen->GetLatitudeDeg(Loc.X) >= 0.0;
+			const TCHAR* Trees = MeanC >= FProcWorldGenerator::TropicalMinC ? TEXT("rainforest canopy trees and palms")
+				: MeanC >= FProcWorldGenerator::WarmMinC ? TEXT("broadleaf trees, olives and fruit trees")
+				: MeanC >= FProcWorldGenerator::TemperateMinC ? TEXT("broadleaf trees, olives (the warmer half) and fruit trees")
+				: MeanC >= -6.f ? (bNorth ? TEXT("pines, spruces and firs, and birches") : TEXT("hardy broadleaf trees (no evergreens south of the equator)"))
+				: TEXT("hardly any trees");
+			B += FString::Printf(TEXT("\nZone: %s, %s C a year on average: %s"), FProcWorldGenerator::ClimateName(MeanC), *Num(MeanC, 1), Trees);
+		}
 		if (S.HeightCm > 80000.0)
 		{
 			B += FString::Printf(TEXT("\nSnow starts here at %s m"), *Num(Gen->GetSnowLineM(Loc.X, Loc.Y, Gen->GetNormal(Loc.X, Loc.Y, 300.0)), 0));

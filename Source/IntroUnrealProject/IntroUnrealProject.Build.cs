@@ -14,6 +14,7 @@ public class IntroUnrealProject : ModuleRules
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "UMG", "Slate", "SlateCore" });
 		// The blob's synthesized squish subclasses a procedural sound wave, whose base interfaces live here.
 		PrivateDependencyModuleNames.Add("AudioExtensions");
+		PrivateDependencyModuleNames.Add("EnhancedInput"); // (the mouse sensitivity and invert look settings)
 		// The ocean world's terrain chunks and caves are procedural meshes.
 		PublicDependencyModuleNames.Add("ProceduralMeshComponent");
 		PrivateDependencyModuleNames.AddRange(new string[] { "PhysicsCore", "RenderCore" });

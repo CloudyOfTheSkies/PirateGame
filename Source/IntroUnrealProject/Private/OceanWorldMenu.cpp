@@ -3,6 +3,7 @@
 #include "OceanCharacterPage.h"
 #include "OceanPixelUI.h"
 #include "OceanSkyCycle.h"
+#include "OceanWeather.h"
 #include "OceanCalendar.h"
 #include "ProceduralOceanWorld.h"
 #include "OceanWorldSave.h"
@@ -19,6 +20,10 @@
 #include "Styling/CoreStyle.h"
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SEditableText.h"
+#include "GameFramework/GameUserSettings.h"
+#include "Engine/Engine.h"
+#include "Misc/Crc.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Layout/SSpacer.h"
@@ -214,6 +219,100 @@ namespace OceanMenu
 		return Box;
 	}
 
+	/**
+	 * A box to type in, in the pixel style: what is typed shows in the pixel font (with a blinking caret while the box has
+	 * the keyboard, and Hint in faded ink while it is empty and not being typed in); the typing itself goes to an unseen
+	 * text field over it. OnChanged gets the words as typed (no longer than MaxLen).
+	 */
+	static TSharedRef<SWidget> PixelTextBox(TSharedPtr<SEditableText>& OutEdit, TSharedPtr<SPixelText>& OutShown, const FString& Initial, const FString& Hint,
+		int32 MaxLen, float Scale, float Width, TFunction<void(const FString&)> OnChanged)
+	{
+		TSharedRef<TWeakPtr<SEditableText>> WeakEdit = MakeShared<TWeakPtr<SEditableText>>();
+		auto IsEmpty = [WeakEdit]() { const TSharedPtr<SEditableText> E = WeakEdit->Pin(); return !E.IsValid() || E->GetText().IsEmpty(); };
+		auto HasFocus = [WeakEdit]() { const TSharedPtr<SEditableText> E = WeakEdit->Pin(); return E.IsValid() && E->HasKeyboardFocus(); };
+		TSharedPtr<SPixelText> Shown;
+		TSharedPtr<SEditableText> Edit;
+		TSharedRef<SWidget> Box = SNew(SPixelFrame)
+			.Frame(EFrame::Panel)
+			.Scale(FMath::Max(Scale * 0.6f, 2.f))
+			.Padding(FMargin(5.f, 2.f))
+			[
+				SNew(SBox)
+				.WidthOverride(Width)
+				.HeightOverride(Scale * 12.f)
+				[
+					SNew(SOverlay)
+					+ SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Center)
+					[
+						SNew(SPixelText).Text(Hint).Scale(Scale).Color(Color::FadedInk())
+						.Visibility_Lambda([IsEmpty, HasFocus]() { return IsEmpty() && !HasFocus() ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+					]
+					+ SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Center)
+					[
+						SNew(SHorizontalBox)
+						.Visibility(EVisibility::HitTestInvisible)
+						+ SHorizontalBox::Slot().AutoWidth()
+						[
+							SAssignNew(Shown, SPixelText).Text(Initial).Scale(Scale).Color(Color::Ink())
+						]
+						+ SHorizontalBox::Slot().AutoWidth()
+						[
+							SNew(SPixelText).Text(TEXT("_")).Scale(Scale)
+							.Color_Lambda([HasFocus]() { return HasFocus() && FMath::Frac(FPlatformTime::Seconds()) < 0.55 ? Color::RedInk() : FLinearColor::Transparent; })
+						]
+					]
+					+ SOverlay::Slot()
+					[
+						SAssignNew(Edit, SEditableText)
+						.Text(FText::FromString(Initial))
+						.Font(FCoreStyle::GetDefaultFontStyle("Regular", FMath::RoundToInt32(Scale * 5.f)))
+						.RenderOpacity(0.f)
+						.OnTextChanged_Lambda([WeakEdit, OnChanged, MaxLen](const FText& Typed)
+						{
+							FString S = Typed.ToString().Replace(TEXT("\n"), TEXT(" ")).Replace(TEXT("\r"), TEXT(""));
+							if (S.Len() > MaxLen)
+							{
+								S = S.Left(MaxLen);
+								if (const TSharedPtr<SEditableText> E = WeakEdit->Pin())
+								{
+									E->SetText(FText::FromString(S));
+								}
+							}
+							OnChanged(S);
+						})
+					]
+				]
+			];
+		*WeakEdit = Edit;
+		OutEdit = Edit;
+		OutShown = Shown;
+		return Box;
+	}
+
+	/** One step along a list of values from the one nearest Current (clamped at the ends). */
+	template <typename T>
+	static T StepAlong(std::initializer_list<T> Values, T Current, int32 Dir)
+	{
+		const TArray<T> V(Values);
+		int32 Best = 0;
+		double BestD = 1e30;
+		for (int32 i = 0; i < V.Num(); ++i)
+		{
+			const double D = FMath::Abs(double(V[i]) - double(Current));
+			if (D < BestD)
+			{
+				BestD = D;
+				Best = i;
+			}
+		}
+		return V[FMath::Clamp(Best + Dir, 0, V.Num() - 1)];
+	}
+
+	static UGameUserSettings* GraphicsSettings()
+	{
+		return GEngine ? GEngine->GetGameUserSettings() : nullptr;
+	}
+
 	/** A board built at every size, showing the biggest that fits. */
 	static TSharedRef<SWidget> FitBoard(TFunctionRef<TSharedRef<SWidget>(int32)> Make)
 	{
@@ -315,8 +414,11 @@ TSharedRef<SWidget> UOceanWorldMenu::RebuildWidget()
 	TimeTexts.Reset();
 	PlayedTexts.Reset();
 	WaypointsTexts.Reset();
-	RenderButtonTexts.Reset();
-	RenderValueTexts.Reset();
+	SettingLines.Reset();
+	NewNameEdits.Reset();
+	NewNameTexts.Reset();
+	NewSeedEdits.Reset();
+	NewSeedTexts.Reset();
 	NewSizeTexts.Reset();
 	NewAdminTexts.Reset();
 	NewSeasonTexts.Reset();
@@ -364,12 +466,6 @@ TSharedRef<SWidget> UOceanWorldMenu::RebuildWidget()
 		.ScrollBarStyle(&ScrollBarStyle())
 		.ScrollBarThickness(FVector2D(16.f, 16.f)));
 
-	// Settings: the render distance.
-	const float MinRd = AProceduralOceanWorld::MinRenderDistanceM, MaxRd = AProceduralOceanWorld::MaxRenderDistanceM;
-	auto Step = [Call](float Delta)
-	{
-		return Call([Delta](UOceanWorldMenu& M) { M.SetRenderDistance((M.OceanWorld.IsValid() ? M.OceanWorld->GetRenderDistance() : 10000.f) + Delta); });
-	};
 	auto SmallPlank = [](const FString& Label, float Scale, float TextScale, TFunction<void()> OnClick)
 	{
 		return SNew(SPixelButton)
@@ -381,101 +477,338 @@ TSharedRef<SWidget> UOceanWorldMenu::RebuildWidget()
 				SNew(SPixelText).Text(Label).Scale(TextScale).Color(Color::Bone()).ShadowColor(Color::DarkOutline()).Justification(ETextJustify::Center)
 			];
 	};
-	// Built at several sizes, biggest first: the biggest that fits shows (SPixelFit).
-	struct FSettingsSize
+
+	// Settings: two tabs, Game Settings (the world, the graphics and the sound) and Player Settings (you, the mouse and
+	// the camera), each a list of lines: a name, then the value with < > to step it, or a slider.
+	SettingLines.Reset();
+	auto Current = [Weak]() -> FOceanSettings
 	{
-		float Plank;     // the Render Distance button, and its words
-		float PlankText;
-		float Board;     // the frame and the little buttons, and the words on them
-		float Body;
-		float Value;     // the number
-		float Gap;
+		const UOceanWorldMenu* M = Weak.Get();
+		return M && M->OceanWorld.IsValid() ? M->OceanWorld->GetGameSettings() : FOceanSettings();
 	};
-	TArray<TSharedRef<SWidget>> SettingsSizes;
-	for (const FSettingsSize& Sz : { FSettingsSize{ ButtonScale, ButtonText, BoardScale, BodyText, 6.f, 18.f }, FSettingsSize{ ButtonScale, ButtonText, BoardScale, BodyText, 5.f, 8.f },
-		FSettingsSize{ 4.f, 4.f, 3.f, 3.f, 5.f, 10.f }, FSettingsSize{ 3.f, 3.f, 3.f, 2.4f, 4.f, 4.f } })
+	// A change to the game's own settings (applied and kept at once).
+	auto ChangeGame = [Weak](TFunction<void(FOceanSettings&, int32)> Fn)
 	{
-		TSharedPtr<SPixelText> ButtonLine, ValueLine;
-		SettingsSizes.Add(
-			SNew(SVerticalBox)
-			+ SVerticalBox::Slot().AutoHeight()
+		return [Weak, Fn](int32 Dir)
+		{
+			if (UOceanWorldMenu* M = Weak.Get())
+			{
+				M->ChangeSetting([&](FOceanSettings& S) { Fn(S, Dir); });
+			}
+		};
+	};
+	// A change to Unreal's own graphics settings.
+	auto Graphics = [Weak](TFunction<void(UGameUserSettings&, int32)> Fn)
+	{
+		return [Weak, Fn](int32 Dir)
+		{
+			UOceanWorldMenu* M = Weak.Get();
+			UGameUserSettings* G = GraphicsSettings();
+			if (M && G)
+			{
+				Fn(*G, Dir);
+				M->ApplyGraphics();
+			}
+		};
+	};
+	auto OnOff = [](bool b) { return FString(b ? TEXT("On") : TEXT("Off")); };
+	auto Percent = [](float V) { return FString::Printf(TEXT("%d%%"), FMath::RoundToInt32(V * 100.f)); };
+	auto MakeSettingsList = [&](bool bPlayer) -> TSharedRef<SWidget>
+	{
+		TSharedRef<SVerticalBox> List = SNew(SVerticalBox);
+		constexpr float NameScale = 4.f, ValueScale = 4.f, ButtonScale3 = 3.f;
+		auto Line = [&](const FString& Label, const FString& Note, const TSharedRef<SWidget>& Control)
+		{
+			List->AddSlot().AutoHeight().Padding(0.f, 4.f, 0.f, Note.IsEmpty() ? 4.f : 0.f)
 			[
-				SNew(SPixelButton)
-				.Scale(Sz.Plank)
-				.Tint(WorldTint)
-				.Padding(FMargin(10.f, 3.f))
-				.OnClicked_Lambda([Weak]()
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(0.44f).VAlign(VAlign_Center)
+				[
+					SNew(SPixelText).Text(Label).Scale(NameScale).Color(Color::Ink())
+				]
+				+ SHorizontalBox::Slot().FillWidth(0.56f).VAlign(VAlign_Center)
+				[
+					Control
+				]
+			];
+			if (!Note.IsEmpty())
+			{
+				List->AddSlot().AutoHeight().Padding(0.f, 0.f, 0.f, 6.f)
+				[
+					SNew(SPixelText).Text(Note).Scale(SmallText).Color(Color::FadedInk()).WrapWidth(1180.f)
+				];
+			}
+		};
+		auto Choice = [&](const FString& Label, const FString& Note, TFunction<FString()> Get, TFunction<void(int32)> Step)
+		{
+			TSharedPtr<SPixelText> Value;
+			Line(Label, Note, SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[SmallPlank(TEXT("<"), ButtonScale3, ButtonScale3, [Step]() { Step(-1); })]
+				+ SHorizontalBox::Slot().FillWidth(1.f).HAlign(HAlign_Center).VAlign(VAlign_Center)
+				[
+					SAssignNew(Value, SPixelText).Text(Get()).Scale(ValueScale).Color(Color::Gold()).OutlineColor(Color::DarkOutline()).Justification(ETextJustify::Center)
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[SmallPlank(TEXT(">"), ButtonScale3, ButtonScale3, [Step]() { Step(1); })]);
+			SettingLines.Add(TPair<TSharedPtr<SPixelText>, TFunction<FString()>>(Value, Get));
+		};
+		auto Slider = [&](const FString& Label, const FString& Note, TFunction<FString()> Get, TFunction<float()> Get01, TFunction<void(float)> Set01)
+		{
+			TSharedPtr<SPixelText> Value;
+			Line(Label, Note, SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(0.68f).VAlign(VAlign_Center)
+				[
+					SNew(SPixelSlider).Scale(3.f).Value_Lambda([Get01]() { return Get01(); }).OnChanged([Set01](float V) { Set01(V); })
+				]
+				+ SHorizontalBox::Slot().FillWidth(0.32f).HAlign(HAlign_Right).VAlign(VAlign_Center).Padding(12.f, 0.f, 0.f, 0.f)
+				[
+					SAssignNew(Value, SPixelText).Text(Get()).Scale(ValueScale).Color(Color::Gold()).OutlineColor(Color::DarkOutline()).Justification(ETextJustify::Right)
+				]);
+			SettingLines.Add(TPair<TSharedPtr<SPixelText>, TFunction<FString()>>(Value, Get));
+		};
+		auto SetSlider = [Weak](TFunction<void(FOceanSettings&, float)> Fn)
+		{
+			return [Weak, Fn](float V)
+			{
+				if (UOceanWorldMenu* M = Weak.Get())
+				{
+					M->ChangeSetting([&](FOceanSettings& S) { Fn(S, V); });
+				}
+			};
+		};
+
+		if (!bPlayer)
+		{
+			// --- Game settings ---
+			const float MinRd = AProceduralOceanWorld::MinRenderDistanceM, MaxRd = AProceduralOceanWorld::MaxRenderDistanceM;
+			Slider(TEXT("Render Distance"), TEXT("How far you can see. Less runs faster."),
+				[Weak]()
+				{
+					const UOceanWorldMenu* M = Weak.Get();
+					FNumberFormattingOptions Opts;
+					Opts.UseGrouping = true;
+					Opts.MaximumFractionalDigits = 0;
+					return FText::AsNumber(FMath::RoundToInt32(M && M->OceanWorld.IsValid() ? M->OceanWorld->GetRenderDistance() : 10000.f), &Opts).ToString() + TEXT(" m");
+				},
+				[Weak, MinRd, MaxRd]()
+				{
+					const UOceanWorldMenu* M = Weak.Get();
+					return ((M && M->OceanWorld.IsValid() ? M->OceanWorld->GetRenderDistance() : 10000.f) - MinRd) / (MaxRd - MinRd);
+				},
+				[Weak, MinRd, MaxRd](float V)
 				{
 					if (UOceanWorldMenu* M = Weak.Get())
 					{
-						M->bRenderEditOpen = !M->bRenderEditOpen;
-						M->RefreshSettings();
+						M->SetRenderDistance(FMath::RoundToFloat(FMath::Lerp(MinRd, MaxRd, V) / 100.f) * 100.f);
 					}
-					return FReply::Handled();
-				})
+				});
+			Choice(TEXT("Graphics Quality"), FString(),
+				[]()
+				{
+					static const TCHAR* Names[] = { TEXT("Low"), TEXT("Medium"), TEXT("High"), TEXT("Epic"), TEXT("Cinematic") };
+					const UGameUserSettings* G = GraphicsSettings();
+					const int32 L = G ? G->GetOverallScalabilityLevel() : -1;
+					return FString(L >= 0 && L <= 4 ? Names[L] : TEXT("Custom"));
+				},
+				Graphics([](UGameUserSettings& G, int32 Dir)
+				{
+					const int32 L = G.GetOverallScalabilityLevel();
+					G.SetOverallScalabilityLevel(FMath::Clamp((L < 0 ? 3 : L) + Dir, 0, 4));
+				}));
+			Choice(TEXT("Frame Rate Limit"), FString(),
+				[]()
+				{
+					const UGameUserSettings* G = GraphicsSettings();
+					const int32 F = G ? FMath::RoundToInt32(G->GetFrameRateLimit()) : 0;
+					return F <= 0 ? FString(TEXT("None")) : FString::Printf(TEXT("%d fps"), F);
+				},
+				Graphics([](UGameUserSettings& G, int32 Dir)
+				{
+					const float F = G.GetFrameRateLimit() <= 0.f ? 1000.f : G.GetFrameRateLimit();
+					const float Next = StepAlong<float>({ 30.f, 60.f, 90.f, 120.f, 144.f, 240.f, 1000.f }, F, Dir);
+					G.SetFrameRateLimit(Next >= 1000.f ? 0.f : Next);
+				}));
+			Choice(TEXT("VSync"), TEXT("Waits for the screen: no tearing, a little more lag."),
+				[OnOff]() { const UGameUserSettings* G = GraphicsSettings(); return OnOff(G && G->IsVSyncEnabled()); },
+				Graphics([](UGameUserSettings& G, int32) { G.SetVSyncEnabled(!G.IsVSyncEnabled()); }));
+			Choice(TEXT("Window"), GIsEditor ? FString(TEXT("(Playing in the editor, the window stays as it is.)")) : FString(),
+				[]()
+				{
+					const UGameUserSettings* G = GraphicsSettings();
+					const EWindowMode::Type Mode = G ? G->GetFullscreenMode() : EWindowMode::Windowed;
+					return FString(Mode == EWindowMode::Fullscreen ? TEXT("Fullscreen") : (Mode == EWindowMode::WindowedFullscreen ? TEXT("Borderless") : TEXT("Windowed")));
+				},
+				Graphics([](UGameUserSettings& G, int32 Dir)
+				{
+					const int32 Order[] = { int32(EWindowMode::Fullscreen), int32(EWindowMode::WindowedFullscreen), int32(EWindowMode::Windowed) };
+					int32 i = 0;
+					while (i < 2 && Order[i] != int32(G.GetFullscreenMode()))
+					{
+						++i;
+					}
+					G.SetFullscreenMode(EWindowMode::Type(Order[(i + Dir + 3) % 3]));
+				}));
+			Slider(TEXT("Resolution"), TEXT("How sharp the picture is drawn. Less runs faster."),
+				[]()
+				{
+					float Norm = 1.f, Value = 100.f, Min = 0.f, Max = 100.f;
+					if (const UGameUserSettings* G = GraphicsSettings())
+					{
+						G->GetResolutionScaleInformationEx(Norm, Value, Min, Max);
+					}
+					return FString::Printf(TEXT("%d%%"), FMath::RoundToInt32(Value));
+				},
+				[]() { const UGameUserSettings* G = GraphicsSettings(); return G ? G->GetResolutionScaleNormalized() : 1.f; },
+				[Weak](float V)
+				{
+					UOceanWorldMenu* M = Weak.Get();
+					if (UGameUserSettings* G = GraphicsSettings(); M && G)
+					{
+						G->SetResolutionScaleNormalized(V);
+						M->ApplyGraphics();
+					}
+				});
+			Slider(TEXT("Brightness"), FString(),
+				[Current, Percent]() { return Percent(Current().Brightness / 2.2f); },
+				[Current]() { return (Current().Brightness - 1.6f) / 1.4f; },
+				SetSlider([](FOceanSettings& S, float V) { S.Brightness = FMath::Lerp(1.6f, 3.f, V); }));
+			Choice(TEXT("Motion Blur"), FString(),
+				[Current, OnOff]() { return OnOff(Current().bMotionBlur); },
+				ChangeGame([](FOceanSettings& S, int32) { S.bMotionBlur = !S.bMotionBlur; }));
+			Choice(TEXT("Day Length"), TEXT("How long a whole day and night lasts, in real time."),
+				[Current]()
+				{
+					const int32 Min = FMath::RoundToInt32(Current().DayLengthMinutes);
+					return Min % 60 == 0 ? FString::Printf(TEXT("%d hour%s"), Min / 60, Min == 60 ? TEXT("") : TEXT("s")) : FString::Printf(TEXT("%d minutes"), Min);
+				},
+				ChangeGame([](FOceanSettings& S, int32 Dir) { S.DayLengthMinutes = StepAlong<float>({ 10.f, 20.f, 40.f, 60.f, 120.f, 180.f, 240.f, 360.f }, S.DayLengthMinutes, Dir); }));
+			Choice(TEXT("Weather"), TEXT("Changing by itself, or always the same."),
+				[Current]()
+				{
+					const int32 W = Current().WeatherMode;
+					return W <= 0 ? FString(TEXT("Changes")) : FString(TEXT("Always ")) + UOceanWeather::KindName(EOceanWeather(FMath::Clamp(W - 1, 0, int32(EOceanWeather::Count) - 1)));
+				},
+				ChangeGame([](FOceanSettings& S, int32 Dir) { S.WeatherMode = (S.WeatherMode + Dir + int32(EOceanWeather::Count) + 1) % (int32(EOceanWeather::Count) + 1); }));
+			Choice(TEXT("Autosave"), FString(),
+				[Current]()
+				{
+					const int32 A = Current().AutosaveMinutes;
+					return A <= 0 ? FString(TEXT("Only when you leave")) : FString::Printf(TEXT("Every %d min"), A);
+				},
+				ChangeGame([](FOceanSettings& S, int32 Dir)
+				{
+					const int32 Next = StepAlong<int32>({ 1, 2, 5, 10, 30, 1000 }, S.AutosaveMinutes <= 0 ? 1000 : S.AutosaveMinutes, Dir);
+					S.AutosaveMinutes = Next >= 1000 ? 0 : Next;
+				}));
+			Choice(TEXT("Show FPS"), FString(),
+				[Current, OnOff]() { return OnOff(Current().bShowFps); },
+				ChangeGame([](FOceanSettings& S, int32) { S.bShowFps = !S.bShowFps; }));
+			Slider(TEXT("Volume"), FString(),
+				[Current, Percent]() { return Percent(Current().MasterVolume); },
+				[Current]() { return Current().MasterVolume; },
+				SetSlider([](FOceanSettings& S, float V) { S.MasterVolume = V; }));
+		}
+		else
+		{
+			// --- Player settings ---
+			{
+				const FString Name = OceanWorld.IsValid() ? OceanWorld->GetPlayerName() : FString(TEXT("Captain"));
+				Line(TEXT("Pirate Name"), TEXT("Your name in every world (\"/set admin <name>\" goes by it)."),
+					PixelTextBox(PlayerNameEdit, PlayerNameText, Name, TEXT("Captain"), 24, 4.f, 420.f, [Weak](const FString& Typed)
+					{
+						UOceanWorldMenu* M = Weak.Get();
+						if (M && M->PlayerNameText.IsValid())
+						{
+							M->PlayerNameText->SetText(Typed);
+						}
+						if (M && M->OceanWorld.IsValid() && !Typed.TrimStartAndEnd().IsEmpty())
+						{
+							M->OceanWorld->SetPlayerName(Typed);
+						}
+					}));
+			}
+			Slider(TEXT("Mouse Sensitivity"), FString(),
+				[Current, Percent]() { return Percent(Current().MouseSensitivity); },
+				[Current]() { return (Current().MouseSensitivity - 0.2f) / 2.8f; },
+				SetSlider([](FOceanSettings& S, float V) { S.MouseSensitivity = FMath::RoundToFloat(FMath::Lerp(0.2f, 3.f, V) * 20.f) / 20.f; }));
+			Choice(TEXT("Invert Look"), TEXT("Mouse up looks down."),
+				[Current, OnOff]() { return OnOff(Current().bInvertLook); },
+				ChangeGame([](FOceanSettings& S, int32) { S.bInvertLook = !S.bInvertLook; }));
+			Slider(TEXT("Field of View"), FString(),
+				[Current]() { return FString::Printf(TEXT("%d\u00B0"), FMath::RoundToInt32(Current().FieldOfView)); },
+				[Current]() { return (Current().FieldOfView - 60.f) / 50.f; },
+				SetSlider([](FOceanSettings& S, float V) { S.FieldOfView = FMath::RoundToFloat(FMath::Lerp(60.f, 110.f, V)); }));
+			Choice(TEXT("Camera Distance"), FString(),
+				[Current]()
+				{
+					const float D = Current().CameraDistance;
+					return FString(D < 0.6f ? TEXT("Close") : (D < 0.9f ? TEXT("Near") : (D < 1.2f ? TEXT("Normal") : (D < 1.6f ? TEXT("Far") : TEXT("Very far")))));
+				},
+				ChangeGame([](FOceanSettings& S, int32 Dir) { S.CameraDistance = StepAlong<float>({ 0.5f, 0.75f, 1.f, 1.35f, 1.8f }, S.CameraDistance, Dir); }));
+			Choice(TEXT("Clock"), FString(),
+				[Current]() { return FString(Current().bClock24 ? TEXT("24 hours (14:30)") : TEXT("12 hours (2:30 pm)")); },
+				ChangeGame([](FOceanSettings& S, int32) { S.bClock24 = !S.bClock24; }));
+			Choice(TEXT("Minimap"), TEXT("The small map in the corner (M opens the big one either way)."),
+				[Current, OnOff]() { return OnOff(Current().bMinimap); },
+				ChangeGame([](FOceanSettings& S, int32) { S.bMinimap = !S.bMinimap; }));
+			Choice(TEXT("Hints"), TEXT("The welcome and the keys when a voyage starts."),
+				[Current, OnOff]() { return OnOff(Current().bHints); },
+				ChangeGame([](FOceanSettings& S, int32) { S.bHints = !S.bHints; }));
+		}
+		return SNew(SScrollBox)
+			.ScrollBarStyle(&ScrollBarStyle())
+			.ScrollBarThickness(FVector2D(14.f, 14.f))
+			+ SScrollBox::Slot().Padding(0.f, 0.f, 20.f, 0.f)
+			[
+				List
+			];
+	};
+	// The tabs: Game Settings and Player Settings (the open one lit).
+	auto Tab = [Weak](const TCHAR* Label, bool bPlayer)
+	{
+		return SNew(SPixelButton)
+			.Scale(4.f)
+			.Padding(FMargin(10.f, 3.f))
+			.Tint_Lambda([Weak, bPlayer]() { const UOceanWorldMenu* M = Weak.Get(); return M && M->bPlayerTab == bPlayer ? OpenPageTint : WorldTint; })
+			.OnClicked_Lambda([Weak, bPlayer]()
+			{
+				if (UOceanWorldMenu* M = Weak.Get())
+				{
+					M->ShowSettingsTab(bPlayer);
+				}
+				return FReply::Handled();
+			})
+			[
+				SNew(SPixelText).Text(Label).Scale(4.f).Color(Color::Bone()).ShadowColor(Color::DarkOutline()).Justification(ETextJustify::Center)
+			];
+	};
+	const TSharedRef<SWidget> Settings = SNew(SBox)
+		.WidthOverride(1400.f)
+		.MaxDesiredHeight(860.f)
+		[
+			SNew(SPixelFrame)
+			.Frame(EFrame::Panel)
+			.Scale(BoardScale)
+			.Padding(FMargin(8.f, 6.f))
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.f, 0.f, 0.f, 10.f)
 				[
-					SAssignNew(ButtonLine, SPixelText).Text(TEXT("Render Distance")).Scale(Sz.PlankText).Color(Color::Bone()).ShadowColor(Color::DarkOutline())
-					.Justification(ETextJustify::Center)
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth().Padding(0.f, 0.f, 16.f, 0.f)[Tab(TEXT("Game Settings"), false)]
+					+ SHorizontalBox::Slot().AutoWidth()[Tab(TEXT("Player Settings"), true)]
+				]
+				+ SVerticalBox::Slot().FillHeight(1.f)
+				[
+					SAssignNew(SettingsTabs, SWidgetSwitcher)
+					.WidgetIndex(bPlayerTab ? 1 : 0)
+					+ SWidgetSwitcher::Slot()[MakeSettingsList(false)]
+					+ SWidgetSwitcher::Slot()[MakeSettingsList(true)]
 				]
 			]
-			// Opened by the button: the value, buttons to step it and a slider.
-			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Sz.Gap, 0.f, 0.f)
-			[
-				SNew(SPixelFrame)
-				.Frame(EFrame::Panel)
-				.Scale(Sz.Board)
-				.Padding(FMargin(6.f, 4.f))
-				.Visibility_Lambda([Weak]() { const UOceanWorldMenu* M = Weak.Get(); return M && M->bRenderEditOpen ? EVisibility::Visible : EVisibility::Collapsed; })
-				[
-					SNew(SVerticalBox)
-					+ SVerticalBox::Slot().AutoHeight()
-					[
-						SNew(SHorizontalBox)
-						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 8.f, 0.f)[SmallPlank(TEXT("-1000"), Sz.Board, Sz.Body, Step(-1000.f))]
-						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[SmallPlank(TEXT("-100"), Sz.Board, Sz.Body, Step(-100.f))]
-						+ SHorizontalBox::Slot().FillWidth(1.f).HAlign(HAlign_Center).VAlign(VAlign_Center)
-						[
-							SAssignNew(ValueLine, SPixelText).Text(TEXT("10,000 m")).Scale(Sz.Value).Color(Color::Gold()).OutlineColor(Color::DarkOutline())
-							.Justification(ETextJustify::Center)
-						]
-						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[SmallPlank(TEXT("+100"), Sz.Board, Sz.Body, Step(100.f))]
-						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 0.f, 0.f)[SmallPlank(TEXT("+1000"), Sz.Board, Sz.Body, Step(1000.f))]
-					]
-					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Sz.Gap, 0.f, 0.f)
-					[
-						SNew(SPixelSlider)
-						.Value_Lambda([Weak, MinRd, MaxRd]()
-						{
-							const UOceanWorldMenu* M = Weak.Get();
-							const float Rd = (M && M->OceanWorld.IsValid()) ? M->OceanWorld->GetRenderDistance() : 10000.f;
-							return (Rd - MinRd) / (MaxRd - MinRd);
-						})
-						.OnChanged([Weak, MinRd, MaxRd](float V)
-						{
-							if (UOceanWorldMenu* M = Weak.Get())
-							{
-								M->SetRenderDistance(FMath::Lerp(MinRd, MaxRd, V));
-							}
-						})
-					]
-					+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)
-					[
-						SNew(SHorizontalBox)
-						+ SHorizontalBox::Slot().FillWidth(1.f)[SNew(SPixelText).Text(TEXT("100 m")).Scale(SmallText).Color(Color::Ink())]
-						+ SHorizontalBox::Slot().AutoWidth()[SNew(SPixelText).Text(TEXT("12,000 m")).Scale(SmallText).Color(Color::Ink())]
-					]
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Sz.Gap, 0.f, 0.f)
-			[
-				SNew(SPixelText).Text(TEXT("How far you can see. Less runs faster.")).Scale(Sz.Body).Color(Color::Ink()).Justification(ETextJustify::Center)
-			]);
-		RenderButtonTexts.Add(ButtonLine);
-		RenderValueTexts.Add(ValueLine);
-	}
-	const TSharedRef<SWidget> Settings = Sheet(SNew(SPixelFit, SettingsSizes));
+		];
 
-	// New Voyage: the new world's size, whether commands are allowed in it, and the season it starts in.
+	// New Voyage: the new world's name and seed, alone or with a crew, its size, whether commands are allowed in it, and
+	// the season it starts in.
 	struct FNewSize
 	{
 		float Board;   // the frame, its little buttons and the words on them
@@ -485,9 +818,53 @@ TSharedRef<SWidget> UOceanWorldMenu::RebuildWidget()
 		float Gap;
 	};
 	TArray<TSharedRef<SWidget>> NewGameSizes;
-	for (const FNewSize& Sz : { FNewSize{ BoardScale, BodyText, 5.f, ButtonScale, 16.f }, FNewSize{ BoardScale, 3.f, 4.f, 4.f, 8.f }, FNewSize{ 3.f, 2.4f, 3.f, 3.f, 4.f } })
+	for (const FNewSize& Sz : { FNewSize{ BoardScale, BodyText, 5.f, ButtonScale, 12.f }, FNewSize{ BoardScale, 3.f, 4.f, 4.f, 7.f }, FNewSize{ 3.f, 2.4f, 3.f, 3.f, 4.f } })
 	{
-		TSharedPtr<SPixelText> SizeLine, AdminLine, SeasonLine;
+		TSharedPtr<SPixelText> SizeLine, AdminLine, SeasonLine, NameShown, SeedShown;
+		TSharedPtr<SEditableText> NameEdit, SeedEdit;
+		// A row with a box to type in (and a button after it, if any).
+		auto TextRow = [&](const TCHAR* Name, const TSharedRef<SWidget>& Box, const TSharedRef<SWidget>& After)
+		{
+			return SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(0.36f).VAlign(VAlign_Center)
+				[
+					SNew(SPixelText).Text(Name).Scale(Sz.Body).Color(Color::Ink())
+				]
+				+ SHorizontalBox::Slot().FillWidth(0.64f).VAlign(VAlign_Center)
+				[
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)[Box]
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(10.f, 0.f, 0.f, 0.f)[After]
+				];
+		};
+		const TSharedRef<SWidget> NameBox = PixelTextBox(NameEdit, NameShown, NewName, TEXT("Name your world"), 32, Sz.Body, 520.f, [Weak](const FString& Typed)
+		{
+			if (UOceanWorldMenu* M = Weak.Get())
+			{
+				M->NewName = Typed;
+				M->RefreshNewGame();
+			}
+		});
+		const TSharedRef<SWidget> SeedBox = PixelTextBox(SeedEdit, SeedShown, NewSeedText, TEXT("Random"), 24, Sz.Body, 420.f, [Weak](const FString& Typed)
+		{
+			if (UOceanWorldMenu* M = Weak.Get())
+			{
+				M->NewSeedText = Typed;
+				M->RefreshNewGame();
+			}
+		});
+		// Alone, or with a crew: the crew's button does nothing yet (there is no multiplayer).
+		auto ModeButton = [&](const TCHAR* Label, bool bCrewButton)
+		{
+			return SNew(SPixelButton)
+				.Scale(Sz.Board)
+				.Padding(FMargin(8.f, 2.f))
+				.Tint_Lambda([Weak, bCrewButton]() { const UOceanWorldMenu* M = Weak.Get(); return M && M->bNewCrew == bCrewButton ? OpenPageTint : FLinearColor(0.78f, 0.74f, 0.7f); })
+				.OnClicked_Lambda([]() { return FReply::Handled(); })
+				[
+					SNew(SPixelText).Text(Label).Scale(Sz.Body).Color(Color::Bone()).ShadowColor(Color::DarkOutline()).Justification(ETextJustify::Center)
+				];
+		};
 		// A row: its name, then < the choice >.
 		auto ChoiceRow = [&](const TCHAR* Name, TSharedPtr<SPixelText>& Line, TFunction<void()> Back, TFunction<void()> On)
 		{
@@ -519,6 +896,44 @@ TSharedRef<SWidget> UOceanWorldMenu::RebuildWidget()
 			+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
 			[
 				SNew(SPixelText).Text(TEXT("A new world")).Scale(Sz.Value).Color(Color::RedInk())
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Sz.Gap, 0.f, 0.f)
+			[
+				TextRow(TEXT("World name"), NameBox, SNew(SSpacer))
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Sz.Gap * 0.6f, 0.f, 0.f)
+			[
+				TextRow(TEXT("Seed"), SeedBox, SmallPlank(TEXT("Roll"), Sz.Board, Sz.Body, [Weak]()
+				{
+					if (UOceanWorldMenu* M = Weak.Get())
+					{
+						M->RollSeed();
+					}
+				}))
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)
+			[
+				SNew(SPixelText).Text(TEXT("The same seed makes the same world: type a number, or any words.")).Scale(SmallText).Color(Color::FadedInk())
+				.Justification(ETextJustify::Center).WrapWidth(1240.f)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Sz.Gap * 0.6f, 0.f, 0.f)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(0.36f).VAlign(VAlign_Center)
+				[
+					SNew(SPixelText).Text(TEXT("Voyage")).Scale(Sz.Body).Color(Color::Ink())
+				]
+				+ SHorizontalBox::Slot().FillWidth(0.64f).VAlign(VAlign_Center)
+				[
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[ModeButton(TEXT("Lone Landlubber"), false)]
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(12.f, 0.f, 0.f, 0.f)[ModeButton(TEXT("Crew"), true)]
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)
+			[
+				SNew(SPixelText).Text(TEXT("Lone Landlubber: you sail alone. (Crew, sailing with friends, is not ready yet.)")).Scale(SmallText).Color(Color::FadedInk())
+				.Justification(ETextJustify::Center).WrapWidth(1240.f)
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Sz.Gap, 0.f, 0.f)
 			[
@@ -583,6 +998,10 @@ TSharedRef<SWidget> UOceanWorldMenu::RebuildWidget()
 		NewSizeTexts.Add(SizeLine);
 		NewAdminTexts.Add(AdminLine);
 		NewSeasonTexts.Add(SeasonLine);
+		NewNameEdits.Add(NameEdit);
+		NewNameTexts.Add(NameShown);
+		NewSeedEdits.Add(SeedEdit);
+		NewSeedTexts.Add(SeedShown);
 	}
 	const TSharedRef<SWidget> NewGame = Sheet(SNew(SPixelFit, NewGameSizes));
 
@@ -721,8 +1140,14 @@ void UOceanWorldMenu::ReleaseSlateResources(bool bReleaseChildren)
 	StatusText.Reset();
 	PageNameText.Reset();
 	OtherList.Reset();
-	RenderButtonTexts.Reset();
-	RenderValueTexts.Reset();
+	SettingLines.Reset();
+	SettingsTabs.Reset();
+	PlayerNameEdit.Reset();
+	PlayerNameText.Reset();
+	NewNameEdits.Reset();
+	NewNameTexts.Reset();
+	NewSeedEdits.Reset();
+	NewSeedTexts.Reset();
 	NewSizeTexts.Reset();
 	NewAdminTexts.Reset();
 	NewSeasonTexts.Reset();
@@ -739,19 +1164,70 @@ void UOceanWorldMenu::SetRenderDistance(float Meters)
 
 void UOceanWorldMenu::RefreshSettings()
 {
-	const float Rd = OceanWorld.IsValid() ? OceanWorld->GetRenderDistance() : 10000.f;
-	FNumberFormattingOptions Opts;
-	Opts.UseGrouping = true;
-	Opts.MaximumFractionalDigits = 0;
-	const FString Value = FText::AsNumber(FMath::RoundToInt32(Rd), &Opts).ToString() + TEXT(" m");
-	for (const TSharedPtr<SPixelText>& T : RenderButtonTexts)
+	for (const TPair<TSharedPtr<SPixelText>, TFunction<FString()>>& L : SettingLines)
 	{
-		T->SetText(FString::Printf(TEXT("Render Distance: %s"), *Value));
+		if (L.Key.IsValid() && L.Value)
+		{
+			L.Key->SetText(L.Value());
+		}
 	}
-	for (const TSharedPtr<SPixelText>& T : RenderValueTexts)
+}
+
+void UOceanWorldMenu::ShowSettingsTab(bool bPlayer)
+{
+	bPlayerTab = bPlayer;
+	if (SettingsTabs.IsValid())
 	{
-		T->SetText(Value);
+		SettingsTabs->SetActiveWidgetIndex(bPlayer ? 1 : 0);
 	}
+	if (PageNameText.IsValid() && CurrentPage == EOceanMenuPage::Settings)
+	{
+		PageNameText->SetText(bPlayer ? TEXT("Player settings: you and your view") : TEXT("Game settings: the world and the picture"));
+	}
+	// (The pirate's name as it is now, in case a command changed it.)
+	if (bPlayer && PlayerNameEdit.IsValid() && OceanWorld.IsValid() && !PlayerNameEdit->HasKeyboardFocus())
+	{
+		PlayerNameEdit->SetText(FText::FromString(OceanWorld->GetPlayerName()));
+		if (PlayerNameText.IsValid())
+		{
+			PlayerNameText->SetText(OceanWorld->GetPlayerName());
+		}
+	}
+	RefreshSettings();
+	if (bOpen)
+	{
+		SetKeyboardFocus();
+	}
+}
+
+void UOceanWorldMenu::ChangeSetting(TFunctionRef<void(FOceanSettings&)> Change)
+{
+	if (!OceanWorld.IsValid())
+	{
+		return;
+	}
+	FOceanSettings S = OceanWorld->GetGameSettings();
+	Change(S);
+	OceanWorld->ApplySettings(S, true);
+	RefreshSettings();
+}
+
+void UOceanWorldMenu::ApplyGraphics()
+{
+	if (UGameUserSettings* G = OceanMenu::GraphicsSettings())
+	{
+		// (Playing in the editor, the window and its resolution are the editor's: only the rest.)
+		if (GIsEditor)
+		{
+			G->ApplyNonResolutionSettings();
+		}
+		else
+		{
+			G->ApplySettings(false);
+		}
+		G->SaveSettings();
+	}
+	RefreshSettings();
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -776,7 +1252,8 @@ void UOceanWorldMenu::RefreshVoyage()
 		}
 	};
 	const int32 Seed = OceanWorld->World.Seed;
-	SetAll(SeedTexts, FString::Printf(TEXT("World %d"), Seed));
+	SetAll(SeedTexts, OceanWorld->GetWorldName().StartsWith(TEXT("Ocean world")) ? FString::Printf(TEXT("World %d"), Seed)
+		: FString::Printf(TEXT("%s (seed %d)"), *OceanWorld->GetWorldName(), Seed));
 	const UOceanSkyCycle* Sky = OceanWorld->GetSkyCycle();
 	SetAll(TimeTexts, Sky ? FString::Printf(TEXT("%s, %s"), *Sky->GetClockText(), *Sky->GetPartOfDay()) : FString(TEXT("Daytime")));
 	float Minutes = 0.f;
@@ -873,16 +1350,24 @@ void UOceanWorldMenu::ShowPage(EOceanMenuPage Page)
 	{
 		return;
 	}
+	if (Page != EOceanMenuPage::NewGame)
+	{
+		SetStatus(TEXT("Esc takes you back to the sea"));
+	}
 	if (Page == EOceanMenuPage::OtherGames)
 	{
 		FillOtherGames();
 	}
 	if (Page == EOceanMenuPage::Settings)
 	{
-		RefreshSettings();
+		ShowSettingsTab(bPlayerTab);
 	}
 	if (Page == EOceanMenuPage::NewGame)
 	{
+		if (NewSeedText.IsEmpty())
+		{
+			RollSeed();
+		}
 		RefreshNewGame();
 	}
 	Switcher->SetActiveWidgetIndex(Page == EOceanMenuPage::OtherGames ? 1 : (Page == EOceanMenuPage::Settings ? 2 : (Page == EOceanMenuPage::Character ? 3
@@ -891,7 +1376,7 @@ void UOceanWorldMenu::ShowPage(EOceanMenuPage Page)
 	{
 		PageNameText->SetText(Page == EOceanMenuPage::NewGame ? TEXT("New voyage: make your world")
 			: Page == EOceanMenuPage::OtherGames ? TEXT("Pick a world or another game")
-			: (Page == EOceanMenuPage::Settings ? TEXT("Settings: how your game looks")
+			: (Page == EOceanMenuPage::Settings ? (bPlayerTab ? TEXT("Player settings: you and your view") : TEXT("Game settings: the world and the picture"))
 			: (Page == EOceanMenuPage::Character ? TEXT("Your pirate: make them your own") : TEXT("The voyage so far"))));
 	}
 	// The button that was clicked may just have been hidden: keep the keyboard on the menu so Esc still works.
@@ -1019,7 +1504,7 @@ void UOceanWorldMenu::FillOtherGames()
 				const int32 Mins = FMath::FloorToInt32(R.TimeOfDay * 60.f) % (24 * 60);
 				Detail += FString::Printf(TEXT(" - it was %02d:%02d there"), Mins / 60, Mins % 60);
 			}
-			Entry(FString::Printf(TEXT("Ocean world %d"), R.Seed), Detail, WorldTint, R.Seed, FString());
+			Entry(R.Name.IsEmpty() ? FString::Printf(TEXT("Ocean world %d"), R.Seed) : FString::Printf(TEXT("%s (seed %d)"), *R.Name, R.Seed), Detail, WorldTint, R.Seed, FString());
 			++NumWorlds;
 		}
 	}
@@ -1084,6 +1569,74 @@ void UOceanWorldMenu::RefreshNewGame()
 			T->SetText(OceanCalendar::SeasonName(EOceanSeason(FMath::Clamp(NewSeason, 0, OceanCalendar::NumSeasons - 1))));
 		}
 	}
+	// The name and the seed are in a box at each size the page is built at: all show what was typed.
+	auto Sync = [](const TArray<TSharedPtr<SEditableText>>& Edits, const TArray<TSharedPtr<SPixelText>>& Texts, const FString& Value)
+	{
+		for (const TSharedPtr<SEditableText>& E : Edits)
+		{
+			if (E.IsValid() && !E->HasKeyboardFocus() && E->GetText().ToString() != Value)
+			{
+				E->SetText(FText::FromString(Value));
+			}
+		}
+		for (const TSharedPtr<SPixelText>& T : Texts)
+		{
+			if (T.IsValid())
+			{
+				T->SetText(Value);
+			}
+		}
+	};
+	Sync(NewNameEdits, NewNameTexts, NewName);
+	Sync(NewSeedEdits, NewSeedTexts, NewSeedText);
+	// A seed sailed before: say that a new voyage starts that world over.
+	FString Status = TEXT("Set Sail makes the world and puts you in it.");
+	if (!NewSeedText.TrimStartAndEnd().IsEmpty())
+	{
+		if (const UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load())
+		{
+			if (const FOceanWorldRecord* R = Save->Find(NewWorldSeed()))
+			{
+				Status = FString::Printf(TEXT("You have sailed this seed before (%s): a new voyage starts it over. Other Games carries on with it."),
+					R->Name.IsEmpty() ? *FString::Printf(TEXT("Ocean world %d"), R->Seed) : *R->Name);
+			}
+		}
+	}
+	if (CurrentPage == EOceanMenuPage::NewGame)
+	{
+		SetStatus(Status);
+	}
+}
+
+int32 UOceanWorldMenu::NewWorldSeed() const
+{
+	const FString T = NewSeedText.TrimStartAndEnd();
+	bool bNumber = !T.IsEmpty() && T.Len() <= 10;
+	for (int32 i = 0; i < T.Len() && bNumber; ++i)
+	{
+		bNumber = FChar::IsDigit(T[i]) || (i == 0 && T[i] == TEXT('-') && T.Len() > 1);
+	}
+	if (bNumber)
+	{
+		const int64 V = FCString::Atoi64(*T);
+		if (V >= MIN_int32 && V <= MAX_int32)
+		{
+			return int32(V);
+		}
+	}
+	// Words make a seed too (the same words, the same world, whatever their capitals).
+	return int32(FCrc::StrCrc32(*T.ToLower()) & 0x7FFFFFFFu);
+}
+
+void UOceanWorldMenu::RollSeed()
+{
+	int32 Seed = FMath::RandRange(1, 999999999);
+	while (OceanWorld.IsValid() && Seed == OceanWorld->World.Seed)
+	{
+		Seed = FMath::RandRange(1, 999999999);
+	}
+	NewSeedText = FString::FromInt(Seed);
+	RefreshNewGame();
 }
 
 void UOceanWorldMenu::SetSail()
@@ -1093,19 +1646,24 @@ void UOceanWorldMenu::SetSail()
 		return;
 	}
 	bLeaving = true;
-	// A fresh world: any seed but the current one.
-	int32 Seed = OceanWorld->World.Seed;
-	while (Seed == OceanWorld->World.Seed)
+	// The seed typed (a number, or words), or a fresh random one.
+	if (NewSeedText.TrimStartAndEnd().IsEmpty())
 	{
-		Seed = FMath::RandRange(1, 999999);
+		RollSeed();
 	}
+	const int32 Seed = NewWorldSeed();
 	const float Km = OceanMenu::WorldSizes[FMath::Clamp(NewSizeIndex, 0, OceanMenu::NumWorldSizes - 1)];
-	SetStatus(FString::Printf(TEXT("Creating world %d..."), Seed));
+	const FString Name = NewName.TrimStartAndEnd();
+	SetStatus(FString::Printf(TEXT("Creating %s..."), Name.IsEmpty() ? *FString::Printf(TEXT("world %d"), Seed) : *Name));
 	if (APlayerController* PC = GetOwningPlayer())
 	{
 		PC->SetPause(false);
 	}
-	OceanWorld->StartNewWorld(Seed, Km, bNewAdmin, NewSeason);
+	// (Next time the page opens it rolls a new seed and has no name.)
+	const bool bCrew = bNewCrew;
+	NewSeedText.Reset();
+	NewName.Reset();
+	OceanWorld->StartNewWorld(Seed, Km, bNewAdmin, NewSeason, Name, bCrew);
 }
 
 void UOceanWorldMenu::HandleNewGame()

@@ -119,6 +119,11 @@ bool UOceanSkyCycle::GetBaseSunDirection(FVector& OutToSun) const
 FString UOceanSkyCycle::GetClockText() const
 {
 	const int32 Minutes = FMath::FloorToInt32(Hour * 60.f) % (24 * 60);
+	if (!b24HourClock)
+	{
+		const int32 H12 = (Minutes / 60) % 12 == 0 ? 12 : (Minutes / 60) % 12;
+		return FString::Printf(TEXT("%d:%02d %s"), H12, Minutes % 60, Minutes < 12 * 60 ? TEXT("am") : TEXT("pm"));
+	}
 	return FString::Printf(TEXT("%02d:%02d"), Minutes / 60, Minutes % 60);
 }
 

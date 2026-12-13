@@ -39,6 +39,9 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Day and Night")
 	bool bRunning = true;
 
+	/** The clock reads in 24 hours (14:30) or in 12 (2:30 pm): a Player setting. */
+	bool b24HourClock = true;
+
 	/** How bright the moonlight is next to the sun's. */
 	UPROPERTY(EditAnywhere, Category = "Day and Night", meta = (ClampMin = "0"))
 	float MoonBrightness = 0.06f;

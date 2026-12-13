@@ -273,6 +273,48 @@ void AProceduralOceanWorld::OnConstruction(const FTransform& Transform)
 	WaterUnderside->SetVisibility(WaterUndersideMaterial != nullptr);
 }
 
+namespace
+{
+	/** A world's name as a level URL option can carry it (letters and digits as they are, the rest as %XX of UTF-8). */
+	FString EncodeOption(const FString& S)
+	{
+		FString Out;
+		const FTCHARToUTF8 Utf8(*S);
+		for (int32 i = 0; i < Utf8.Length(); ++i)
+		{
+			const uint8 C = uint8(Utf8.Get()[i]);
+			if (C < 128 && FChar::IsAlnum(TCHAR(C)))
+			{
+				Out.AppendChar(TCHAR(C));
+			}
+			else
+			{
+				Out += FString::Printf(TEXT("%%%02X"), C);
+			}
+		}
+		return Out;
+	}
+
+	FString DecodeOption(const FString& S)
+	{
+		TArray<ANSICHAR> Bytes;
+		for (int32 i = 0; i < S.Len(); ++i)
+		{
+			if (S[i] == TEXT('%') && i + 2 < S.Len())
+			{
+				Bytes.Add(ANSICHAR(uint8(FParse::HexNumber(*S.Mid(i + 1, 2)))));
+				i += 2;
+			}
+			else
+			{
+				Bytes.Add(ANSICHAR(S[i] < 128 ? S[i] : TEXT('?')));
+			}
+		}
+		Bytes.Add(0);
+		return FString(UTF8_TO_TCHAR(Bytes.GetData()));
+	}
+}
+
 void AProceduralOceanWorld::BeginPlay()
 {
 	Super::BeginPlay();
@@ -312,6 +354,13 @@ void AProceduralOceanWorld::BeginPlay()
 			World.WorldSizeKm = Km > 0.f ? FMath::Clamp(Km, 1.f, 20000.f) : FProcWorldSettings::RegionSizeKm;
 			const TCHAR* AdminOption = GetWorld()->URL.GetOption(TEXT("Admin="), nullptr);
 			bAdminWorld = AdminOption && FCString::Atoi(AdminOption) != 0;
+			// Its name (?Name=, as a URL encodes it) and whether it is a crew's voyage (?Crew=1).
+			if (const TCHAR* NameOption = GetWorld()->URL.GetOption(TEXT("Name="), nullptr))
+			{
+				WorldName = DecodeOption(NameOption).TrimStartAndEnd().Left(40);
+			}
+			const TCHAR* CrewOption = GetWorld()->URL.GetOption(TEXT("Crew="), nullptr);
+			bCrewWorld = CrewOption && FCString::Atoi(CrewOption) != 0;
 			if (const TCHAR* SeasonOption = GetWorld()->URL.GetOption(TEXT("Season="), nullptr))
 			{
 				StartSeason = FMath::Clamp(FCString::Atoi(SeasonOption), 0, OceanCalendar::NumSeasons - 1);
@@ -330,8 +379,18 @@ void AProceduralOceanWorld::BeginPlay()
 		if (const UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load())
 		{
 			PlayerName = Save->PlayerName.IsEmpty() ? FString(TEXT("Captain")) : Save->PlayerName;
+			GameSettings = Save->Settings;
 		}
 		double SavedWorldDay = -1.0;
+		// A new voyage on a seed sailed before starts that world over (the new-game screen says so before it sets sail).
+		if (bNewWorldChoices && !FParse::Param(FCommandLine::Get(), TEXT("OceanWorldTour")))
+		{
+			UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load();
+			if (Save->Worlds.RemoveAll([this](const FOceanWorldRecord& R) { return R.Seed == World.Seed; }) > 0)
+			{
+				Save->Save();
+			}
+		}
 		// This world's waypoints, and where the player was if they are carrying on.
 		if (UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load())
 		{
@@ -340,6 +399,8 @@ void AProceduralOceanWorld::BeginPlay()
 				bHasRecord = true;
 				if (!bNewWorldChoices)
 				{
+					WorldName = R->Name;
+					bCrewWorld = R->bCrew;
 					if (R->WorldSizeKm > 0.f)
 					{
 						World.WorldSizeKm = R->WorldSizeKm;
@@ -481,9 +542,11 @@ void AProceduralOceanWorld::BeginPlay()
 			}
 		}
 		SetupPlayer();
-		if (!FParse::Param(FCommandLine::Get(), TEXT("OceanWorldTour")) && !FParse::Param(FCommandLine::Get(), TEXT("OceanWorldGallery")))
+		// The menu's settings (brightness, day length, weather, the camera and the mouse...).
+		ApplySettings(GameSettings, false);
+		if (GameSettings.bHints && !FParse::Param(FCommandLine::Get(), TEXT("OceanWorldTour")) && !FParse::Param(FCommandLine::Get(), TEXT("OceanWorldGallery")))
 		{
-			ShowMessage(FString::Printf(TEXT("Ahoy! World seed %d\nEsc menu   F12 captain's log\nF9 save this spot   F7 go to a saved spot"), World.Seed),
+			ShowMessage(FString::Printf(TEXT("Ahoy! %s (seed %d)\nEsc menu   F12 captain's log\nF9 save this spot   F7 go to a saved spot"), *GetWorldName(), World.Seed),
 				EOceanMessage::Info, 10.f);
 		}
 	}
@@ -507,7 +570,7 @@ void AProceduralOceanWorld::PlayWorld(int32 Seed, bool bContinue)
 	UGameplayStatics::OpenLevel(this, FName(*Map), true, FString::Printf(TEXT("Seed=%d%s"), Seed, bContinue ? TEXT("?Continue=1") : TEXT("")));
 }
 
-void AProceduralOceanWorld::StartNewWorld(int32 Seed, float SizeKm, bool bAdmin, int32 StartSeason)
+void AProceduralOceanWorld::StartNewWorld(int32 Seed, float SizeKm, bool bAdmin, int32 StartSeason, const FString& Name, bool bCrew)
 {
 	UWorld* W = GetWorld();
 	if (!W)
@@ -516,10 +579,25 @@ void AProceduralOceanWorld::StartNewWorld(int32 Seed, float SizeKm, bool bAdmin,
 	}
 	SaveProgress();
 	const FString Map = UWorld::RemovePIEPrefix(W->GetOutermost()->GetName());
-	UE_LOG(LogOceanWorldActor, Display, TEXT("New world %d: %s, admin %s, starting in %s"), Seed,
+	const FString Named = Name.TrimStartAndEnd().Left(40);
+	UE_LOG(LogOceanWorldActor, Display, TEXT("New world %d \"%s\": %s, admin %s, starting in %s, %s"), Seed, *Named,
 		SizeKm > 0.f ? *FString::Printf(TEXT("%.0f km across"), SizeKm) : TEXT("endless"), bAdmin ? TEXT("on") : TEXT("off"),
-		OceanCalendar::SeasonName(EOceanSeason(FMath::Clamp(StartSeason, 0, OceanCalendar::NumSeasons - 1))));
-	UGameplayStatics::OpenLevel(this, FName(*Map), true, FString::Printf(TEXT("Seed=%d?Size=%g?Admin=%d?Season=%d"), Seed, FMath::Max(SizeKm, 0.f), bAdmin ? 1 : 0, StartSeason));
+		OceanCalendar::SeasonName(EOceanSeason(FMath::Clamp(StartSeason, 0, OceanCalendar::NumSeasons - 1))), bCrew ? TEXT("a crew") : TEXT("a lone landlubber"));
+	FString Options = FString::Printf(TEXT("Seed=%d?Size=%g?Admin=%d?Season=%d"), Seed, FMath::Max(SizeKm, 0.f), bAdmin ? 1 : 0, StartSeason);
+	if (!Named.IsEmpty())
+	{
+		Options += TEXT("?Name=") + EncodeOption(Named);
+	}
+	if (bCrew)
+	{
+		Options += TEXT("?Crew=1");
+	}
+	UGameplayStatics::OpenLevel(this, FName(*Map), true, Options);
+}
+
+FString AProceduralOceanWorld::GetWorldName() const
+{
+	return WorldName.IsEmpty() ? FString::Printf(TEXT("Ocean world %d"), World.Seed) : WorldName;
 }
 
 bool AProceduralOceanWorld::IsAdmin() const
@@ -1369,6 +1447,11 @@ void AProceduralOceanWorld::SaveProgress()
 	R.bEndless = World.bEndless;
 	R.bAdmin = bAdminWorld;
 	R.Admins = Admins;
+	if (!WorldName.IsEmpty())
+	{
+		R.Name = WorldName;
+	}
+	R.bCrew = bCrewWorld;
 	if (TreasureHunt)
 	{
 		R.TreasuresFound = TreasureHunt->GetFound();
@@ -1429,10 +1512,16 @@ void AProceduralOceanWorld::HandleGameKeys()
 	{
 		TravelToNextWaypoint();
 	}
-	// Every couple of minutes, remember where the player is (in case the game is closed without the menu).
-	if (FPlatformTime::Seconds() - LastAutoSave > 120.0)
+	// Every couple of minutes (as the settings say), remember where the player is (in case the game is closed without
+	// the menu).
+	if (GameSettings.AutosaveMinutes > 0 && FPlatformTime::Seconds() - LastAutoSave > GameSettings.AutosaveMinutes * 60.0)
 	{
 		SaveProgress();
+	}
+	// A new pawn gets the view settings too.
+	if (PC->GetPawn() && PC->GetPawn() != ViewSettingsPawn.Get())
+	{
+		ApplyPlayerViewSettings();
 	}
 }
 
@@ -1533,6 +1622,10 @@ bool AProceduralOceanWorld::HandleEditorViewportKey(FKey Key, FModifierKeysState
 void AProceduralOceanWorld::EndPlay(const EEndPlayReason::Type Reason)
 {
 	SaveProgress();
+	if (GetWorld() && GetWorld()->IsGameWorld())
+	{
+		RemoveLookSettings();
+	}
 	if (CommandBox.IsValid())
 	{
 		if (UGameViewportClient* VP = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)

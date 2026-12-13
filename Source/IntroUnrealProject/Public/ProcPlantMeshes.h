@@ -85,6 +85,9 @@ enum class EProcTreeSpecies : uint8
 	Cedar,       // a thick trunk and wide flat storeys of needles
 	Apple,       // short and wide, gnarled: white-pink blossom in late spring, apples in summer and autumn
 	Cherry,      // taller, red-brown bark: pink blossom, then cherries
+	Olive,       // short, a thick twisted grey trunk, narrow silvery leaves all year: tiny cream blossom, then olives
+	Kapok,       // a rainforest giant over the canopy: buttress roots, a tall bare trunk, a broad flat umbrella crown
+	Mahogany,    // a rainforest canopy tree: buttress roots, a tall straight trunk, a dense rounded crown of glossy leaves
 	Count
 };
 

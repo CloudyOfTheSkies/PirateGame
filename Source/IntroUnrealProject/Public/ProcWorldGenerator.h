@@ -297,6 +297,19 @@ public:
 	double GetStartLatitudeDeg() const { return StartLatDeg; }
 	/** 0..1: how well palms grow at a latitude (only in the tropics, fading out by 30 degrees). */
 	float PalmClimate(double Xcm) const;
+	/**
+	 * The climate: the mean yearly temperature (C) at a place, from its latitude (27 C by the sea at the equator, about
+	 * 11 C at 45 degrees, -25 C at the poles) and 6.5 C colder for every km up. Bands the trees go by (see
+	 * ProcForest::ClimateFit): tropical over 22 C, warm 15 to 22, temperate 6 to 15, cold (the northern pine, spruce and
+	 * fir woods) -6 to 6, and polar under that.
+	 */
+	float MeanTempC(double Xcm, double HeightM) const;
+	/** Climate bands (C): colder than TemperateMinC is cold, warmer than TropicalMinC is tropical. */
+	static constexpr float TemperateMinC = 6.f;
+	static constexpr float WarmMinC = 15.f;
+	static constexpr float TropicalMinC = 22.f;
+	/** Which climate band a temperature is in, as a word ("Tropical", "Warm", "Temperate", "Cold", "Polar"). */
+	static const TCHAR* ClimateName(float TempC);
 	/** Height (m) of the polar sea ice at a point, or a negative number where the sea is open. */
 	double SeaIceM(double Xm, double Ym) const;
 	/** 0..1: how much a point is in the polar snows (all the land past about 65 degrees, even down at the shore). */

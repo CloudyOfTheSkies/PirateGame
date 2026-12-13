@@ -52,6 +52,7 @@ namespace ProcForest
 		{
 		case EProcTreeLife::Deciduous:
 		case EProcTreeLife::Fruit:
+		case EProcTreeLife::Evergreen: // (broad-leaved: olives and the rainforest's trees)
 			return EKind::Deciduous;
 		case EProcTreeLife::Conifer:
 			// (The tree table calls every tree that keeps its leaves a conifer, palms and acacias too.)
@@ -61,19 +62,44 @@ namespace ProcForest
 		}
 	}
 
-	float EvergreenShare(float HeightM, float TreeLineM)
+	float EvergreenShareAt(const FProcWorldGenerator& Gen, double Xcm, float HeightM)
 	{
-		// One tree in six by the sea; a little more than half at 300 m; nine in ten at 700 m; all of them from about two
-		// thirds of the way up to the tree line (940 m when it is at 1,450 m). Quickest change low down, where most of
-		// the woods are.
-		const float Top = FMath::Max(0.65f * TreeLineM, 100.f);
-		const float T = FMath::Clamp(HeightM / Top, 0.f, 1.f);
-		return 0.15f + 0.85f * (1.f - FMath::Pow(1.f - T, 1.6f));
+		// Only in the north, and only where it is colder than temperate: none at 6.5 C and over (the start's latitudes by
+		// the sea), most of the woods at 3 C (high on the slopes there, or the far north), nearly all colder still.
+		if (Gen.GetLatitudeDeg(Xcm) < 0.0)
+		{
+			return 0.f;
+		}
+		const float T = Gen.MeanTempC(Xcm, HeightM);
+		return 0.97f * (1.f - FMath::SmoothStep(FProcWorldGenerator::TemperateMinC - 3.5f, FProcWorldGenerator::TemperateMinC + 0.5f, T));
 	}
 
-	bool IsEvergreenSpot(const FProcNoise& Noise, double Xcm, double Ycm, float HeightM, float TreeLineM, float Rand)
+	bool HasClimate(float MinTempC, float MaxTempC, bool bNorthOnly)
 	{
-		const float Share = EvergreenShare(HeightM, TreeLineM);
+		return bNorthOnly || MinTempC > -60.f || MaxTempC < 60.f;
+	}
+
+	float ClimateFit(const FProcWorldGenerator& Gen, float MinTempC, float MaxTempC, bool bNorthOnly, double Xcm, float HeightM)
+	{
+		if (bNorthOnly && Gen.GetLatitudeDeg(Xcm) < 0.0)
+		{
+			return 0.f;
+		}
+		if (MinTempC <= -60.f && MaxTempC >= 60.f)
+		{
+			return 1.f;
+		}
+		const float T = Gen.MeanTempC(Xcm, HeightM);
+		constexpr float Soft = 0.75f;
+		return FMath::SmoothStep(MinTempC - Soft, MinTempC + Soft, T) * (1.f - FMath::SmoothStep(MaxTempC - Soft, MaxTempC + Soft, T));
+	}
+
+	bool IsEvergreenSpot(const FProcNoise& Noise, double Xcm, double Ycm, float Share, float Rand)
+	{
+		if (Share <= 0.001f)
+		{
+			return false;
+		}
 		if (Share >= 0.999f)
 		{
 			return true;
@@ -115,6 +141,10 @@ FProcForest::FProcForest(const TArray<FProcFoliageType>& Foliage, float InDensit
 		R.Kind = Kind;
 		R.Density = T.DensityPer100m2;
 		R.bPalm = T.Name.Contains(TEXT("palm"));
+		R.bClimate = ProcForest::HasClimate(T.MinTempC, T.MaxTempC, T.bNorthOnly);
+		R.MinTempC = T.MinTempC;
+		R.MaxTempC = T.MaxTempC;
+		R.bNorthOnly = T.bNorthOnly;
 		R.bBiomes = T.Biomes.Max() > 0.f;
 		for (int32 b = 0; b < ProcBiomeCount; ++b)
 		{
@@ -315,6 +345,12 @@ int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, FSite& Site) const
 		{
 			continue;
 		}
+		// Each kind of tree in its own climate (the evergreens only in the cold north, olives where it is temperate, the
+		// canopy trees in the rainforest).
+		if (R.bClimate && HashUnit(Site.Hash, 6u) >= ClimateFit(Gen, R.MinTempC, R.MaxTempC, R.bNorthOnly, Site.X, Hm))
+		{
+			continue;
+		}
 		if (R.ForestMin > 0.f || R.ForestMax < 1.f)
 		{
 			const float Forest = Smp.TreeCover + (Rh - 0.5f) * 0.1f;
@@ -384,7 +420,7 @@ int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, FSite& Site) const
 	EKind Kind = EKind::Other;
 	if (HashUnit(Site.Hash, 3u) * Total >= Sum[int32(EKind::Other)])
 	{
-		Kind = IsEvergreenSpot(Noise, Site.X, Site.Y, Hm, TreeLineM, HashUnit(Site.Hash, 4u)) ? EKind::Evergreen : EKind::Deciduous;
+		Kind = IsEvergreenSpot(Noise, Site.X, Site.Y, EvergreenShareAt(Gen, Site.X, Hm), HashUnit(Site.Hash, 4u)) ? EKind::Evergreen : EKind::Deciduous;
 		if (Sum[int32(Kind)] <= 1e-6f)
 		{
 			// (None of that kind grows here: the other.)

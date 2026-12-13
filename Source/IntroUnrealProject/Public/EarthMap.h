@@ -4,8 +4,9 @@
 
 /**
  * A planet's continents, made up from the seed to look like the Earth's: a few great land masses of very different
- * sizes and shapes (long and ragged, with peninsulas, gulfs, inland seas and island chains), about 29% of the surface,
- * and sometimes an ice continent over a pole. Worked out on the sphere (so nothing is cut at the map's edge and the
+ * sizes and shapes, each a chain of pieces along a curving spine with arms branching off it, peninsulas sticking out,
+ * gulfs, bays and inland seas bitten out, arcs of islands off the coasts and fjords in the far north; about 29% of the
+ * surface, and sometimes an ice continent over a pole. Worked out on the sphere (so nothing is cut at the map's edge and the
  * shapes stretch towards the poles as on a world map), then kept on a grid of latitude and longitude with how far each
  * point is from the nearest coast. Read only once built, so any thread may use it.
  */

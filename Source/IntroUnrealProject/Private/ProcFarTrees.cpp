@@ -235,7 +235,8 @@ namespace OceanFarTrees
 {
 FString MeshName(int32 Kind, int32 Variant)
 {
-	static const TCHAR* Names[NumKinds] = { TEXT("Broadleaf"), TEXT("Conifer"), TEXT("BroadleafTree"), TEXT("ConiferTree"), TEXT("Palm") };
+	static const TCHAR* Names[NumKinds] = { TEXT("Broadleaf"), TEXT("Conifer"), TEXT("BroadleafTree"), TEXT("ConiferTree"), TEXT("Palm"), TEXT("EvergreenBroadleaf"),
+		TEXT("EvergreenBroadleafTree") };
 	return FString::Printf(TEXT("SM_OW_FarTrees_%s_%d"), Names[FMath::Clamp(Kind, 0, NumKinds - 1)], Variant);
 }
 
@@ -261,7 +262,12 @@ TArray<FTreeKind> TreeKinds(const TArray<FProcFoliageType>& Foliage, TFunctionRe
 		K.MaxH = T.MaxHeightM;
 		K.DryMin = T.DryMin;
 		K.DryMax = T.DryMax;
-		K.Look = T.Name.Contains(TEXT("palm")) ? 2 : (T.TreeLife == EProcTreeLife::Conifer ? 1 : 0);
+		K.Look = T.Name.Contains(TEXT("palm")) ? 2 : (T.TreeLife == EProcTreeLife::Conifer ? 1 : (T.TreeLife == EProcTreeLife::Evergreen ? 3 : 0));
+		K.Size = T.Name.Contains(TEXT("Canopy")) ? 2.6f : (T.Name.Contains(TEXT("Olive")) ? 0.6f : 1.f);
+		K.bClimate = ProcForest::HasClimate(T.MinTempC, T.MaxTempC, T.bNorthOnly);
+		K.MinTempC = T.MinTempC;
+		K.MaxTempC = T.MaxTempC;
+		K.bNorthOnly = T.bNorthOnly;
 	}
 	return Out;
 }
@@ -273,6 +279,19 @@ FString MaterialName()
 
 FProcModel Clump(int32 Kind, int32 Variant)
 {
+	if (Kind == 5 || Kind == 6)
+	{
+		// As the broadleaf ones, marked evergreen (UV x = 1): the material keeps them green all year.
+		FProcModel Model = Clump(Kind == 5 ? 0 : 2, Variant);
+		for (FProcModelSection& S : Model.Sections)
+		{
+			for (FVector2f& UV : S.UVs)
+			{
+				UV.X = 1.f;
+			}
+		}
+		return Model;
+	}
 	FProcModel Model;
 	FProcModelSection& S = Model.Section(0);
 	FProcRandom Rng(FProcNoise::Hash(0xFA77u, uint32(Kind), uint32(Variant), 91u));
@@ -368,6 +387,11 @@ FOceanFarTrees::FOceanFarTrees(AActor& InOwner, TSharedPtr<FProcWorldGenerator, 
 		{
 			const FString Name = MeshName(k, v);
 			UStaticMesh* M = LoadObject<UStaticMesh>(nullptr, *FString::Printf(TEXT("/Game/OceanWorld/Meshes/%s.%s"), *Name, *Name), nullptr, LOAD_NoWarn);
+			if (!M && k >= 5)
+			{
+				// (Built before the evergreen broadleaf kinds: the broadleaf ones stand in for them.)
+				M = Meshes.IsValidIndex((k == 5 ? 0 : 2) * NumVariants + v) ? Meshes[(k == 5 ? 0 : 2) * NumVariants + v] : nullptr;
+			}
 			if (!M)
 			{
 				UE_LOG(LogOceanFarTrees, Warning, TEXT("%s is missing: no woods past where the trees are drawn (build them with -run=OceanWorld -FarTrees)"), *Name);
@@ -442,7 +466,8 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 			}
 			// How many trees the tree table puts in this square, and of which looks (as BuildFoliageCell has them, less
 			// the patches and the dice: on average).
-			float Per[3] = { 0.f, 0.f, 0.f };
+			float Per[4] = { 0.f, 0.f, 0.f, 0.f };
+			float SizeSum = 0.f; // (of the ones that keep their leaves: how big they are, on average)
 			for (const FTreeKind& K : Kinds)
 			{
 				if (Hm < K.MinH || Hm > K.MaxH || Smp.Dryness < K.DryMin || Smp.Dryness > K.DryMax)
@@ -468,19 +493,30 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 				{
 					Mult *= Gen.PalmClimate(X); // (palms only near the equator)
 				}
+				if (K.bClimate)
+				{
+					Mult *= ProcForest::ClimateFit(Gen, K.MinTempC, K.MaxTempC, K.bNorthOnly, X, Hm); // (each in its own climate)
+				}
 				Per[K.Look] += K.PerM2 * Mult;
+				SizeSum += K.Look == 3 ? K.PerM2 * Mult * K.Size : 0.f;
 			}
 			// As thick as the trees' own woods (thicker deep in them), and of the same kinds: palms as the table has them,
 			// the rest evergreen or broadleaf by the height of the ground (ProcForest).
-			const float TablePer = Per[0] + Per[1] + Per[2];
+			const float TablePer = Per[0] + Per[1] + Per[2] + Per[3];
+			const float KeptSize = Per[3] > 0.f ? FMath::Clamp(SizeSum / Per[3], 0.5f, 3.f) : 1.f;
 			if (TablePer <= 0.f)
 			{
 				continue;
 			}
 			const float Woods = ProcForest::WoodsPer100m2(TablePer * 100.f, Smp.TreeCover, WoodsSpacingM, WoodsFill) * 0.01f;
-			const float Leafy = Per[0] + Per[1];
-			const bool bEvergreen = ProcForest::IsEvergreenSpot(Gen.GetNoise(), X, Y, Hm, Gen.GetSettings().TreeLineM, FMath::Frac(Rc * 13.7f + Rv * 3.1f));
-			Per[0] = bEvergreen ? 0.f : Leafy;
+			const float Leafy = Per[0] + Per[1] + Per[3];
+			const float Broad = Per[0] + Per[3];
+			// (the evergreens only where it is cold enough for them, and only where they grow at all)
+			bool bEvergreen = ProcForest::IsEvergreenSpot(Gen.GetNoise(), X, Y, ProcForest::EvergreenShareAt(Gen, X, Hm), FMath::Frac(Rc * 13.7f + Rv * 3.1f));
+			bEvergreen = (bEvergreen && Per[1] > 0.f) || Broad <= 0.f;
+			const float KeepShare = Broad > 0.f ? Per[3] / Broad : 0.f; // (of the broad-leaved ones, those that keep their leaves)
+			Per[0] = bEvergreen ? 0.f : Leafy * (1.f - KeepShare);
+			Per[3] = bEvergreen ? 0.f : Leafy * KeepShare;
 			Per[1] = bEvergreen ? Leafy : 0.f;
 			const float Expected = float(Woods * SquareM2);
 			// Thick woods: a clump of crowns stands for a square's worth of trees. Elsewhere: one tree, as often as there is one.
@@ -499,13 +535,13 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 			{
 				continue;
 			}
-			const float Total = FMath::Max(Per[0] + Per[1] + Per[2], 1e-9f);
+			const float Total = FMath::Max(Per[0] + Per[1] + Per[2] + Per[3], 1e-9f);
 			const float Pick = Rc * Total;
-			const int32 Look = Pick < Per[1] ? 1 : (Pick < Per[1] + Per[2] ? 2 : 0);
-			const int32 Kind = bClump ? (Look == 1 ? 1 : 0) : (Look == 1 ? 3 : (Look == 2 ? 4 : 2));
+			const int32 Look = Pick < Per[1] ? 1 : (Pick < Per[1] + Per[2] ? 2 : (Pick < Per[1] + Per[2] + Per[3] ? 3 : 0));
+			const int32 Kind = Look == 3 ? (bClump ? 5 : 6) : (bClump ? (Look == 1 ? 1 : 0) : (Look == 1 ? 3 : (Look == 2 ? 4 : 2)));
 			// (Two of the variants in any one cell: half as many components to draw, and stands of like trees.)
 			const int32 Variant = (FirstVariant + (Rv < 0.5f ? 0 : 1)) % NumVariants;
-			const float Scale = FMath::Lerp(bClump ? 0.85f : 0.8f, bClump ? 1.2f : 1.25f, Rs);
+			const float Scale = FMath::Lerp(bClump ? 0.85f : 0.8f, bClump ? 1.2f : 1.25f, Rs) * (Look == 3 ? KeptSize : 1.f);
 			R->PerMesh[Kind * NumVariants + Variant].Add(FTransform(FQuat(FVector::UpVector, Ryaw * 2.0 * PI), FVector(X, Y, Smp.HeightCm - 150.0),
 				FVector(Scale, Scale, Scale * FMath::Lerp(0.9f, 1.12f, Rz))));
 			++R->Count;

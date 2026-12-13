@@ -439,6 +439,26 @@ float FProcWorldGenerator::PalmClimate(double Xcm) const
 	return float(1.0 - SmoothStep(23.0, 30.0, FMath::Abs(GetLatitudeDeg(Xcm))));
 }
 
+float FProcWorldGenerator::MeanTempC(double Xcm, double HeightM) const
+{
+	// The Earth's yearly means at sea level, latitude by latitude (degrees, C).
+	static const float Lat[] = { 0.f, 15.f, 25.f, 35.f, 45.f, 55.f, 65.f, 75.f, 90.f };
+	static const float Temp[] = { 27.f, 26.5f, 23.f, 17.f, 11.f, 4.5f, -2.f, -12.f, -25.f };
+	const float A = float(FMath::Min(FMath::Abs(GetLatitudeDeg(Xcm)), 90.0));
+	int32 i = 0;
+	while (i < UE_ARRAY_COUNT(Lat) - 2 && A > Lat[i + 1])
+	{
+		++i;
+	}
+	const float T = FMath::Lerp(Temp[i], Temp[i + 1], FMath::Clamp((A - Lat[i]) / (Lat[i + 1] - Lat[i]), 0.f, 1.f));
+	return T - 0.0065f * float(FMath::Max(HeightM, 0.0));
+}
+
+const TCHAR* FProcWorldGenerator::ClimateName(float TempC)
+{
+	return TempC >= TropicalMinC ? TEXT("Tropical") : (TempC >= WarmMinC ? TEXT("Warm") : (TempC >= TemperateMinC ? TEXT("Temperate") : (TempC >= -6.f ? TEXT("Cold") : TEXT("Polar"))));
+}
+
 double FProcWorldGenerator::PolarSnow(double Xm, double Ym) const
 {
 	using namespace ProcWorldGen;

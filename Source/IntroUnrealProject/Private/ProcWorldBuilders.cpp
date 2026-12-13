@@ -817,6 +817,8 @@ namespace ProcWorldBuild
 		{
 			return;
 		}
+		// And each kind in its own climate.
+		const bool bClimate = ProcForest::HasClimate(Type.MinTempC, Type.MaxTempC, Type.bNorthOnly);
 		FProcRandom Rng(FProcNoise::Hash(uint32(Gen.GetSettings().Seed), uint32(Cell.X), uint32(Cell.Y), uint32(TypeIndex) * 7919u + 17u));
 
 		// A stand of a few variants per cell (or all of them).
@@ -868,6 +870,10 @@ namespace ProcWorldBuild
 					continue;
 				}
 				if (bPalm && Rh >= Gen.PalmClimate(X))
+				{
+					continue;
+				}
+				if (bClimate && FMath::Frac(Rh * 7.31f + Rw * 3.7f) >= ProcForest::ClimateFit(Gen, Type.MinTempC, Type.MaxTempC, Type.bNorthOnly, X, Hm))
 				{
 					continue;
 				}

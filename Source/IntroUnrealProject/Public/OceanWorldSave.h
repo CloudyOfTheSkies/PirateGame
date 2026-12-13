@@ -19,6 +19,62 @@ struct INTROUNREALPROJECT_API FOceanWaypoint
 	FVector Location = FVector::ZeroVector;
 };
 
+/**
+ * The menu's settings that are the game's own (graphics quality, frame rate, the window and resolution are Unreal's own
+ * game user settings): kept in the save, the same in every world. See AProceduralOceanWorld::ApplySettings.
+ */
+USTRUCT(BlueprintType)
+struct INTROUNREALPROJECT_API FOceanSettings
+{
+	GENERATED_BODY()
+
+	// --- Game settings ---
+
+	/** Brightness: the display gamma (1.6 dark .. 3.0 bright; 2.2 as it was made). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
+	float Brightness = 2.2f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
+	bool bMotionBlur = true;
+	/** Real minutes a whole day and night lasts. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
+	float DayLengthMinutes = 120.f;
+	/** 0 the weather changes by itself; else always this weather (an EOceanWeather + 1). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
+	int32 WeatherMode = 0;
+	/** How often the game saves where you are (minutes; 0 only when you leave). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
+	int32 AutosaveMinutes = 2;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
+	bool bShowFps = false;
+	/** 0..1 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
+	float MasterVolume = 1.f;
+
+	// --- Player settings ---
+
+	/** How fast the mouse (and stick) turns the view: 1 as it was made. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Player")
+	float MouseSensitivity = 1.f;
+	/** Mouse up looks down. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Player")
+	bool bInvertLook = false;
+	/** Degrees across the screen. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Player")
+	float FieldOfView = 90.f;
+	/** How far behind the pirate the camera rides: times its own distance (0.5 close .. 1.8 far). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Player")
+	float CameraDistance = 1.f;
+	/** The clock in 24 hours (14:30) or 12 (2:30 pm). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Player")
+	bool bClock24 = true;
+	/** The small map in the corner. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Player")
+	bool bMinimap = true;
+	/** The welcome message and the keys at the start of a voyage. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Player")
+	bool bHints = true;
+};
+
 /** One ocean world the player has played: which seed, where they were and the places they marked. */
 USTRUCT(BlueprintType)
 struct INTROUNREALPROJECT_API FOceanWorldRecord
@@ -27,6 +83,12 @@ struct INTROUNREALPROJECT_API FOceanWorldRecord
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
 	int32 Seed = 0;
+	/** The name it was given on the new-game screen (empty: "Ocean world <seed>"). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	FString Name;
+	/** Made as a crew's voyage (not yet: every voyage is a lone landlubber's for now). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	bool bCrew = false;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
 	FDateTime LastPlayed;
@@ -100,6 +162,9 @@ public:
 	/** The player's name (for "/set admin <name>"). */
 	UPROPERTY()
 	FString PlayerName = TEXT("Captain");
+	/** The menu's Game and Player settings. */
+	UPROPERTY()
+	FOceanSettings Settings;
 
 	/** Load the saved worlds (or an empty list). */
 	static UOceanWorldSaveGame* Load();

@@ -6,6 +6,7 @@
 
 class AProceduralOceanWorld;
 class SPixelText;
+class SEditableText;
 class SWidgetSwitcher;
 class SScrollBox;
 class SVerticalBox;
@@ -17,9 +18,9 @@ enum class EOceanMenuPage : uint8
 	Games,      // the voyage so far and the keys (what Esc opens)
 	Main,       // (no longer a page of its own: shows the voyage)
 	OtherGames, // Play Another Game: your other ocean worlds and the project's other levels
-	Settings,   // Settings: the render distance
+	Settings,   // Settings: two tabs, Game Settings (the world and the graphics) and Player Settings (you and your view)
 	Character,  // Pirate: how your pirate looks (OceanCharacterPage), with the camera in front of them
-	NewGame,    // New Voyage: make a new world (its size, admin commands, the season it starts in), then Set Sail
+	NewGame,    // New Voyage: make a new world (its name, seed, size, admin commands, the season it starts in, alone or with a crew), then Set Sail
 };
 
 /**
@@ -28,7 +29,9 @@ enum class EOceanMenuPage : uint8
  * bottom with every choice in one row (Continue, New Voyage, Other Games, Settings, Quit).
  *  - Esc while playing opens it on the voyage: the voyage so far (world, time, time played, waypoints) and the keys.
  *  - Other Games and Settings open their page on parchment in the middle (their button lit); a second click, or Esc,
- *    goes back to the voyage. Settings: Render Distance opens a slider and buttons (100 m to 12,000 m).
+ *    goes back to the voyage. Settings has two tabs: Game Settings (render distance, graphics, frame rate, brightness,
+ *    the day's length, the weather, autosave, volume...) and Player Settings (your name, the mouse, the camera, the
+ *    clock, the map, hints), each a list of lines to step with < > or a slider.
  *  - Pirate opens the Character page: the camera swings round in front of the player and a board on the right
  *    changes how they look (the game runs on behind it, so the coat blows and the changes show).
  *  - Esc on the voyage, M anywhere, or Continue closes the menu.
@@ -48,8 +51,10 @@ public:
 
 	void ShowPage(EOceanMenuPage Page);
 	EOceanMenuPage GetPage() const { return CurrentPage; }
-	/** Opens (or folds away) the slider under Render Distance on the Settings page. */
-	void SetRenderEditOpen(bool bOpenIt) { bRenderEditOpen = bOpenIt; }
+	/** (Kept for the screenshot tour: the render distance is always open on the Game Settings tab now.) */
+	void SetRenderEditOpen(bool bOpenIt) { bPlayerTab = false; }
+	/** Shows the Game Settings tab or the Player Settings tab of the Settings page. */
+	void ShowSettingsTab(bool bPlayer);
 
 	/** What the Esc key does while the menu is open: back to the voyage, and from the voyage back to the game. */
 	void HandleEscape();
@@ -96,15 +101,32 @@ private:
 	TSharedPtr<SPixelText> StatusText;
 	TSharedPtr<SPixelText> PageNameText; // under the title: which page is open
 	TSharedPtr<SScrollBox> OtherList;
-	// The settings page's button and number, one per size the page is built at.
-	TArray<TSharedPtr<SPixelText>> RenderButtonTexts;
-	TArray<TSharedPtr<SPixelText>> RenderValueTexts;
-	/** The slider and buttons under Render Distance are open. */
-	bool bRenderEditOpen = false;
+	// The settings page: which tab, and each line's value and how to read it.
+	bool bPlayerTab = false;
+	TSharedPtr<SWidgetSwitcher> SettingsTabs;
+	TArray<TPair<TSharedPtr<SPixelText>, TFunction<FString()>>> SettingLines;
+	TSharedPtr<SEditableText> PlayerNameEdit;
+	TSharedPtr<SPixelText> PlayerNameText;
+	/** Changes a setting of the game (FOceanSettings) and keeps it. */
+	void ChangeSetting(TFunctionRef<void(struct FOceanSettings&)> Change);
+	/** Unreal's own graphics settings (quality, frame rate, vsync, window, resolution) after a change. */
+	void ApplyGraphics();
 	// The new world: which of OceanMenu::WorldSizes, commands allowed, the season it starts in; and their lines.
 	int32 NewSizeIndex = 8; // (the Earth's size)
 	bool bNewAdmin = false;
 	int32 NewSeason = 0;
+	/** Its name and seed as typed (a number, or any words: they make a seed too), and alone or with a crew. */
+	FString NewName;
+	FString NewSeedText;
+	bool bNewCrew = false;
+	/** The seed the new world gets from what is typed (empty: a new random one). */
+	int32 NewWorldSeed() const;
+	/** Rolls a new random seed into the seed box. */
+	void RollSeed();
+	TArray<TSharedPtr<SEditableText>> NewNameEdits;
+	TArray<TSharedPtr<SPixelText>> NewNameTexts;
+	TArray<TSharedPtr<SEditableText>> NewSeedEdits;
+	TArray<TSharedPtr<SPixelText>> NewSeedTexts;
 	TArray<TSharedPtr<SPixelText>> NewSizeTexts;
 	TArray<TSharedPtr<SPixelText>> NewAdminTexts;
 	TArray<TSharedPtr<SPixelText>> NewSeasonTexts;

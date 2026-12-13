@@ -208,7 +208,8 @@ double OceanCalendar::SunDeclination(const FOceanDate& Date)
 
 void OceanCalendar::TreeLife(uint32 Hash, float& OutAgeAtStart, float& OutLifespan)
 {
-	OutLifespan = 70.f + 40.f * Unit(Hash, 1u);
+	// A hundred to three hundred years.
+	OutLifespan = 100.f + 200.f * Unit(Hash, 1u);
 	OutAgeAtStart = 20.f + (OutLifespan - 25.f) * Unit(Hash, 2u);
 }
 

@@ -56,7 +56,7 @@ namespace OceanMap
 		const FProcWorldSettings& Set = Gen.GetSettings();
 		FColor C = Mix(Lush, Dry, S.Dryness);
 		C = Mix(C, Sand, S.Sand + (Hm < 1.2f ? 1.f : 0.f));
-		const FColor Wood = Mix(Broadleaf, Evergreen, ProcForest::EvergreenShare(Hm, Set.TreeLineM));
+		const FColor Wood = Mix(Broadleaf, Evergreen, ProcForest::EvergreenShareAt(Gen, S.Xcm, Hm));
 		C = Mix(C, Wood, FMath::SmoothStep(0.25f, 0.7f, S.TreeCover));
 		C = Mix(C, Rock, FMath::Max(S.Alpine, S.Weight(EProcBiome::Mountain) * (1.f - S.TreeCover)) * 0.8f);
 		C = Mix(C, Snow, FMath::SmoothStep(Set.SnowLineM - 60.f, Set.SnowLineM + 60.f, Hm));
@@ -198,7 +198,7 @@ void UOceanWorldMap::ReleaseSlateResources(bool bReleaseChildren)
 bool UOceanWorldMap::IsMiniShown() const
 {
 	const AProceduralOceanWorld* O = OceanWorld.Get();
-	if (!O || bBig || !bHasPlayer || O->HidesMapForTour() || UOceanWorldDebugOverlay::IsAnyShown())
+	if (!O || bBig || !bHasPlayer || O->HidesMapForTour() || UOceanWorldDebugOverlay::IsAnyShown() || !O->IsMinimapOn())
 	{
 		return false;
 	}

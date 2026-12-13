@@ -1578,7 +1578,8 @@ UMaterial* BuildVegetationMaterial(UTexture2D* NeutralDetail, UTexture2D* FlatNo
 	UMaterialExpression* Strength = G.Scalar(TEXT("DetailStrength"), 0.f);
 	UMaterialExpression* Random = G.Add<UMaterialExpressionPerInstanceRandom>();
 	// The seasons. SeasonKind: 0 none, 1 leaves that fall (a share of the plants, EvergreenShare, keep theirs), 2 grass,
-	// 3 flowers, 4 a fruit tree's leaves, blossom and fruit, 5 fruit on the ground, 6 pinecones, 7 evergreen leaves.
+	// 3 flowers, 4 a fruit tree's leaves, blossom and fruit, 5 fruit on the ground, 6 pinecones, 7 evergreen leaves,
+	// 8 an evergreen fruit tree (an olive: its leaves stay all year, its blossom and fruit come and go as a fruit tree's).
 	// Leaves, blossom and fruit carry their pivots in UV1/UV2 (see FProcModelSection::UV1).
 	auto* PivotUV = G.Add<UMaterialExpressionTextureCoordinate>();
 	PivotUV->CoordinateIndex = 1;
@@ -1614,7 +1615,7 @@ if ((kind == 1.0 || kind == 4.0) && !keeps && tag > 0.5 && tag < 1.5)
 	float3 fall = pick < 0.3 ? float3(1.0, 0.13, 0.05) : (pick < 0.55 ? float3(1.0, 0.45, 0.06) : (pick < 0.8 ? float3(1.0, 0.78, 0.1) : float3(0.62, 0.36, 0.16)));
 	c = lerp(c, fall * (lumC * 2.6 + 0.01), turn);
 }
-if (kind == 4.0 && tag > 2.5)
+if ((kind == 4.0 || kind == 8.0) && tag > 2.5)
 {
 	// Fruit start small and green and ripen to their own colour late in the summer.
 	c = lerp(float3(0.10, 0.2, 0.025) * lerp(0.8, 1.2, pr), c, smoothstep(0.55, 1.0, FruitGrow));
@@ -1695,7 +1696,7 @@ float3 pivot = float3(Pivot.x, Pivot.y, Part.x);
 float3 off = float3(0.0, 0.0, 0.0);
 Sink = 0.0;
 bool keeps = frac(R * 61.7) < Evergreen;
-if ((kind == 1.0 || kind == 4.0) && !keeps && tag > 0.5)
+if (((kind == 1.0 || kind == 4.0) && !keeps && tag > 0.5) || (kind == 8.0 && tag > 1.5))
 {
 	float own = frac(R * 5.3); // (each tree a little ahead or behind the others)
 	float g = 1.0;
@@ -2147,6 +2148,9 @@ void BuildTreeMaterials(UMaterial* Veg)
 	Leaf(TEXT("MI_OW_TreeLeaves_Narrow"), EVeins::Narrow, 0.04f, 0.5f, 7.f);
 	Leaf(TEXT("MI_OW_TreeLeaves_Scale"), EVeins::Narrow, 0.f, 0.5f, 7.f);
 	Leaf(TEXT("MI_OW_TreeNeedles"), EVeins::Needle, 0.f, 0.25f, 7.f);
+	// Olives keep their silvery leaves all year (and blossom and fruit); the rainforest's trees keep theirs too.
+	Leaf(TEXT("MI_OW_TreeLeaves_Olive"), EVeins::Narrow, 0.f, 0.5f, 8.f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Canopy"), EVeins::Pinnate, 0.f, 0.6f, 7.f);
 	for (const TCHAR* Name : { TEXT("MI_OW_Bark"), TEXT("MI_OW_Bark_Birch"), TEXT("MI_OW_Bark_Smooth"), TEXT("MI_OW_Bark_Plated"), TEXT("MI_OW_Bark_Scaly"),
 		TEXT("MI_OW_Bark_Fibrous"), TEXT("MI_OW_Bark_Dead"), TEXT("MI_OW_Bark_Palm"), TEXT("MI_OW_Fronds") })
 	{
@@ -2192,11 +2196,13 @@ TMap<EProcTreeSpecies, TArray<UStaticMesh*>> BuildTrees(const FString& Only = FS
 	const FSpeciesCount SpeciesList[] = {
 		{ EProcTreeSpecies::Oak, TEXT("Oak"), 8 }, { EProcTreeSpecies::Maple, TEXT("Maple"), 8 }, { EProcTreeSpecies::Birch, TEXT("Birch"), 8 },
 		{ EProcTreeSpecies::Beech, TEXT("Beech"), 8 }, { EProcTreeSpecies::Willow, TEXT("Willow"), 4 }, { EProcTreeSpecies::Poplar, TEXT("Poplar"), 3 },
-		{ EProcTreeSpecies::Cypress, TEXT("Cypress"), 3 }, { EProcTreeSpecies::Acacia, TEXT("Acacia"), 5 }, { EProcTreeSpecies::Pine, TEXT("Pine"), 8 },
-		{ EProcTreeSpecies::Spruce, TEXT("Spruce"), 8 }, { EProcTreeSpecies::Fir, TEXT("Fir"), 8 }, { EProcTreeSpecies::Cedar, TEXT("Cedar"), 4 },
+		{ EProcTreeSpecies::Acacia, TEXT("Acacia"), 5 },
+		// The evergreens are pines, spruces and firs (cedars and cypresses are no longer planted).
+		{ EProcTreeSpecies::Pine, TEXT("Pine"), 8 }, { EProcTreeSpecies::Spruce, TEXT("Spruce"), 8 }, { EProcTreeSpecies::Fir, TEXT("Fir"), 8 },
 		{ EProcTreeSpecies::SnowySpruce, TEXT("SnowySpruce"), 5 }, { EProcTreeSpecies::CoconutPalm, TEXT("CoconutPalm"), 8 },
 		{ EProcTreeSpecies::DatePalm, TEXT("DatePalm"), 4 }, { EProcTreeSpecies::DeadTree, TEXT("DeadTree"), 5 }, { EProcTreeSpecies::Sapling, TEXT("Sapling"), 4 },
-		{ EProcTreeSpecies::Apple, TEXT("Apple"), 4 }, { EProcTreeSpecies::Cherry, TEXT("Cherry"), 4 } };
+		{ EProcTreeSpecies::Apple, TEXT("Apple"), 4 }, { EProcTreeSpecies::Cherry, TEXT("Cherry"), 4 },
+		{ EProcTreeSpecies::Olive, TEXT("Olive"), 4 }, { EProcTreeSpecies::Kapok, TEXT("Kapok"), 4 }, { EProcTreeSpecies::Mahogany, TEXT("Mahogany"), 4 } };
 	TArray<FString> Kinds;
 	Only.ParseIntoArray(Kinds, TEXT("+"));
 	TMap<EProcTreeSpecies, TArray<UStaticMesh*>> Trees;
@@ -2219,7 +2225,10 @@ TMap<EProcTreeSpecies, TArray<UStaticMesh*>> BuildTrees(const FString& Only = FS
 		case EProcTreeSpecies::Poplar: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Fibrous")); break;
 		case EProcTreeSpecies::Cypress: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Fibrous")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Scale")); break;
 		case EProcTreeSpecies::Pine: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Plated")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
-		case EProcTreeSpecies::Fir: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Smooth")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
+		case EProcTreeSpecies::Fir: BarkMat = NamedMaterial(TEXT("MI_OW_Bark")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
+		case EProcTreeSpecies::Olive: BarkMat = NamedMaterial(TEXT("MI_OW_Bark")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Olive")); break;
+		case EProcTreeSpecies::Kapok: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Smooth")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Canopy")); break;
+		case EProcTreeSpecies::Mahogany: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Scaly")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Canopy")); break;
 		case EProcTreeSpecies::Cedar: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Fibrous")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
 		case EProcTreeSpecies::Spruce:
 		case EProcTreeSpecies::SnowySpruce: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Scaly")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeNeedles")); break;
@@ -2328,6 +2337,8 @@ TArray<UStaticMesh*> BuildTurfs()
 struct FFoliageSpec
 {
 	float Density = 1.f;
+	float MinTempC = -100.f, MaxTempC = 100.f; // the climate (FProcFoliageType::MinTempC)
+	bool bNorthOnly = false;
 	float ViewM = 300.f;
 	float CellM = 64.f;
 	float MinH = 1.f;
@@ -2411,6 +2422,9 @@ void AddFoliage(TArray<FProcFoliageType>& Out, const FString& Name, const TArray
 	T.bCastShadow = S.bShadow;
 	T.WidthVariation = S.WidthVar;
 	T.bMatchGrassTexture = S.bMatchGrass;
+	T.MinTempC = S.MinTempC;
+	T.MaxTempC = S.MaxTempC;
+	T.bNorthOnly = S.bNorthOnly;
 }
 
 /** The models of those kinds of tree. */
@@ -2441,13 +2455,17 @@ void SetTreeLife(TArray<FProcFoliageType>& Foliage)
 {
 	for (FProcFoliageType& T : Foliage)
 	{
-		if (T.Name == TEXT("Broadleaf trees") || T.Name == TEXT("Willows") || T.Name == TEXT("Poplars and cypresses"))
+		if (T.Name == TEXT("Broadleaf trees") || T.Name == TEXT("Willows") || T.Name == TEXT("Poplars"))
 		{
 			T.TreeLife = EProcTreeLife::Deciduous;
 		}
 		else if (T.Name == TEXT("Fruit trees"))
 		{
 			T.TreeLife = EProcTreeLife::Fruit;
+		}
+		else if (T.Name == TEXT("Olive trees") || T.Name == TEXT("Canopy trees"))
+		{
+			T.TreeLife = EProcTreeLife::Evergreen;
 		}
 		else if (T.Name != TEXT("Dead trees") && T.Child == EProcFoliageChild::None)
 		{
@@ -2472,31 +2490,51 @@ TArray<FProcFoliageType> TreeFoliage(const TMap<EProcTreeSpecies, TArray<UStatic
 	FFoliageSpec S;
 	auto TreesOf = [&Trees](std::initializer_list<EProcTreeSpecies> List) { return TreesOfKinds(Trees, List); };
 	// Forests are thick woods (about one tree every 7 m); elsewhere the trees are as spread out as before.
+	// The climates (mean yearly temperature, C: see FProcWorldGenerator::MeanTempC): the broad-leaved woods from the cold
+	// north to the warm lands, never in the tropics, where the rainforest's canopy trees take over; the evergreens
+	// (pines, spruces and firs) only where it is colder than temperate, and only north of the equator; olives where it
+	// is temperate.
+	constexpr float NotTropical = FProcWorldGenerator::TropicalMinC - 1.f;
+	constexpr float Cold = FProcWorldGenerator::TemperateMinC;
 	S = TreeSpec();
-	S.Density = 1.15f; S.MinH = 1.5f; S.MaxH = 700.f; S.VariantsPerCell = 14;
+	S.Density = 1.15f; S.MinH = 1.5f; S.MaxH = 700.f; S.VariantsPerCell = 14; S.MaxTempC = NotTropical;
 	S.Biomes = Biomes(0, 0, 1.f, 0.038f, 0, 0.083f, 0, 0.22f);
 	AddFoliage(Foliage, TEXT("Broadleaf trees"), TreesOf({ EProcTreeSpecies::Oak, EProcTreeSpecies::Maple, EProcTreeSpecies::Birch, EProcTreeSpecies::Beech, EProcTreeSpecies::Sapling }), S);
 	S = TreeSpec();
-	S.Density = 0.8f; S.MinH = 180.f; S.MaxH = 1450.f; S.Slope = 36.f; S.VariantsPerCell = 10;
+	S.Density = 0.8f; S.MinH = 180.f; S.MaxH = 1450.f; S.Slope = 36.f; S.VariantsPerCell = 10; S.MaxTempC = Cold; S.bNorthOnly = true;
 	S.Biomes = Biomes(0, 0, 1.f, 0, 0, 1.f, 0, 0.2f);
 	AddFoliage(Foliage, TEXT("Conifers"), TreesOf({ EProcTreeSpecies::Pine, EProcTreeSpecies::Spruce, EProcTreeSpecies::Fir }), S);
 	S = TreeSpec();
-	S.Density = 0.5f; S.MinH = 1200.f; S.MaxH = 1700.f; S.Slope = 36.f; S.ScaleMin = 0.6f; S.ScaleMax = 1.1f;
+	S.Density = 0.5f; S.MinH = 1200.f; S.MaxH = 1700.f; S.Slope = 36.f; S.ScaleMin = 0.6f; S.ScaleMax = 1.1f; S.MaxTempC = Cold; S.bNorthOnly = true;
 	S.Biomes = Biomes(0, 0, 0.3f, 0, 0, 1.f, 0, 0);
 	AddFoliage(Foliage, TEXT("Snowy spruces"), TreesOf({ EProcTreeSpecies::SnowySpruce }), S);
 	S = TreeSpec();
-	S.Density = 0.04f; S.MaxH = 80.f; S.PatchM = 60.f; S.PatchCover = 0.35f;
+	S.Density = 0.04f; S.MaxH = 80.f; S.PatchM = 60.f; S.PatchCover = 0.35f; S.MaxTempC = NotTropical;
 	S.Biomes = Biomes(0, 0, 0.3f, 1.f, 0, 0, 0, 0.5f);
 	AddFoliage(Foliage, TEXT("Willows"), TreesOf({ EProcTreeSpecies::Willow }), S);
 	S = TreeSpec();
-	S.Density = 0.06f; S.MaxH = 500.f; S.PatchM = 80.f; S.PatchCover = 0.35f;
+	S.Density = 0.06f; S.MaxH = 500.f; S.PatchM = 80.f; S.PatchCover = 0.35f; S.MaxTempC = NotTropical;
 	S.Biomes = Biomes(0, 0, 0, 0.3f, 0, 0, 0, 1.f);
-	AddFoliage(Foliage, TEXT("Poplars and cypresses"), TreesOf({ EProcTreeSpecies::Poplar, EProcTreeSpecies::Cypress }), S);
+	AddFoliage(Foliage, TEXT("Poplars"), TreesOf({ EProcTreeSpecies::Poplar }), S);
 	// Wild apples and cherries in small groves in the meadows and hills (apples first, then cherries: see the fallen fruit).
 	S = TreeSpec();
 	S.Density = 0.05f; S.MinH = 2.f; S.MaxH = 450.f; S.Slope = 24.f; S.PatchM = 90.f; S.PatchCover = 0.3f; S.ScaleMin = 0.85f; S.ScaleMax = 1.15f;
+	S.MinTempC = 3.f; S.MaxTempC = 19.f;
 	S.Biomes = Biomes(0, 0, 0.12f, 1.f, 0, 0, 0, 0.8f);
 	AddFoliage(Foliage, TEXT("Fruit trees"), TreesOf({ EProcTreeSpecies::Apple, EProcTreeSpecies::Cherry }), S);
+	// Olive groves on the drier meadows and hills, only where it is temperate (the warmer half of it most of all).
+	S = TreeSpec();
+	S.Density = 0.08f; S.MinH = 2.f; S.MaxH = 650.f; S.Slope = 28.f; S.PatchM = 110.f; S.PatchCover = 0.45f; S.ScaleMin = 0.85f; S.ScaleMax = 1.2f;
+	S.DryMin = 0.12f; S.MinTempC = 9.f; S.MaxTempC = FProcWorldGenerator::WarmMinC + 2.f;
+	S.Biomes = Biomes(0, 0, 0.15f, 1.f, 0, 0.1f, 0, 1.f);
+	AddFoliage(Foliage, TEXT("Olive trees"), TreesOf({ EProcTreeSpecies::Olive }), S);
+	// The rainforest near the equator: the canopy (mahoganies), with kapoks standing out over it, in the woods and on
+	// the hills where it is tropical.
+	S = TreeSpec();
+	S.Density = 0.32f; S.MinH = 2.f; S.MaxH = 900.f; S.Slope = 34.f; S.VariantsPerCell = 8; S.ScaleMin = 0.85f; S.ScaleMax = 1.15f;
+	S.MinTempC = FProcWorldGenerator::TropicalMinC + 1.5f;
+	S.Biomes = Biomes(0, 0, 1.f, 0.06f, 0, 0.3f, 0, 0.6f);
+	AddFoliage(Foliage, TEXT("Canopy trees"), TreesOf({ EProcTreeSpecies::Mahogany, EProcTreeSpecies::Kapok }), S);
 	S = TreeSpec();
 	S.Density = 0.03f; S.MaxH = 600.f; S.DryMin = 0.45f;
 	S.Biomes = Biomes(0, 0, 0, 1.f, 0.15f, 0, 0, 0.3f);
@@ -2528,12 +2566,9 @@ TArray<FProcFoliageType> EvergreenFoliage(const TMap<EProcTreeSpecies, TArray<US
 	// Stands of pines, spruces and firs among the broad-leaved woods, and the odd one out in the open.
 	FFoliageSpec S = TreeSpec();
 	S.Density = 0.85f; S.MinH = 3.f; S.MaxH = 260.f; S.Slope = 34.f; S.PatchM = 130.f; S.PatchCover = 0.5f; S.VariantsPerCell = 8;
+	S.MaxTempC = FProcWorldGenerator::TemperateMinC; S.bNorthOnly = true; // (only in the cold north: see TreeFoliage)
 	S.Biomes = Biomes(0, 0, 1.f, 0.022f, 0, 0.6f, 0, 0.2f);
 	AddFoliage(Foliage, TEXT("Lowland evergreens"), TreesOfKinds(Trees, { EProcTreeSpecies::Pine, EProcTreeSpecies::Spruce, EProcTreeSpecies::Fir }), S);
-	S = TreeSpec();
-	S.Density = 0.02f; S.MinH = 4.f; S.MaxH = 700.f;
-	S.Biomes = Biomes(0, 0, 0.6f, 0.6f, 0, 0.2f, 0, 1.f);
-	AddFoliage(Foliage, TEXT("Cedars"), TreesOfKinds(Trees, { EProcTreeSpecies::Cedar }), S);
 	SetTreeLife(Foliage);
 	return Foliage;
 }
@@ -2674,6 +2709,8 @@ bool UpdateLevelFoliage(const TMap<EProcTreeSpecies, TArray<UStaticMesh*>>& Tree
 			Ocean->Foliage.Add(Type);
 		}
 	}
+	// Rows the table no longer has (the evergreens are only pines, spruces and firs now; the poplars have a row of their own).
+	Ocean->Foliage.RemoveAll([](const FProcFoliageType& X) { return X.Name == TEXT("Poplars and cypresses") || X.Name == TEXT("Cedars"); });
 	if (FProcFoliageType* Bush = Ocean->Foliage.FindByPredicate([](const FProcFoliageType& X) { return X.Name == TEXT("Bushes"); }))
 	{
 		Bush->Meshes.Reset();

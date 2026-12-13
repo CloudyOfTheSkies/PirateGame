@@ -66,6 +66,7 @@ enum class EProcTreeLife : uint8
 	Deciduous, // ages, grows and dies; loses its leaves in winter (the leaves are the material's business)
 	Conifer,   // evergreen; drops pinecones once it is old enough, and seedlings come up from them
 	Fruit,     // like a deciduous tree, and blossoms and bears fruit that falls under it
+	Evergreen, // a broad-leaved tree that keeps its leaves all year (olives, the rainforest's canopy trees): ages and grows
 };
 
 /** Something a tree puts on the ground round it, placed from that tree type's own trees (Parent names the type). */
@@ -130,6 +131,16 @@ struct INTROUNREALPROJECT_API FProcFoliageType
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rules")
 	EProcGroundRule Ground = EProcGroundRule::Any;
 
+	/**
+	 * The climate it grows in: the mean yearly temperature (C) at the ground where it stands (FProcWorldGenerator::
+	 * MeanTempC), with a soft edge of a degree or two; bNorthOnly: only north of the equator.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rules")
+	float MinTempC = -100.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rules")
+	float MaxTempC = 100.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rules")
+	bool bNorthOnly = false;
 	/** Grass dryness window (0 lush .. 1 dry). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rules", meta = (ClampMin = "0", ClampMax = "1"))
 	float DryMin = 0.f;
@@ -431,9 +442,19 @@ public:
 
 	/**
 	 * Starts a new world from the new-game screen: SizeKm across (0 = endless), with commands allowed (Admin) or not,
-	 * starting in that season.
+	 * starting in that season, under that name (empty: "Ocean world <seed>"). bCrew: a crew's voyage (only marked for
+	 * now: there is no multiplayer yet).
 	 */
-	void StartNewWorld(int32 Seed, float SizeKm, bool bAdmin, int32 StartSeason);
+	void StartNewWorld(int32 Seed, float SizeKm, bool bAdmin, int32 StartSeason, const FString& Name = FString(), bool bCrew = false);
+	/** This world's name, as it was given on the new-game screen ("Ocean world <seed>" if it was given none). */
+	FString GetWorldName() const;
+	/** The menu's Game and Player settings, applied now (bSave: and kept for next time, in every world). */
+	void ApplySettings(const FOceanSettings& InSettings, bool bSave);
+	const FOceanSettings& GetGameSettings() const { return GameSettings; }
+	/** Renames the player (their admin rights in this world go with the name), kept in the save. */
+	void SetPlayerName(const FString& NewName);
+	/** The small map in the corner is on (a Player setting). */
+	bool IsMinimapOn() const { return GameSettings.bMinimap; }
 	/** Runs a command typed in the "/" box (with or without its slash); what it says back goes in OutLines. */
 	void RunCommand(const FString& Line, TArray<FString>& OutLines);
 	/** Commands are on in this world and the player is one of its admins. */
@@ -853,6 +874,19 @@ private:
 	int32 SeasonalFoliageKey = -1;
 	/** The world day this world began on (its trees' ages count from it). */
 	double WorldStartDay = 0.0;
+	/** The name the new-game screen gave this world, and whether it was made as a crew's voyage. */
+	FString WorldName;
+	bool bCrewWorld = false;
+	/** The menu's settings (see ApplySettings). */
+	FOceanSettings GameSettings;
+	bool bFpsShown = false;
+	int32 AppliedWeatherMode = -1;
+	/** The pawn the view settings were last put on (a new one gets them too). */
+	TWeakObjectPtr<APawn> ViewSettingsPawn;
+	/** Puts the view settings on the player: field of view, camera distance, mouse sensitivity and invert look. */
+	void ApplyPlayerViewSettings();
+	/** Takes the look settings' modifiers off the input mappings again (they are the project's assets). */
+	void RemoveLookSettings();
 	bool bAdminWorld = false;
 	TArray<FString> Admins;
 	FString PlayerName = TEXT("Captain");

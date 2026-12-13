@@ -1,8 +1,13 @@
 #include "ProceduralOceanWorld.h"
+#include "ProcForest.h"
+#include "OceanTreasure.h"
+#include "OceanWorldMap.h"
+#include "OceanShips.h"
 
 #include <atomic>
 
 #include "ProcWorldBuilders.h"
+#include "ProcFarTrees.h"
 #include "OceanExplorerComponent.h"
 #include "QuicksandComponent.h"
 #include "PirateCreaseComponent.h"
@@ -10,6 +15,8 @@
 #include "OceanWorldMenu.h"
 #include "OceanSkyCycle.h"
 #include "OceanWeather.h"
+#include "OceanCalendar.h"
+#include "OceanCommandBox.h"
 #include "Kismet/GameplayStatics.h"
 #include "Engine/Engine.h"
 #include "ProceduralMeshComponent.h"
@@ -44,6 +51,9 @@
 #include "ProcNaniteTerrain.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/DirectionalLight.h"
+#include "Components/SkyAtmosphereComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Engine/SkyLight.h"
 #include "HAL/IConsoleManager.h"
 #include "RenderTimer.h"
 #include "RHI.h"
@@ -220,6 +230,7 @@ AProceduralOceanWorld::AProceduralOceanWorld()
 
 	SkyCycle = CreateDefaultSubobject<UOceanSkyCycle>(TEXT("SkyCycle"));
 	Weather = CreateDefaultSubobject<UOceanWeather>(TEXT("Weather"));
+	TreasureHunt = CreateDefaultSubobject<UOceanTreasureHunt>(TEXT("TreasureHunt"));
 	CoatWind = CreateDefaultSubobject<UWindDirectionalSourceComponent>(TEXT("CoatWind"));
 	CoatWind->SetupAttachment(Root);
 	CoatWind->SetUsingAbsoluteRotation(true);
@@ -235,7 +246,9 @@ void AProceduralOceanWorld::OnConstruction(const FTransform& Transform)
 	Super::OnConstruction(Transform);
 
 	// The sea is always at Z = 0 and spans well past the world so its edge is never seen.
-	const double WaterSizeCm = double(World.WorldSizeKm) * 100000.0 * 3.0;
+	// (At least as wide as a 100 km world's: a small world's sea still reaches the horizon.)
+	// (A planet's sea, past 100 km, is the round mesh that follows the camera while playing: see CreateSeaMeshes.)
+	const double WaterSizeCm = double(FProcWorldSettings::RegionSizeKm) * 100000.0 * 3.0;
 	WaterSurface->SetWorldLocationAndRotation(FVector::ZeroVector, FRotator::ZeroRotator);
 	WaterSurface->SetWorldScale3D(FVector(WaterSizeCm / 100.0, WaterSizeCm / 100.0, 1.0));
 	if (WaterMaterial)
@@ -279,12 +292,66 @@ void AProceduralOceanWorld::BeginPlay()
 			UE_LOG(LogOceanWorldActor, Display, TEXT("New game: world seed %d"), World.Seed);
 		}
 		bContinueWorld = GetWorld()->URL.HasOption(TEXT("Continue"));
+		// The new-game screen's choices: how big (?Size=km, 0 = endless), commands allowed (?Admin=1) and the season to
+		// start in (?Season=0..11). A world made before keeps what it was made with.
+		const TCHAR* SizeOption = GetWorld()->URL.GetOption(TEXT("Size="), nullptr);
+		const bool bNewWorldChoices = SizeOption != nullptr;
+		int32 StartSeason = int32(EOceanSeason::EarlySpring);
+		bool bSizeChosen = SizeOption != nullptr;
+		bool bHasRecord = false;
+		if (SizeOption)
+		{
+			const float Km = FCString::Atof(SizeOption);
+			World.bEndless = Km <= 0.f;
+			World.WorldSizeKm = Km > 0.f ? FMath::Clamp(Km, 1.f, 20000.f) : FProcWorldSettings::RegionSizeKm;
+			const TCHAR* AdminOption = GetWorld()->URL.GetOption(TEXT("Admin="), nullptr);
+			bAdminWorld = AdminOption && FCString::Atoi(AdminOption) != 0;
+			if (const TCHAR* SeasonOption = GetWorld()->URL.GetOption(TEXT("Season="), nullptr))
+			{
+				StartSeason = FMath::Clamp(FCString::Atoi(SeasonOption), 0, OceanCalendar::NumSeasons - 1);
+			}
+		}
+		// -OceanWorldWorldSize=KM (0 = endless) and -OceanWorldAdmin, for testing.
+		{
+			float Km = -1.f;
+			if (FParse::Value(FCommandLine::Get(), TEXT("OceanWorldWorldSize="), Km) && Km >= 0.f)
+			{
+				World.bEndless = Km <= 0.f;
+				World.WorldSizeKm = Km > 0.f ? FMath::Clamp(Km, 1.f, 20000.f) : FProcWorldSettings::RegionSizeKm;
+				bSizeChosen = true;
+			}
+		}
+		if (const UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load())
+		{
+			PlayerName = Save->PlayerName.IsEmpty() ? FString(TEXT("Captain")) : Save->PlayerName;
+		}
+		double SavedWorldDay = -1.0;
 		// This world's waypoints, and where the player was if they are carrying on.
 		if (UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load())
 		{
 			if (const FOceanWorldRecord* R = Save->Find(World.Seed))
 			{
+				bHasRecord = true;
+				if (!bNewWorldChoices)
+				{
+					if (R->WorldSizeKm > 0.f)
+					{
+						World.WorldSizeKm = R->WorldSizeKm;
+						World.bEndless = R->bEndless;
+					}
+					bAdminWorld = R->bAdmin;
+					Admins = R->Admins;
+					WorldStartDay = R->StartDay;
+					if (bContinueWorld && R->WorldDay >= 0.0)
+					{
+						SavedWorldDay = R->WorldDay;
+					}
+				}
 				Waypoints = R->Waypoints;
+				if (TreasureHunt)
+				{
+					TreasureHunt->SetProgress(R->TreasuresFound, R->Gold);
+				}
 				if (bContinueWorld && R->bHasPosition)
 				{
 					bHasContinuePosition = true;
@@ -300,6 +367,43 @@ void AProceduralOceanWorld::BeginPlay()
 				{
 					SavedWeather = R->Weather;
 				}
+			}
+		}
+		// A world nobody chose a size for, and not one played before: as big as the Earth (worlds already played keep the
+		// size they were made with).
+		if (!bSizeChosen && !bHasRecord)
+		{
+			World.WorldSizeKm = FProcWorldSettings::DefaultWorldSizeKm;
+			World.bEndless = false;
+		}
+		if (FParse::Param(FCommandLine::Get(), TEXT("OceanWorldAdmin")))
+		{
+			bAdminWorld = true;
+		}
+		if (bAdminWorld && Admins.Num() == 0)
+		{
+			Admins.Add(PlayerName); // whoever made the world
+		}
+		// The calendar: a carried-on world goes on from the day it was left; a new one starts at the start of its season.
+		if (SkyCycle)
+		{
+			SkyCycle->SetCalendarSeed(World.Seed);
+			if (SavedWorldDay >= 0.0)
+			{
+				SkyCycle->SetWorldDay(SavedWorldDay);
+			}
+			else
+			{
+				WorldStartDay = OceanCalendar::WorldDayAt(World.Seed, 1, EOceanSeason(StartSeason));
+				SkyCycle->SetWorldDay(WorldStartDay + SkyCycle->GetHour() / 24.0);
+			}
+			// -OceanWorldSeason=midautumn starts that far into the year (for testing).
+			FString SeasonName;
+			EOceanSeason Forced;
+			if (FParse::Value(FCommandLine::Get(), TEXT("OceanWorldSeason="), SeasonName) && OceanCalendar::ParseSeason(SeasonName, Forced))
+			{
+				const int32 Year = SkyCycle->GetDate().Year;
+				SkyCycle->SetWorldDay(FMath::FloorToDouble(OceanCalendar::WorldDayAt(World.Seed, Year, Forced, 0.5)) + SkyCycle->GetHour() / 24.0);
 			}
 		}
 		PlayStartTime = FPlatformTime::Seconds();
@@ -323,6 +427,7 @@ void AProceduralOceanWorld::BeginPlay()
 			{
 				SkyCycle->SetHour(StartAt);
 			}
+			SkyCycle->SetWorldDay(FMath::FloorToDouble(SkyCycle->GetWorldDay()) + SkyCycle->GetHour() / 24.0);
 		}
 		// Our own copies of the sea's materials, so their painted sky colours can dim at night.
 		if (WaterMaterial)
@@ -396,6 +501,304 @@ void AProceduralOceanWorld::PlayWorld(int32 Seed, bool bContinue)
 	UGameplayStatics::OpenLevel(this, FName(*Map), true, FString::Printf(TEXT("Seed=%d%s"), Seed, bContinue ? TEXT("?Continue=1") : TEXT("")));
 }
 
+void AProceduralOceanWorld::StartNewWorld(int32 Seed, float SizeKm, bool bAdmin, int32 StartSeason)
+{
+	UWorld* W = GetWorld();
+	if (!W)
+	{
+		return;
+	}
+	SaveProgress();
+	const FString Map = UWorld::RemovePIEPrefix(W->GetOutermost()->GetName());
+	UE_LOG(LogOceanWorldActor, Display, TEXT("New world %d: %s, admin %s, starting in %s"), Seed,
+		SizeKm > 0.f ? *FString::Printf(TEXT("%.0f km across"), SizeKm) : TEXT("endless"), bAdmin ? TEXT("on") : TEXT("off"),
+		OceanCalendar::SeasonName(EOceanSeason(FMath::Clamp(StartSeason, 0, OceanCalendar::NumSeasons - 1))));
+	UGameplayStatics::OpenLevel(this, FName(*Map), true, FString::Printf(TEXT("Seed=%d?Size=%g?Admin=%d?Season=%d"), Seed, FMath::Max(SizeKm, 0.f), bAdmin ? 1 : 0, StartSeason));
+}
+
+bool AProceduralOceanWorld::IsAdmin() const
+{
+	return bAdminWorld && Admins.ContainsByPredicate([this](const FString& A) { return A.Equals(PlayerName, ESearchCase::IgnoreCase); });
+}
+
+void AProceduralOceanWorld::OpenCommandBox()
+{
+	UWorld* W = GetWorld();
+	APlayerController* PC = W ? W->GetFirstPlayerController() : nullptr;
+	UGameViewportClient* VP = W ? W->GetGameViewport() : nullptr;
+	if (!PC || !VP)
+	{
+		return;
+	}
+	if (!CommandBox.IsValid())
+	{
+		TWeakObjectPtr<AProceduralOceanWorld> WeakThis(this);
+		SAssignNew(CommandBox, SOceanCommandBox)
+			.OnCommand([WeakThis](const FString& Line)
+			{
+				AProceduralOceanWorld* Self = WeakThis.Get();
+				if (!Self || !Self->CommandBox.IsValid())
+				{
+					return;
+				}
+				Self->CommandBox->AddLine(Line);
+				TArray<FString> Said;
+				Self->RunCommand(Line, Said);
+				for (const FString& S : Said)
+				{
+					// (What went wrong starts with "!".)
+					const bool bError = S.StartsWith(TEXT("!"));
+					Self->CommandBox->AddLine(bError ? S.RightChop(1) : S, bError);
+				}
+			})
+			.OnClose([WeakThis]()
+			{
+				if (AProceduralOceanWorld* Self = WeakThis.Get())
+				{
+					Self->CloseCommandBox();
+				}
+			});
+		VP->AddViewportWidgetContent(CommandBox.ToSharedRef(), 40);
+	}
+	CommandBox->Open(TEXT("/"));
+	FInputModeUIOnly Mode;
+	Mode.SetWidgetToFocus(CommandBox->GetTypingLine());
+	Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+	PC->SetInputMode(Mode);
+}
+
+void AProceduralOceanWorld::CloseCommandBox()
+{
+	UWorld* W = GetWorld();
+	APlayerController* PC = W ? W->GetFirstPlayerController() : nullptr;
+	if (PC && !(Menu && Menu->IsOpen()))
+	{
+		PC->SetInputMode(FInputModeGameOnly());
+		FSlateApplication::Get().SetAllUserFocusToGameViewport();
+	}
+}
+
+void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& Out)
+{
+	FString Line = InLine.TrimStartAndEnd();
+	while (Line.RemoveFromStart(TEXT("/")))
+	{
+	}
+	TArray<FString> Words, Raw;
+	Line.ParseIntoArrayWS(Raw);
+	for (const FString& R : Raw)
+	{
+		Words.Add(R.ToLower());
+	}
+	if (Words.Num() == 0)
+	{
+		return;
+	}
+	auto JoinFrom = [](const TArray<FString>& List, int32 First)
+	{
+		FString J;
+		for (int32 i = First; i < List.Num(); ++i)
+		{
+			J += (i > First ? TEXT(" ") : TEXT("")) + List[i];
+		}
+		return J;
+	};
+	if (Words[0] == TEXT("help") || Words[0] == TEXT("?"))
+	{
+		Out.Add(TEXT("/set clear, /set rain, /set tempest  (the weather; \"weather\" after it is fine too)"));
+		Out.Add(TEXT("/set weather fair, cloudy, overcast, fog, storm or thunderstorm"));
+		Out.Add(TEXT("/set time day, noon, evening, night, midnight, dawn or 14:30"));
+		Out.Add(TEXT("/set season early autumn  (any of the twelve)   /set day 3"));
+		Out.Add(TEXT("/set admin <name>  (lets that player use commands)"));
+		Out.Add(TEXT("/treasure  (where the nearest buried treasure is)   /treasure go  (takes you there)"));
+		Out.Add(TEXT("/where  (your latitude and longitude)"));
+		Out.Add(TEXT("/clear  (empties this box)"));
+		Out.Add(FString::Printf(TEXT("You are %s%s"), *PlayerName, IsAdmin() ? TEXT(", an admin here.") : (bAdminWorld ? TEXT(", not an admin here.") : TEXT(": commands are off in this world."))));
+		return;
+	}
+	if (Words[0] == TEXT("clear") && Words.Num() == 1)
+	{
+		if (CommandBox.IsValid())
+		{
+			CommandBox->ClearLines();
+		}
+		return;
+	}
+	if (!IsAdmin())
+	{
+		Out.Add(bAdminWorld ? FString::Printf(TEXT("!%s isn't an admin in this world."), *PlayerName)
+			: FString(TEXT("!Commands are off in this world. Turn Admin on when you make a new world.")));
+		return;
+	}
+	// --- /where, /treasure [go]
+	if (Words[0] == TEXT("where") && Generator.IsValid())
+	{
+		FVector Loc;
+		FRotator View;
+		if (GetPlayerPosition(Loc, View))
+		{
+			Out.Add(FString::Printf(TEXT("You are at %s (X %.1f km north, Y %.1f km east of the start)."), *Generator->FormatLatLong(Loc.X, Loc.Y),
+				Loc.X / 100000.0, Loc.Y / 100000.0));
+		}
+		return;
+	}
+	if (Words[0] == TEXT("treasure") && Generator.IsValid())
+	{
+		FVector Loc;
+		FRotator View;
+		if (!GetPlayerPosition(Loc, View))
+		{
+			Out.Add(TEXT("!There is no player to look from."));
+			return;
+		}
+		FOceanTreasureSite Site;
+		if (!OceanTreasure::FindNearest(*Generator, Loc, Site))
+		{
+			Out.Add(TEXT("!No buried treasure found where the treasure islands begin. Sail on and try again."));
+			return;
+		}
+		const double Km = FVector::Dist2D(Site.Location, Loc) / 100000.0;
+		if (Words.Num() >= 2 && (Words[1] == TEXT("go") || Words[1] == TEXT("tp")))
+		{
+			// A few steps from the X, looking at it.
+			const FVector Back = FRotator(0.f, Site.Yaw, 0.f).Vector() * 600.0;
+			TeleportPlayer(Site.Location - Back, true);
+			if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
+			{
+				PC->SetControlRotation(FRotator(-15.f, Site.Yaw, 0.f));
+			}
+			Out.Add(FString::Printf(TEXT("Took you %.0f km to the treasure at %s. Hold E on the X to dig."), Km, *Generator->FormatLatLong(Site.Location.X, Site.Location.Y)));
+			return;
+		}
+		Out.Add(FString::Printf(TEXT("The nearest buried treasure is %.0f km away, at %s. (/treasure go takes you there.)"), Km,
+			*Generator->FormatLatLong(Site.Location.X, Site.Location.Y)));
+		return;
+	}
+	if (Words[0] != TEXT("set") || Words.Num() < 2)
+	{
+		Out.Add(FString::Printf(TEXT("!Unknown command \"/%s\". Try /help."), *Line));
+		return;
+	}
+	const FString& What = Words[1];
+
+	// --- /set time ...
+	if (What == TEXT("time"))
+	{
+		if (Words.Num() < 3 || !SkyCycle)
+		{
+			Out.Add(TEXT("!Set the time to what? /set time day, noon, night, 14:30 ..."));
+			return;
+		}
+		static const TPair<const TCHAR*, float> Named[] = { { TEXT("day"), 8.f }, { TEXT("morning"), 8.f }, { TEXT("noon"), 12.f }, { TEXT("midday"), 12.f },
+			{ TEXT("afternoon"), 15.f }, { TEXT("evening"), 19.f }, { TEXT("dusk"), 19.5f }, { TEXT("sunset"), 19.5f }, { TEXT("night"), 22.f },
+			{ TEXT("midnight"), 0.f }, { TEXT("dawn"), 6.f }, { TEXT("sunrise"), 6.f } };
+		float Hour = -1.f;
+		for (const auto& N : Named)
+		{
+			if (Words[2] == N.Key)
+			{
+				Hour = N.Value;
+			}
+		}
+		if (Hour < 0.f)
+		{
+			FString H, M;
+			if (Words[2].Split(TEXT(":"), &H, &M))
+			{
+				Hour = FCString::Atof(*H) + FCString::Atof(*M) / 60.f;
+			}
+			else if (Words[2].IsNumeric())
+			{
+				Hour = FCString::Atof(*Words[2]);
+			}
+		}
+		if (Hour < 0.f || Hour >= 24.f)
+		{
+			Out.Add(FString::Printf(TEXT("!\"%s\" isn't a time. Try day, noon, night or 14:30."), *Words[2]));
+			return;
+		}
+		SkyCycle->SetHour(Hour);
+		Out.Add(FString::Printf(TEXT("The time is now %s."), *SkyCycle->GetClockText()));
+		return;
+	}
+
+	// --- /set admin <name>
+	if (What == TEXT("admin"))
+	{
+		if (Raw.Num() < 3)
+		{
+			Out.Add(TEXT("!Who? /set admin <name>"));
+			return;
+		}
+		const FString Name = JoinFrom(Raw, 2);
+		if (Admins.ContainsByPredicate([&Name](const FString& A) { return A.Equals(Name, ESearchCase::IgnoreCase); }))
+		{
+			Out.Add(FString::Printf(TEXT("%s is already an admin."), *Name));
+			return;
+		}
+		Admins.Add(Name);
+		SaveProgress();
+		Out.Add(FString::Printf(TEXT("%s can use commands now."), *Name));
+		return;
+	}
+
+	// --- /set season <name>, /set day <n>
+	if ((What == TEXT("season") || What == TEXT("day")) && SkyCycle)
+	{
+		const FOceanDate Now = SkyCycle->GetDate();
+		const float Hour = SkyCycle->GetHour();
+		if (What == TEXT("day"))
+		{
+			const int32 Day = Words.Num() >= 3 && Words[2].IsNumeric() ? FCString::Atoi(*Words[2]) : 0;
+			if (Day < 1 || Day > Now.SeasonDays)
+			{
+				Out.Add(FString::Printf(TEXT("!%s has days 1 to %d."), OceanCalendar::SeasonName(Now.Season), Now.SeasonDays));
+				return;
+			}
+			SkyCycle->SetWorldDay(OceanCalendar::WorldDayAt(World.Seed, Now.Year, Now.Season) + (Day - 1) + Hour / 24.0);
+		}
+		else
+		{
+			EOceanSeason Season;
+			const FString Name = JoinFrom(Words, 2);
+			if (!OceanCalendar::ParseSeason(Name, Season))
+			{
+				Out.Add(TEXT("!Which season? early, mid or late spring, summer, autumn or winter."));
+				return;
+			}
+			SkyCycle->SetWorldDay(OceanCalendar::WorldDayAt(World.Seed, Now.Year, Season) + Hour / 24.0);
+		}
+		Out.Add(FString::Printf(TEXT("It is now %s, year %d."), *SkyCycle->GetSeasonText(), SkyCycle->GetDate().Year));
+		return;
+	}
+
+	// --- the weather: /set clear, /set rain weather, /set tempest, /set weather fog ...
+	FString Kind = What;
+	if (Kind == TEXT("weather") && Words.Num() >= 3)
+	{
+		Kind = Words[2];
+	}
+	static const TPair<const TCHAR*, EOceanWeather> Weathers[] = { { TEXT("clear"), EOceanWeather::Clear }, { TEXT("sunny"), EOceanWeather::Clear },
+		{ TEXT("sun"), EOceanWeather::Clear }, { TEXT("fair"), EOceanWeather::Fair }, { TEXT("cloudy"), EOceanWeather::Cloudy }, { TEXT("clouds"), EOceanWeather::Cloudy },
+		{ TEXT("overcast"), EOceanWeather::Overcast }, { TEXT("rain"), EOceanWeather::Rain }, { TEXT("rainy"), EOceanWeather::Rain },
+		{ TEXT("tempest"), EOceanWeather::Storm }, { TEXT("storm"), EOceanWeather::Storm }, { TEXT("gale"), EOceanWeather::Storm },
+		{ TEXT("thunderstorm"), EOceanWeather::Thunderstorm }, { TEXT("thunder"), EOceanWeather::Thunderstorm }, { TEXT("fog"), EOceanWeather::Fog },
+		{ TEXT("foggy"), EOceanWeather::Fog } };
+	for (const auto& Wx : Weathers)
+	{
+		if (Kind == Wx.Key)
+		{
+			if (Weather)
+			{
+				Weather->SetWeather(Wx.Value, true);
+			}
+			Out.Add(FString::Printf(TEXT("The weather is now %s."), UOceanWeather::KindName(Wx.Value)));
+			return;
+		}
+	}
+	Out.Add(FString::Printf(TEXT("!Can't set \"%s\". Try /help."), *Words[1]));
+}
+
 void AProceduralOceanWorld::OpenMenu(bool bPauseGame)
 {
 	APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
@@ -421,10 +824,73 @@ void AProceduralOceanWorld::OnEscapePressed()
 	{
 		Menu->HandleEscape();
 	}
+	else if (IsBigMapShown())
+	{
+		ToggleMap();
+	}
 	else
 	{
 		OpenMenu();
 	}
+}
+
+void AProceduralOceanWorld::EnsureMap()
+{
+	UWorld* W = GetWorld();
+	APlayerController* PC = W ? W->GetFirstPlayerController() : nullptr;
+	if (WorldMap || !PC || !W->IsGameWorld() || bGallery)
+	{
+		return;
+	}
+	WorldMap = CreateWidget<UOceanWorldMap>(PC, UOceanWorldMap::StaticClass());
+	WorldMap->SetOceanWorld(this);
+	WorldMap->AddToViewport(35); // under the messages, the debug screen and the menu
+	WorldMap->SetVisibility(ESlateVisibility::HitTestInvisible);
+}
+
+void AProceduralOceanWorld::ToggleMap()
+{
+	EnsureMap();
+	if (WorldMap)
+	{
+		WorldMap->SetBig(!WorldMap->IsBig());
+	}
+}
+
+bool AProceduralOceanWorld::IsBigMapShown() const
+{
+	return WorldMap && WorldMap->IsBig();
+}
+
+void AProceduralOceanWorld::UpdateTreasureAndMap(APlayerController* PC)
+{
+	EnsureMap();
+	if (PC->WasInputKeyJustPressed(EKeys::M))
+	{
+		ToggleMap();
+	}
+	if (WorldMap && WorldMap->IsBig())
+	{
+		// Zoom: the mouse wheel, or + and -.
+		if (PC->WasInputKeyJustPressed(EKeys::MouseScrollUp) || PC->WasInputKeyJustPressed(EKeys::Equals) || PC->WasInputKeyJustPressed(EKeys::Add))
+		{
+			WorldMap->Zoom(-1);
+		}
+		if (PC->WasInputKeyJustPressed(EKeys::MouseScrollDown) || PC->WasInputKeyJustPressed(EKeys::Hyphen) || PC->WasInputKeyJustPressed(EKeys::Subtract))
+		{
+			WorldMap->Zoom(1);
+		}
+	}
+	ACharacter* Char = Cast<ACharacter>(PC->GetPawn());
+	if (!TreasureHunt || !Generator.IsValid() || !Char || TourCamera)
+	{
+		return;
+	}
+	const UCharacterMovementComponent* Move = Char->GetCharacterMovement();
+	const bool bOnFoot = Move && (Move->MovementMode == MOVE_Walking || Move->MovementMode == MOVE_NavWalking);
+	const double HalfHeight = Char->GetCapsuleComponent() ? Char->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 90.0;
+	TreasureHunt->UpdateHunt(*Generator, Char->GetActorLocation() - FVector(0.0, 0.0, HalfHeight), bOnFoot, PC->IsInputKeyDown(EKeys::E),
+		PC->WasInputKeyJustPressed(EKeys::E), GetWorld()->GetDeltaSeconds());
 }
 
 void AProceduralOceanWorld::ToggleDebugOverlay()
@@ -547,12 +1013,7 @@ void AProceduralOceanWorld::TeleportPlayer(FVector Location, bool bToGround)
 	{
 		return;
 	}
-	if (!Generator->IsEndless())
-	{
-		const double Half = Generator->GetHalfSizeCm() * 0.995;
-		Location.X = FMath::Clamp(Location.X, -Half, Half);
-		Location.Y = FMath::Clamp(Location.Y, -Half, Half);
-	}
+	Generator->ClampToWorld(Location.X, Location.Y, 25000.0);
 	const double Ground = Generator->GetHeight(Location.X, Location.Y);
 	const double HalfHeight = Char->GetCapsuleComponent() ? Char->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 90.0;
 	if (bToGround)
@@ -630,6 +1091,20 @@ void AProceduralOceanWorld::SaveProgress()
 	{
 		R.Weather = int32(Weather->GetKind());
 	}
+	if (SkyCycle && !bTourActive)
+	{
+		R.WorldDay = SkyCycle->GetWorldDay();
+	}
+	R.StartDay = WorldStartDay;
+	R.WorldSizeKm = World.WorldSizeKm;
+	R.bEndless = World.bEndless;
+	R.bAdmin = bAdminWorld;
+	R.Admins = Admins;
+	if (TreasureHunt)
+	{
+		R.TreasuresFound = TreasureHunt->GetFound();
+		R.Gold = TreasureHunt->GetGold();
+	}
 	Save->Save();
 }
 
@@ -652,15 +1127,27 @@ void AProceduralOceanWorld::HandleGameKeys()
 		LastPlayerLoc = Loc;
 		LastPlayerYaw = float(View.Yaw);
 	}
-	if (bTourActive || (Menu && Menu->IsOpen()))
+	if (bTourActive || (Menu && Menu->IsOpen()) || (CommandBox.IsValid() && CommandBox->IsOpen()))
 	{
 		return;
 	}
-	if (PC->WasInputKeyJustPressed(EKeys::Escape) || PC->WasInputKeyJustPressed(EKeys::M) || PC->WasInputKeyJustPressed(EKeys::Gamepad_Special_Right))
+	if (PC->WasInputKeyJustPressed(EKeys::Slash) || PC->WasInputKeyJustPressed(EKeys::Divide))
 	{
+		OpenCommandBox();
+		return;
+	}
+	if (PC->WasInputKeyJustPressed(EKeys::Escape) || PC->WasInputKeyJustPressed(EKeys::Gamepad_Special_Right))
+	{
+		// (Esc puts the big map away first.)
+		if (IsBigMapShown())
+		{
+			ToggleMap();
+			return;
+		}
 		OpenMenu();
 		return;
 	}
+	UpdateTreasureAndMap(PC);
 	if (PC->WasInputKeyJustPressed(EKeys::F12))
 	{
 		ToggleDebugOverlay();
@@ -777,6 +1264,14 @@ bool AProceduralOceanWorld::HandleEditorViewportKey(FKey Key, FModifierKeysState
 void AProceduralOceanWorld::EndPlay(const EEndPlayReason::Type Reason)
 {
 	SaveProgress();
+	if (CommandBox.IsValid())
+	{
+		if (UGameViewportClient* VP = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+		{
+			VP->RemoveViewportWidgetContent(CommandBox.ToSharedRef());
+		}
+		CommandBox.Reset();
+	}
 #if WITH_EDITOR
 	UnhookEditorEscape();
 #endif
@@ -839,8 +1334,9 @@ void AProceduralOceanWorld::EnsureGenerator()
 	ProcNaniteTerrain::Initialize();
 	Generator = NewGen;
 	GeneratorSettings = World;
-	UE_LOG(LogOceanWorldActor, Log, TEXT("Ocean world seed %d ready in %.2fs: %.1f km wide, land %.1f%%"), World.Seed, FPlatformTime::Seconds() - T0,
-		World.WorldSizeKm, Generator->GetMeasuredLandFraction() * 100.f);
+	UE_LOG(LogOceanWorldActor, Log, TEXT("Ocean world seed %d ready in %.2fs: %s, land %.1f%%, the start at %s"), World.Seed, FPlatformTime::Seconds() - T0,
+		World.bEndless ? TEXT("endless") : *FString::Printf(TEXT("%.0f km wide%s"), World.WorldSizeKm, Generator->IsPlanet() ? TEXT(" (a planet)") : TEXT("")),
+		Generator->GetMeasuredLandFraction() * 100.f, *Generator->FormatLatLong(0.0, 0.0));
 
 	if (TerrainMaterial)
 	{
@@ -893,6 +1389,13 @@ void AProceduralOceanWorld::DestroyGeneratedComponents()
 	NanitePool.Empty();
 	for (UActorComponent* C : CaveComponents) Kill(C);
 	for (UActorComponent* C : FoliageComponents) Kill(C);
+	if (FarTrees.IsValid())
+	{
+		FarTrees->Release();
+		FarTrees.Reset();
+	}
+	for (UActorComponent* C : FarTreeComponents) Kill(C);
+	FarTreeComponents.Empty();
 	for (UActorComponent* C : WreckComponents) Kill(C);
 	LiveMeshes.Empty();
 	MeshPool.Empty();
@@ -903,6 +1406,7 @@ void AProceduralOceanWorld::DestroyGeneratedComponents()
 	Chunks.Empty();
 	Caves.Empty();
 	FoliageCells.Empty();
+	StaleFoliageCells.Empty();
 	FoliagePool.Empty();
 }
 
@@ -1009,6 +1513,29 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	UpdateCaves(View);
 	UpdateWrecks(View);
 	UpdateFoliage(View);
+	// The woods past where the trees are drawn: cheap stand-ins out to the render distance (ProcFarTrees.h).
+	if (FarTrees.IsValid() && !FarTrees->Uses(Generator.Get()))
+	{
+		FarTrees->Release();
+		FarTrees.Reset();
+	}
+	if (!FarTrees.IsValid() && Generator.IsValid())
+	{
+		double TreeReach = 0.0;
+		for (const FProcFoliageType& T : Foliage)
+		{
+			if (HasRoots(T))
+			{
+				TreeReach = FMath::Max(TreeReach, double(T.ViewDistanceM) * 100.0 * FoliageDistanceScale());
+			}
+		}
+		FarTrees = MakeShared<FOceanFarTrees>(*this, Generator, TreeReach,
+			OceanFarTrees::TreeKinds(Foliage, [this](const FProcFoliageType& T) { return HasRoots(T); }), FarTreeComponents, MinTreeSpacingM, ForestFill);
+	}
+	if (FarTrees.IsValid())
+	{
+		FarTrees->Update(View, RenderDistanceCm());
+	}
 	static const bool bNoSky = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNoSky"));
 	static const bool bNoWeather = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNoWeather"));
 	static const bool bForcedWeather = []() { FString V; return FParse::Value(FCommandLine::Get(), TEXT("OceanWorldWeather="), V); }();
@@ -1032,6 +1559,33 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 		SkyCycle->Update(View, DeltaSeconds);
 	}
 	UpdateOcean(View);
+	if (W->IsGameWorld())
+	{
+		KeepSkyOverhead(View);
+	}
+	if (W->IsGameWorld() && SkyCycle)
+	{
+		// A new season (or a jump in time): trees age, cones fall, seedlings come up.
+		const FOceanDate& Today = SkyCycle->GetDate();
+		const int32 Key = Today.Year * 16 + int32(Today.Season);
+		if (SeasonalFoliageKey != Key)
+		{
+			if (SeasonalFoliageKey >= 0)
+			{
+				RefreshSeasonalFoliage();
+			}
+			SeasonalFoliageKey = Key;
+		}
+		// The leaves passed into another band (all out, changing, bare): every tree is looked at again (UpdateFoliage).
+		const FOceanNature& Nat = SkyCycle->GetNature();
+		auto Band = [](float S) { return S <= 0.02f ? 0 : (S < 0.5f ? 1 : (S < 0.995f ? 2 : 3)); };
+		const int32 NewBand = Band(Nat.LeafOut) * 4 + Band(FMath::Max3(Nat.LeafOut, Nat.Blossom, Nat.FruitOnTree));
+		if (NewBand != LeafBand)
+		{
+			LeafBand = NewBand;
+			LastFoliageView = FVector(1e30);
+		}
+	}
 	if (W->IsGameWorld())
 	{
 		UpdateSwimWater();
@@ -1088,8 +1642,24 @@ float AProceduralOceanWorld::FoliageDistanceScale() const
 	return IsEditorPreview() ? EditorFoliageDistanceScale : 1.f;
 }
 
+int32 AProceduralOceanWorld::FoliageParent(int32 TypeIndex) const
+{
+	if (!Foliage.IsValidIndex(TypeIndex) || Foliage[TypeIndex].Child == EProcFoliageChild::None)
+	{
+		return INDEX_NONE;
+	}
+	const FString& Name = Foliage[TypeIndex].Parent;
+	return Foliage.IndexOfByPredicate([&Name](const FProcFoliageType& T) { return T.Name == Name && T.Child == EProcFoliageChild::None; });
+}
+
 double AProceduralOceanWorld::FoliageCellCm(int32 TypeIndex) const
 {
+	// (What lies round a type of tree is placed in that tree type's own cells.)
+	const int32 ParentIndex = FoliageParent(TypeIndex);
+	if (ParentIndex != INDEX_NONE)
+	{
+		return FoliageCellCm(ParentIndex);
+	}
 	// Far-reaching plants (trees) in bigger cells: fewer, fuller components to create, cull and draw.
 	const FProcFoliageType& T = Foliage[TypeIndex];
 	const float CellsPerView = OceanWorldActor::CVarCellsPerView.GetValueOnGameThread();
@@ -1245,10 +1815,10 @@ namespace OceanPIETest
 			break;
 		case 4:
 			Check(MenuState(O) == TEXT("Games"), FString::Printf(TEXT("Esc on Main went back to Games (menu is %s)"), *MenuState(O)));
-			Press(EKeys::M);
+			Press(EKeys::Gamepad_Special_Right);
 			break;
 		case 5:
-			Check(MenuState(O) == TEXT("closed"), FString::Printf(TEXT("M closed the menu (menu is %s)"), *MenuState(O)));
+			Check(MenuState(O) == TEXT("closed"), FString::Printf(TEXT("The gamepad's menu button closed the menu (menu is %s)"), *MenuState(O)));
 			Press(EKeys::F12);
 			break;
 		case 6:
@@ -1442,6 +2012,7 @@ void AProceduralOceanWorld::UpdatePerfTest(float DeltaSeconds)
 bool AProceduralOceanWorld::IsStreamingSettled() const
 {
 	return PendingChunks.Num() == 0 && ReadyChunks.Num() == 0 && PendingFoliage.Num() == 0 && PendingCaves.Num() == 0 &&
+		(!FarTrees.IsValid() || FarTrees->IsSettled()) &&
 		LastFoliageView.X < 1e29 && LastCaveView.X < 1e29;
 }
 
@@ -1995,7 +2566,7 @@ void AProceduralOceanWorld::BuildTourStops()
 	TourStops.Last().Weather = int32(EOceanWeather::Fair);
 	TourStops.Last().Hour = 11.f;
 	// Land beyond the old edge of the world (the home square is 100 km across): the nearest island or coast out there.
-	if (Gen.IsEndless())
+	if (Gen.BuildsRoundPlayer())
 	{
 		bool bFound = false;
 		for (double Away = 8000000.0; Away < 16000000.0 && !bFound; Away += 200000.0)
@@ -2055,6 +2626,117 @@ void AProceduralOceanWorld::BuildTourStops()
 	Add(TEXT("19_MenuMain"), FVector::ZeroVector, FRotator::ZeroRotator);
 	Add(TEXT("20_MenuOtherGames"), FVector::ZeroVector, FRotator::ZeroRotator);
 	Add(TEXT("21_DebugScreen"), FVector::ZeroVector, FRotator::ZeroRotator);
+	// The seasons: the forest and the meadow through the year, in fair weather at 11:00 (-OceanWorldTourOnly=S).
+	auto AddSeason = [this](const TCHAR* Name, const TCHAR* From, float Season, bool bLog = false)
+	{
+		for (int32 i = 0; i < TourStops.Num(); ++i)
+		{
+			if (TourStops[i].Name == From)
+			{
+				FTourStop Copy = TourStops[i];
+				Copy.Name = Name;
+				Copy.Weather = int32(EOceanWeather::Fair);
+				Copy.Hour = 11.f;
+				Copy.Season = Season;
+				Copy.bLog = bLog;
+				TourStops.Add(Copy);
+				return;
+			}
+		}
+	};
+	AddSeason(TEXT("S0_EarlySpringForest"), TEXT("06_Forest"), 0.4f);
+	AddSeason(TEXT("S1_MidSpringMeadow"), TEXT("01c_Meadow"), 1.6f);
+	AddSeason(TEXT("S2_LateSpringForest"), TEXT("06_Forest"), 2.6f);
+	AddSeason(TEXT("S2b_LateSpringOak"), TEXT("02i_PlayerUnderOak"), 2.6f);
+	AddSeason(TEXT("S3_MidSummerMeadow"), TEXT("01c_Meadow"), 4.5f);
+	AddSeason(TEXT("S4_EarlyAutumnForest"), TEXT("06_Forest"), 6.7f);
+	AddSeason(TEXT("S5_MidAutumnForest"), TEXT("06_Forest"), 7.6f, true);
+	AddSeason(TEXT("S5b_MidAutumnOak"), TEXT("02i_PlayerUnderOak"), 7.6f);
+	AddSeason(TEXT("S6_LateAutumnMeadow"), TEXT("01c_Meadow"), 8.7f);
+	AddSeason(TEXT("S7_MidWinterForest"), TEXT("06_Forest"), 10.5f);
+	AddSeason(TEXT("S7b_MidWinterMeadow"), TEXT("01c_Meadow"), 10.5f, true);
+	AddSeason(TEXT("S8_LateWinterForest"), TEXT("06_Forest"), 11.6f);
+	// The new-world page, and the command box (in the player's own view, back in summer).
+	Add(TEXT("S9_NewGame"), FVector::ZeroVector, FRotator::ZeroRotator);
+	TourStops.Last().Hour = 11.f;
+	TourStops.Last().Season = 4.5f;
+	Add(TEXT("S9b_Commands"), FVector::ZeroVector, FRotator::ZeroRotator);
+
+	// The woods, the map and the buried treasure (-OceanWorldTourOnly=X), in summer at 11:00 in fair weather.
+	auto Summer = [this]()
+	{
+		TourStops.Last().Hour = 11.f;
+		TourStops.Last().Season = 4.5f;
+		TourStops.Last().Weather = int32(EOceanWeather::Fair);
+	};
+	{
+		// Thick woods up a hillside: broadleaf low down, more and more evergreens going up.
+		FVector Hill;
+		if (FindNear(Spawn, 40000.0, 300.0, [&](double X, double Y, double H)
+			{
+				return H > 30000.0 && H < 60000.0 && Gen.Sample(X, Y).TreeCover > 0.7f && Slope(X, Y) > 0.8;
+			}, Hill))
+		{
+			// From the side the ground falls away to, well out, looking up at the slope.
+			FVector Best = Hill;
+			double Lowest = 1e30;
+			for (int32 k = 0; k < 12; ++k)
+			{
+				const FVector Dir = FRotator(0.f, k * 30.f, 0.f).Vector();
+				const FVector C = Hill + Dir * 90000.0;
+				if (Ground(C.X, C.Y) < Lowest)
+				{
+					Lowest = Ground(C.X, C.Y);
+					Best = C;
+				}
+			}
+			Best.Z = FMath::Max(Lowest, 0.0) + FMath::Max(Hill.Z - FMath::Max(Lowest, 0.0), 0.0) * 0.6 + 6000.0;
+			Add(TEXT("X0_HillForest"), Best, LookAt(Best, Hill + FVector(0, 0, 4000.0)));
+			Summer();
+		}
+		// Standing in the thick of the lowland woods.
+		FVector Wood;
+		if (FindNear(Spawn, 30000.0, 250.0, [&](double X, double Y, double H)
+			{
+				return H > 1500.0 && H < 12000.0 && Gen.Sample(X, Y).TreeCover > 0.85f && Slope(X, Y) > 0.93;
+			}, Wood))
+		{
+			AddStanding(TEXT("X0b_InTheWoods"), Standing(Wood, Yaw + 30.f, 170.0, -3.f));
+			Summer();
+		}
+		// High up, near the tree line: nearly all evergreens.
+		FVector High;
+		if (FindNear(Spawn, 45000.0, 300.0, [&](double X, double Y, double H)
+			{
+				return H > 75000.0 && H < 110000.0 && Gen.Sample(X, Y).TreeCover > 0.4f && Slope(X, Y) > 0.85;
+			}, High))
+		{
+			FVector C = High + FRotator(0.f, Yaw, 0.f).Vector() * 40000.0;
+			C.Z = FMath::Max(Ground(C.X, C.Y), High.Z) + 9000.0;
+			Add(TEXT("X0c_HighWoods"), C, LookAt(C, High));
+			Summer();
+		}
+	}
+	for (const TCHAR* Name : { TEXT("X1_MiniMap"), TEXT("X2_BigMap"), TEXT("X3_BigMapWorld"), TEXT("X4_TreasureX"), TEXT("X4b_TreasureHorizon"), TEXT("X5_TreasureDug"), TEXT("X6_TreasureMap") })
+	{
+		Add(Name, FVector::ZeroVector, FRotator::ZeroRotator);
+		Summer();
+	}
+	{
+		// The five ships, side on, in a row on open water off the start (only for this shot: they are not in the game).
+		for (double Away = 300000.0; Away < 2000000.0; Away += 50000.0)
+		{
+			const FVector Sea = Spawn + Fwd * Away;
+			if (Ground(Sea.X, Sea.Y) < -2000.0 && Ground(Sea.X + 30000.0, Sea.Y) < -1000.0 && Ground(Sea.X - 30000.0, Sea.Y) < -1000.0 &&
+				Ground(Sea.X, Sea.Y + 30000.0) < -1000.0 && Ground(Sea.X, Sea.Y - 30000.0) < -1000.0)
+			{
+				const FVector Cam = FVector(Sea.X, Sea.Y, 0.0) - Fwd * 22000.0 + FVector(0, 0, 2500.0);
+				Add(TEXT("X7_Ships"), Cam, FRotator(-4.f, (Fwd).Rotation().Yaw, 0.f));
+				Summer();
+				break;
+			}
+		}
+	}
 	UE_LOG(LogOceanWorldActor, Display, TEXT("Screenshot tour: %d stops"), TourStops.Num());
 }
 
@@ -2595,6 +3277,7 @@ void AProceduralOceanWorld::UpdateTour()
 	}
 	// The UI stops: the three menu screens, then the debug screen (with a waypoint saved so its list shows one).
 	const FString& StopName = TourStops[TourIndex].Name;
+	bTourMap = false;
 	if (StopName.StartsWith(TEXT("02i")) || StopName.StartsWith(TEXT("02j")))
 	{
 		// The player there, seen by their own camera.
@@ -2649,6 +3332,12 @@ void AProceduralOceanWorld::UpdateTour()
 		TourStops[TourIndex].Location = At + PC->GetPawn()->GetActorForwardVector().GetSafeNormal2D() * 300.0 + FVector(0, 0, 30.0);
 		TourStops[TourIndex].Rotation = (At - TourStops[TourIndex].Location).Rotation();
 	}
+	if (TourStops[TourIndex].Season >= 0.f && SkyCycle)
+	{
+		const float S = TourStops[TourIndex].Season;
+		const int32 Index = FMath::Clamp(FMath::FloorToInt32(S), 0, OceanCalendar::NumSeasons - 1);
+		SkyCycle->SetWorldDay(FMath::FloorToDouble(OceanCalendar::WorldDayAt(World.Seed, SkyCycle->GetDate().Year, EOceanSeason(Index), S - Index)) + SkyCycle->GetHour() / 24.0);
+	}
 	if (TourStops[TourIndex].Hour >= 0.f && SkyCycle)
 	{
 		SkyCycle->SetHour(TourStops[TourIndex].Hour);
@@ -2661,9 +3350,42 @@ void AProceduralOceanWorld::UpdateTour()
 	{
 		SetRenderDistance(TourStops[TourIndex].RenderM > 0.f ? TourStops[TourIndex].RenderM : 10000.f, false);
 	}
-	if (StopName != TEXT("W18_Settings") && Menu && StopName.StartsWith(TEXT("W")))
+	if (StopName != TEXT("W18_Settings") && StopName != TEXT("S9_NewGame") && Menu && (StopName.StartsWith(TEXT("W")) || StopName.StartsWith(TEXT("S"))))
 	{
 		Menu->Close();
+	}
+	if (StopName == TEXT("S9_NewGame"))
+	{
+		PC->SetViewTarget(PC->GetPawn());
+		OpenMenu(false);
+		if (Menu)
+		{
+			Menu->ShowPage(EOceanMenuPage::NewGame);
+		}
+		return;
+	}
+	if (StopName == TEXT("S9b_Commands"))
+	{
+		PC->SetViewTarget(PC->GetPawn());
+		// (This world is made an admin world for the shot, and the player one of its admins.)
+		bAdminWorld = true;
+		Admins.AddUnique(PlayerName);
+		OpenCommandBox();
+		if (CommandBox.IsValid())
+		{
+			for (const TCHAR* Line : { TEXT("/help"), TEXT("/set time noon"), TEXT("/set clear weather") })
+			{
+				CommandBox->AddLine(Line);
+				TArray<FString> Said;
+				RunCommand(Line, Said);
+				for (const FString& S : Said)
+				{
+					CommandBox->AddLine(S.StartsWith(TEXT("!")) ? S.RightChop(1) : S, S.StartsWith(TEXT("!")));
+				}
+			}
+			CommandBox->Open(TEXT("/set season early winter"));
+		}
+		return;
 	}
 	if (StopName == TEXT("W18_Settings"))
 	{
@@ -2680,6 +3402,51 @@ void AProceduralOceanWorld::UpdateTour()
 	if (!StopName.StartsWith(TEXT("21")) && (TourStops[TourIndex].bLog != (DebugOverlay && DebugOverlay->IsShown())))
 	{
 		ToggleDebugOverlay();
+	}
+	// The map and the treasure, in the player's own view.
+	if (StopName.StartsWith(TEXT("X")) && TourStops[TourIndex].Location.IsZero() && Generator.IsValid())
+	{
+		if (Menu)
+		{
+			Menu->Close();
+		}
+		bTourMap = true;
+		EnsureMap();
+		if (WorldMap)
+		{
+			WorldMap->SetBig(StopName == TEXT("X2_BigMap") || StopName == TEXT("X3_BigMapWorld") || StopName == TEXT("X6_TreasureMap"));
+			WorldMap->SetZoomLevel(StopName == TEXT("X3_BigMapWorld") ? UOceanWorldMap::NumZoomLevels() - 1 : (StopName == TEXT("X6_TreasureMap") ? 9 : 3));
+		}
+		if (StopName.StartsWith(TEXT("X4")) || StopName.StartsWith(TEXT("X5")) || StopName.StartsWith(TEXT("X6")))
+		{
+			// The buried treasure nearest the start: stand a few steps from its X, looking at it.
+			FOceanTreasureSite Site;
+			FVector Start;
+			FRotator StartView;
+			GetPlayerPosition(Start, StartView);
+			if (StopName == TEXT("X4b_TreasureHorizon"))
+			{
+				// The sky and the sea from the treasure island, out along the coast.
+				PC->SetControlRotation(FRotator(-4.f, StartView.Yaw + 150.f, 0.f));
+			}
+			else if (StopName.StartsWith(TEXT("X4")) && OceanTreasure::FindNearest(*Generator, FVector::ZeroVector, Site))
+			{
+				UE_LOG(LogOceanWorldActor, Display, TEXT("Tour: the nearest treasure to the start is %.0f km away at %s"), Site.Location.Size2D() / 100000.0,
+					*Generator->FormatLatLong(Site.Location.X, Site.Location.Y));
+				const FVector Back = FRotator(0.f, Site.Yaw, 0.f).Vector() * 450.0;
+				TeleportPlayer(Site.Location - Back, true);
+				PC->SetControlRotation(FRotator(-30.f, Site.Yaw, 0.f));
+				TreasureHunt->UpdateHunt(*Generator, Site.Location - Back, true, false, false, 0.f);
+			}
+			else if (StopName.StartsWith(TEXT("X5")) && OceanTreasure::FindNearest(*Generator, Start, Site))
+			{
+				// Dig it up (all at once), and look at the chest.
+				TreasureHunt->UpdateHunt(*Generator, Site.Location, true, true, false, 10.f);
+				PC->SetControlRotation(FRotator(-30.f, Site.Yaw, 0.f));
+			}
+		}
+		PC->SetViewTarget(PC->GetPawn());
+		return;
 	}
 	if (StopName.StartsWith(TEXT("17b")) || StopName.StartsWith(TEXT("17c")) || StopName.StartsWith(TEXT("W8")))
 	{
@@ -2725,6 +3492,23 @@ void AProceduralOceanWorld::UpdateTour()
 		ShowMessage(TEXT("Can't breathe! 3.2 s"), EOceanMessage::Danger, 30.f, 103);
 		return;
 	}
+	if (StopName == TEXT("X7_Ships"))
+	{
+		// Sloop to galleon, bows to the right, a little apart (made for the shot only, and gone with the tour).
+		const FRotator R = TourStops[TourIndex].Rotation;
+		const FVector Fw = FRotator(0.f, R.Yaw, 0.f).Vector(), Rt = FRotator(0.f, R.Yaw + 90.f, 0.f).Vector();
+		const FVector Mid = FVector(TourStops[TourIndex].Location.X, TourStops[TourIndex].Location.Y, 0.0) + Fw * 22000.0;
+		for (int32 i = 0; i < int32(EOceanShipType::Count); ++i)
+		{
+			FActorSpawnParameters Params;
+			Params.ObjectFlags |= RF_Transient;
+			const FVector At = Mid + Rt * ((i - 2) * 6500.0);
+			if (AOceanShip* Ship = GetWorld()->SpawnActor<AOceanShip>(At, FRotator(0.f, R.Yaw + 90.f, 0.f), Params))
+			{
+				Ship->SetShipType(EOceanShipType(i));
+			}
+		}
+	}
 	TourCamera->SetActorLocationAndRotation(TourStops[TourIndex].Location, TourStops[TourIndex].Rotation);
 	PC->SetViewTarget(TourCamera);
 }
@@ -2757,8 +3541,8 @@ void AProceduralOceanWorld::SelectNodes(int32 Level, int32 X, int32 Y, const FVe
 	const double MinX = -Half + X * Size, MinY = -Half + Y * Size;
 	const double Dx = FMath::Max3(MinX - View.X, 0.0, View.X - (MinX + Size));
 	const double Dy = FMath::Max3(MinY - View.Y, 0.0, View.Y - (MinY + Size));
-	// An endless world is only built round the player.
-	if (Generator->IsEndless() && Dx * Dx + Dy * Dy > FMath::Square(GenerationRadiusCm()))
+	// An endless world or a planet is only built round the player.
+	if (Generator->BuildsRoundPlayer() && Dx * Dx + Dy * Dy > FMath::Square(GenerationRadiusCm()))
 	{
 		return;
 	}
@@ -3636,6 +4420,81 @@ bool AProceduralOceanWorld::HasRoots(const FProcFoliageType& Type) const
 	return Type.Meshes.Num() > 0 && Type.Meshes[0] && Type.Meshes[0]->GetName().StartsWith(TEXT("SM_OW_Tree_"));
 }
 
+int32 AProceduralOceanWorld::FoliageMotionDistance(const FProcFoliageType& Type) const
+{
+	return FMath::Min(int32(FoliageReachCm(Type)), HasRoots(Type) ? 9000 : 25000);
+}
+
+namespace OceanTreeLook
+{
+	/** Trees nearer the player than this (cell middle) show their leaves coming and going leaf by leaf. */
+	constexpr double NearCm = 40000.0;
+	/** ...and move this far out: past their cell. */
+	constexpr int32 NearMotionCm = 60000;
+}
+
+float AProceduralOceanWorld::TreeLeafState(const FProcFoliageType& Type) const
+{
+	if (!SkyCycle || !GetWorld() || !GetWorld()->IsGameWorld() || (Type.TreeLife != EProcTreeLife::Deciduous && Type.TreeLife != EProcTreeLife::Fruit))
+	{
+		return 1.f;
+	}
+	const FOceanNature& N = SkyCycle->GetNature();
+	float State = N.LeafOut;
+	if (Type.TreeLife == EProcTreeLife::Fruit)
+	{
+		// (Blossom comes before the leaves, and fruit hangs on after them.)
+		State = FMath::Max3(State, N.Blossom, N.FruitOnTree);
+	}
+	return State;
+}
+
+void AProceduralOceanWorld::ApplyTreeLook(int32 TypeIndex, const FVector2D& CellCenter, const FVector& View, UInstancedStaticMeshComponent* C) const
+{
+	if (!IsValid(C) || !Foliage.IsValidIndex(TypeIndex))
+	{
+		return;
+	}
+	const FProcFoliageType& T = Foliage[TypeIndex];
+	UStaticMesh* Current = C->GetStaticMesh();
+	int32 Variant = T.Meshes.IndexOfByKey(Current);
+	Variant = Variant != INDEX_NONE ? Variant : T.BareMeshes.IndexOfByKey(Current);
+	if (Variant == INDEX_NONE || !T.Meshes.IsValidIndex(Variant))
+	{
+		return;
+	}
+	UStaticMesh* Leafy = T.Meshes[Variant];
+	UStaticMesh* Bare = T.BareMeshes.IsValidIndex(Variant) && T.BareMeshes[Variant] ? T.BareMeshes[Variant].Get() : Leafy;
+	const float State = TreeLeafState(T);
+	const bool bNear = FVector2D::Distance(CellCenter, FVector2D(View)) < OceanTreeLook::NearCm;
+	UStaticMesh* Want = Leafy;
+	int32 Motion = FoliageMotionDistance(T);
+	if (State <= 0.02f)
+	{
+		Want = Bare; // winter: bare everywhere
+	}
+	else if (State < 0.995f)
+	{
+		if (bNear)
+		{
+			// Leaf by leaf: the material draws each one in to its stalk, as far as the cell reaches.
+			Motion = FMath::Max(Motion, OceanTreeLook::NearMotionCm);
+		}
+		else
+		{
+			Want = State < 0.5f ? Bare : Leafy;
+		}
+	}
+	if (Want != Current)
+	{
+		C->SetStaticMesh(Want);
+	}
+	if (C->WorldPositionOffsetDisableDistance != Motion)
+	{
+		C->SetWorldPositionOffsetDisableDistance(Motion);
+	}
+}
+
 UInstancedStaticMeshComponent* AProceduralOceanWorld::AcquireFoliageComponent(int32 Type, int32 Variant)
 {
 	TArray<UInstancedStaticMeshComponent*>& Pool = FoliagePool.FindOrAdd((uint32(Type) << 16) | uint32(Variant));
@@ -3645,6 +4504,7 @@ UInstancedStaticMeshComponent* AProceduralOceanWorld::AcquireFoliageComponent(in
 		if (IsValid(C))
 		{
 			C->SetVisibility(true);
+			C->SetWorldPositionOffsetDisableDistance(FoliageMotionDistance(Foliage[Type]));
 			return C;
 		}
 	}
@@ -3675,7 +4535,7 @@ UInstancedStaticMeshComponent* AProceduralOceanWorld::AcquireFoliageComponent(in
 	C->SetCullDistances(int32(End * 0.75f), End);
 	// Swaying in the wind is invisible far away but still costs shadow updates; stop it beyond 250 m. Trees, with half a
 	// million triangles each, stop at 90 m (their own shapes fade out before that: see M_OW_Vegetation).
-	C->SetWorldPositionOffsetDisableDistance(FMath::Min(End, HasRoots(T) ? 9000 : 25000));
+	C->SetWorldPositionOffsetDisableDistance(FoliageMotionDistance(T));
 	if (HasRoots(T))
 	{
 		// A tree's shadow keeps still while its leaves sway: redrawing the shadows of trees this detailed every frame
@@ -3692,6 +4552,23 @@ UInstancedStaticMeshComponent* AProceduralOceanWorld::AcquireFoliageComponent(in
 	return C;
 }
 
+void AProceduralOceanWorld::RefreshSeasonalFoliage()
+{
+	// Trees that have died, grown or dropped cones, and seedlings come up since: their cells are built again for the
+	// new date (cells still being built for the old one are thrown away when they finish). The old ones stay up until
+	// their new ones are ready, so the woods never blink out.
+	++FoliageEpoch;
+	for (const TPair<FFoliageCellKey, TArray<UInstancedStaticMeshComponent*>>& Cell : FoliageCells)
+	{
+		const int32 TypeIndex = Cell.Key.Type;
+		if (Foliage.IsValidIndex(TypeIndex) && (Foliage[TypeIndex].TreeLife != EProcTreeLife::None || Foliage[TypeIndex].Child != EProcFoliageChild::None))
+		{
+			StaleFoliageCells.Add(Cell.Key);
+		}
+	}
+	LastFoliageView = FVector(1e30);
+}
+
 void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 {
 	const FProcWorldGenerator& Gen = *Generator;
@@ -3704,7 +4581,16 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 		{
 			if (IsValid(C))
 			{
-				const int32 Variant = Foliage.IsValidIndex(TypeIndex) ? Foliage[TypeIndex].Meshes.IndexOfByKey(C->GetStaticMesh()) : 0;
+				int32 Variant = Foliage.IsValidIndex(TypeIndex) ? Foliage[TypeIndex].Meshes.IndexOfByKey(C->GetStaticMesh()) : 0;
+				if (Variant == INDEX_NONE && Foliage.IsValidIndex(TypeIndex))
+				{
+					// (a bare tree: the same variant's leafy model)
+					Variant = Foliage[TypeIndex].BareMeshes.IndexOfByKey(C->GetStaticMesh());
+					if (Foliage[TypeIndex].Meshes.IsValidIndex(Variant))
+					{
+						C->SetStaticMesh(Foliage[TypeIndex].Meshes[Variant]);
+					}
+				}
 				C->ClearInstances();
 				C->SetVisibility(false);
 				FoliagePool.FindOrAdd((uint32(TypeIndex) << 16) | uint32(FMath::Max(Variant, 0))).Add(C);
@@ -3736,6 +4622,12 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 		{
 			continue;
 		}
+		// Built for an earlier season: it is queued again for this one.
+		if (Result.IsValid() && Result->bSeasons && Result->Epoch != FoliageEpoch)
+		{
+			LastFoliageView = FVector(1e30);
+			continue;
+		}
 		const FProcFoliageType& Type = Foliage[Key.Type];
 		const double Cs = FoliageCellCm(Key.Type);
 		const FVector2D Center((Key.Cell.X + 0.5) * Cs, (Key.Cell.Y + 0.5) * Cs);
@@ -3751,11 +4643,15 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 				if (Result->Instances[v].Num() > 0 && Type.Meshes[v])
 				{
 					UInstancedStaticMeshComponent* C = AcquireFoliageComponent(Key.Type, v);
+					if (Type.TreeLife == EProcTreeLife::Deciduous || Type.TreeLife == EProcTreeLife::Fruit)
+					{
+						ApplyTreeLook(Key.Type, Center, View, C);
+					}
 					C->SetWorldLocation(FVector(Center, 0.0));
 					C->AddInstances(Result->Instances[v], false, true);
-					if (Result->bWantSlopes && C->NumCustomDataFloats == 2)
+					if (Result->bWantSlopes && C->NumCustomDataFloats == 2 && Result->Slopes.IsValidIndex(v))
 					{
-						for (int32 i = 0; i < Result->Slopes[v].Num(); ++i)
+						for (int32 i = 0; i < Result->Slopes[v].Num() && i < Result->Instances[v].Num(); ++i)
 						{
 							C->SetCustomData(i, MakeArrayView(&Result->Slopes[v][i].X, 2));
 						}
@@ -3765,6 +4661,12 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 			}
 			Applied += Comps.Num() > 0 ? 1 : 0;
 		}
+		// (The cell this one replaces, built for an earlier season, goes now.)
+		if (TArray<UInstancedStaticMeshComponent*>* Old = FoliageCells.Find(Key))
+		{
+			ReleaseCell(Key.Type, *Old);
+		}
+		StaleFoliageCells.Remove(Key);
 		FoliageCells.Add(Key, MoveTemp(Comps));
 	}
 
@@ -3808,12 +4710,27 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 		if (!Rc.bInRange || FVector2D::Distance(Center, FVector2D(View)) > Rc.Horizontal * 1.2 + Rc.Cs * 0.75)
 		{
 			ReleaseCell(TypeIndex, It->Value);
+			StaleFoliageCells.Remove(It->Key);
 			It.RemoveCurrent();
+		}
+		else if (Foliage[TypeIndex].TreeLife == EProcTreeLife::Deciduous || Foliage[TypeIndex].TreeLife == EProcTreeLife::Fruit)
+		{
+			for (UInstancedStaticMeshComponent* C : It->Value)
+			{
+				ApplyTreeLook(TypeIndex, Center, View, C);
+			}
 		}
 	}
 
 	// Queue cells that came into range, nearest first.
 	const float DensityScale = FoliageDensityScale * (IsEditorPreview() ? EditorFoliageDensityScale : 1.f);
+	// The trees' shared spots (made again for a new world or new settings; cells already up keep theirs till rebuilt).
+	if (!ForestSpots.IsValid() || ForestSpotsFor != Generator.Get() || !ForestSpots->Matches(DensityScale, MinTreeSpacingM, ForestFill, Foliage.Num()))
+	{
+		ForestSpots = MakeShared<FProcForest, ESPMode::ThreadSafe>(Foliage, DensityScale, MinTreeSpacingM, ForestFill, World.TreeLineM);
+		ForestSpotsFor = Generator.Get();
+	}
+	TSharedPtr<const FProcForest, ESPMode::ThreadSafe> Forest = ForestSpots;
 	for (int32 TypeIndex = 0; TypeIndex < Foliage.Num(); ++TypeIndex)
 	{
 		const FProcFoliageType& Type = Foliage[TypeIndex];
@@ -3846,10 +4763,25 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 		const bool bWantSlopes = HasRoots(Type);
 		Rules.Meshes.Reset(); // workers only need the rules
 		Rules.CellSizeM = float(Cs / 100.0);
+		// The calendar, for trees' ages and what lies round them; and for those, the tree type they come from.
+		const bool bSeasons = SkyCycle && GetWorld() && GetWorld()->IsGameWorld();
+		const double WorldDay = bSeasons ? SkyCycle->GetWorldDay() : 0.0;
+		const double StartDay = WorldStartDay;
+		const int32 Epoch = FoliageEpoch;
+		const int32 ParentIndex = FoliageParent(TypeIndex);
+		FProcFoliageType ParentRules;
+		int32 ParentVariants = 0;
+		if (ParentIndex != INDEX_NONE)
+		{
+			ParentRules = Foliage[ParentIndex];
+			ParentVariants = ParentRules.Meshes.Num();
+			ParentRules.Meshes.Reset();
+			ParentRules.CellSizeM = float(Cs / 100.0);
+		}
 		for (const TPair<double, FIntPoint>& W : Wanted)
 		{
 			const FFoliageCellKey Key{ TypeIndex, W.Value };
-			if (FoliageCells.Contains(Key) || PendingFoliage.Contains(Key))
+			if ((FoliageCells.Contains(Key) && !StaleFoliageCells.Contains(Key)) || PendingFoliage.Contains(Key))
 			{
 				continue;
 			}
@@ -3859,11 +4791,18 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 				break;
 			}
 			TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> GenPtr = Generator;
-			PendingFoliage.Add(Key, UE::Tasks::Launch(UE_SOURCE_LOCATION, [GenPtr, Rules, TypeIndex, NumVariants, Cell = W.Value, DensityScale, bWantSlopes]()
+			PendingFoliage.Add(Key, UE::Tasks::Launch(UE_SOURCE_LOCATION, [GenPtr, Rules, TypeIndex, NumVariants, Cell = W.Value, DensityScale, bWantSlopes, bSeasons,
+				WorldDay, StartDay, Epoch, ParentRules, ParentIndex, ParentVariants, Forest]()
 			{
 				TSharedPtr<FProcFoliageCell> Out = MakeShared<FProcFoliageCell>();
+				Out->Forest = Forest;
 				Out->bWantSlopes = bWantSlopes;
-				BuildFoliageCell(*GenPtr, Rules, TypeIndex, NumVariants, Cell, DensityScale, *Out);
+				Out->bSeasons = bSeasons;
+				Out->WorldDay = WorldDay;
+				Out->StartDay = StartDay;
+				Out->Epoch = Epoch;
+				BuildFoliageCell(*GenPtr, Rules, TypeIndex, NumVariants, Cell, DensityScale, *Out, ParentIndex != INDEX_NONE ? &ParentRules : nullptr, ParentIndex,
+					ParentVariants);
 				return Out;
 			}, OceanWorldActor::TaskPriority()));
 		}
@@ -4034,6 +4973,46 @@ void AProceduralOceanWorld::CreateSeaMeshes()
 		WaterUnderside->SetVisibility(false);
 	}
 	UE_LOG(LogOceanWorldActor, Log, TEXT("Sea mesh: %d rings, %d points"), Radii.Num(), Verts.Num());
+}
+
+void AProceduralOceanWorld::KeepSkyOverhead(const FVector& View)
+{
+	if (!bSkyAtmosphereLooked)
+	{
+		bSkyAtmosphereLooked = true;
+		for (TActorIterator<ASkyAtmosphere> It(GetWorld()); It; ++It)
+		{
+			if (USkyAtmosphereComponent* A = It->GetComponent())
+			{
+				A->SetMobility(EComponentMobility::Movable);
+				A->TransformMode = ESkyAtmosphereTransformMode::PlanetTopAtComponentTransform;
+				A->MarkRenderStateDirty();
+				SkyAtmosphere = A;
+			}
+			break;
+		}
+		for (TActorIterator<ASkyLight> It(GetWorld()); It; ++It)
+		{
+			if (USkyLightComponent* L = It->GetLightComponent())
+			{
+				L->SetMobility(EComponentMobility::Movable);
+				SkyLightFollows = L;
+				SkyLightHeight = L->GetComponentLocation().Z;
+			}
+			break;
+		}
+	}
+	USkyAtmosphereComponent* A = SkyAtmosphere.Get();
+	// (Every half kilometre is plenty: the ball is thousands of km round.)
+	if (A && FVector::Dist2D(View, SkyAtmosphereAt) > 50000.0)
+	{
+		SkyAtmosphereAt = FVector(View.X, View.Y, 0.0);
+		A->SetWorldLocation(SkyAtmosphereAt);
+		if (USkyLightComponent* L = SkyLightFollows.Get())
+		{
+			L->SetWorldLocation(FVector(View.X, View.Y, SkyLightHeight));
+		}
+	}
 }
 
 void AProceduralOceanWorld::UpdateOcean(const FVector& CameraLocation)

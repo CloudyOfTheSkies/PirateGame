@@ -19,6 +19,7 @@ enum class EOceanMenuPage : uint8
 	OtherGames, // Play Another Game: your other ocean worlds and the project's other levels
 	Settings,   // Settings: the render distance
 	Character,  // Pirate: how your pirate looks (OceanCharacterPage), with the camera in front of them
+	NewGame,    // New Voyage: make a new world (its size, admin commands, the season it starts in), then Set Sail
 };
 
 /**
@@ -78,6 +79,9 @@ private:
 	/** Sets the render distance (m), keeps it in the save and shows it. */
 	void SetRenderDistance(float Meters);
 	void RefreshSettings();
+	/** The new-world page: shows its choices, and sets sail with them. */
+	void RefreshNewGame();
+	void SetSail();
 	void SetStatus(const FString& Text);
 	bool IsNightNow() const;
 
@@ -97,6 +101,13 @@ private:
 	TArray<TSharedPtr<SPixelText>> RenderValueTexts;
 	/** The slider and buttons under Render Distance are open. */
 	bool bRenderEditOpen = false;
+	// The new world: which of OceanMenu::WorldSizes, commands allowed, the season it starts in; and their lines.
+	int32 NewSizeIndex = 8; // (the Earth's size)
+	bool bNewAdmin = false;
+	int32 NewSeason = 0;
+	TArray<TSharedPtr<SPixelText>> NewSizeTexts;
+	TArray<TSharedPtr<SPixelText>> NewAdminTexts;
+	TArray<TSharedPtr<SPixelText>> NewSeasonTexts;
 
 	EOceanMenuPage CurrentPage = EOceanMenuPage::Games;
 	bool bOpen = false;

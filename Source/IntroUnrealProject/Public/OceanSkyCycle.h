@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "OceanCalendar.h"
 #include "OceanSkyCycle.generated.h"
 
 class UDirectionalLightComponent;
@@ -55,7 +56,23 @@ public:
 	float StarBrightness = 6.f;
 
 	float GetHour() const { return Hour; }
+	/** Sets the time of day (the same day). */
 	void SetHour(float InHour);
+
+	// --- The calendar (see OceanCalendar): days go by as the sky turns, and the year's seasons with them ---
+
+	/** The world's seed: how long each season lasts comes from it. */
+	void SetCalendarSeed(int32 Seed);
+	/** Days since the world's first year began (the fraction is the time of day). */
+	double GetWorldDay() const { return DayNumber + Hour / 24.0; }
+	/** Jumps to that day and time. */
+	void SetWorldDay(double WorldDay);
+	const FOceanDate& GetDate() const { return Date; }
+	const FOceanNature& GetNature() const { return Nature; }
+	/** "Mid autumn, day 3 of 9" */
+	FString GetSeasonText() const;
+	/** Hours from sunrise to sunset today (longest at midsummer, shortest at midwinter). */
+	double GetDaylightHours() const;
 	/** 1 in full daylight, 0 at night (how bright the sky is). */
 	float GetDaylight() const { return Daylight; }
 	/** The exposure bias for the time of day (stops). */
@@ -91,7 +108,16 @@ private:
 	FVector ToSunAt(double InHour) const;
 	void CreateNightPieces();
 
+	/** Works the date, the season's look and the sun's height through the year out again. */
+	void RefreshDate();
+
 	float Hour = 10.f;
+	double DayNumber = 0.0;
+	int32 CalendarSeed = 0;
+	FOceanDate Date;
+	FOceanNature Nature;
+	/** The sun's declination today (radians): high in summer, low in winter. */
+	double Declination = 0.0;
 	float Daylight = 1.f;
 	float ExposureBias = 0.f;
 	bool bHaveBase = false;

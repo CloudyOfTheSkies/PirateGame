@@ -122,7 +122,15 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 	Settings = InSettings;
 	Noise.Init(Settings.Seed);
 	DetailNoise.Init(Settings.Seed * 7919 + 101);
-	HalfSizeM = double(Settings.WorldSizeKm) * 500.0;
+	// The region square the coastline and the biomes are worked out on: the world itself, up to 100 km; a bigger world
+	// is a planet whose islands go on past the region as an endless world's do.
+	HalfSizeM = FMath::Min(double(Settings.WorldSizeKm), double(FProcWorldSettings::RegionSizeKm)) * 500.0;
+	bPlanet = !Settings.bEndless && Settings.WorldSizeKm > FProcWorldSettings::RegionSizeKm + 0.5f;
+	PlanetHalfM = bPlanet ? double(Settings.WorldSizeKm) * 500.0 : HalfSizeM;
+	// The origin (where the player starts) is in the middle of the northern hemisphere: the planet's middle, on the
+	// equator, is a quarter of its width south of it.
+	PlanetCenterXm = bPlanet ? -PlanetHalfM * 0.5 : 0.0;
+	LatitudeHalfM = bPlanet ? PlanetHalfM : double(FProcWorldSettings::DefaultWorldSizeKm) * 500.0;
 	{
 		FProcRandom R(FProcNoise::Hash(uint32(Settings.Seed), 0x3141u));
 		WindAngle = R.Range(0.f, 2.f * PI);
@@ -316,7 +324,7 @@ bool FProcWorldGenerator::MakeDesertIsland(int32 Cx, int32 Cy, FProcDesertIsland
 		return false;
 	}
 	const FVector2D C(-HalfSizeM + (Cx + 0.08 + 0.84 * Rng.Unit()) * IslandCellM, -HalfSizeM + (Cy + 0.08 + 0.84 * Rng.Unit()) * IslandCellM);
-	if (!Settings.bEndless && EdgeDistance(C.X, C.Y) > 0.86)
+	if ((!IsOpen() && EdgeDistance(C.X, C.Y) > 0.86) || (bPlanet && PlanetEdgeDistance(C.X, C.Y) > 0.96))
 	{
 		return false;
 	}
@@ -349,7 +357,7 @@ bool FProcWorldGenerator::FindLonePeak(int32 Cx, int32 Cy, FProcPeak& Out) const
 		}
 		return Index >= 0;
 	}
-	if (!Settings.bEndless)
+	if (!IsOpen())
 	{
 		return false;
 	}
@@ -387,7 +395,7 @@ bool FProcWorldGenerator::FindDesertIsland(int32 Cx, int32 Cy, FProcDesertIsland
 		}
 		return Index >= 0;
 	}
-	if (!Settings.bEndless)
+	if (!IsOpen())
 	{
 		return false;
 	}
@@ -468,12 +476,129 @@ float FProcWorldGenerator::RawLandness(double Xm, double Ym) const
 	L += 0.09 * Noise.Fbm2(Wx / 1800.0 - 9.1, Wy / 1800.0 + 3.3, 3);
 
 	// Keep the rim of the world ocean (rounded-square falloff so the deep rim doesn't look boxy). An endless world
-	// has no rim.
-	if (!Settings.bEndless)
+	// has no rim; a planet's is the last couple of hundred km round its poles and its east and west edges.
+	if (bPlanet)
+	{
+		L -= SmoothStep(0.97, 0.995, PlanetEdgeDistance(Xm, Ym)) * 1.6;
+	}
+	else if (!Settings.bEndless)
 	{
 		L -= SmoothStep(0.78, 0.97, EdgeDistance(Xm, Ym)) * 1.6;
 	}
 	return float(L);
+}
+
+double FProcWorldGenerator::PlanetEdgeDistance(double Xm, double Ym) const
+{
+	const double Ax = FMath::Abs(Xm - PlanetCenterXm) / PlanetHalfM;
+	const double Ay = FMath::Abs(Ym) / PlanetHalfM;
+	const double Ax2 = Ax * Ax;
+	const double Ay2 = Ay * Ay;
+	return FMath::Pow(Ax2 * Ax2 + Ay2 * Ay2, 0.25);
+}
+
+double FProcWorldGenerator::GetTerrainHalfSizeCm() const
+{
+	if (!BuildsRoundPlayer())
+	{
+		return HalfSizeM * 100.0;
+	}
+	// The region square doubled until it holds the whole planet (the same finest chunks as an endless world: 64 times
+	// the region holds an Earth-sized planet's northern half, 256 times all of it).
+	const double Need = bPlanet ? FMath::Abs(PlanetCenterXm) + PlanetHalfM : HalfSizeM * 64.0;
+	double Half = HalfSizeM;
+	while (Half < Need * 0.999)
+	{
+		Half *= 2.0;
+	}
+	return Half * 100.0;
+}
+
+double FProcWorldGenerator::GetLatitudeDeg(double Xcm) const
+{
+	const double Xm = Xcm * 0.01;
+	const double Lat = BuildsRoundPlayer() ? 45.0 + Xm / LatitudeHalfM * 90.0 : 45.0 + Xm / HalfSizeM * 45.0;
+	return FMath::Clamp(Lat, -90.0, 90.0);
+}
+
+double FProcWorldGenerator::GetXAtLatitudeCm(double LatDeg) const
+{
+	return (BuildsRoundPlayer() ? (LatDeg - 45.0) / 90.0 * LatitudeHalfM : (LatDeg - 45.0) / 45.0 * HalfSizeM) * 100.0;
+}
+
+double FProcWorldGenerator::GetEquatorXcm() const
+{
+	return GetXAtLatitudeCm(0.0);
+}
+
+double FProcWorldGenerator::GetLongitudeDeg(double Ycm) const
+{
+	double Lon = Ycm * 0.01 / (BuildsRoundPlayer() ? LatitudeHalfM : HalfSizeM) * 180.0;
+	if (!Settings.bEndless)
+	{
+		return FMath::Clamp(Lon, -180.0, 180.0);
+	}
+	// (Round an endless world, the longitudes come round again.)
+	Lon = FMath::Fmod(Lon + 180.0, 360.0);
+	return (Lon < 0.0 ? Lon + 360.0 : Lon) - 180.0;
+}
+
+bool FProcWorldGenerator::GetWorldBoundsCm(FVector2D& OutMin, FVector2D& OutMax) const
+{
+	if (Settings.bEndless)
+	{
+		return false;
+	}
+	if (bPlanet)
+	{
+		OutMin = FVector2D(PlanetCenterXm - PlanetHalfM, -PlanetHalfM) * 100.0;
+		OutMax = FVector2D(PlanetCenterXm + PlanetHalfM, PlanetHalfM) * 100.0;
+	}
+	else
+	{
+		OutMin = FVector2D(-HalfSizeM, -HalfSizeM) * 100.0;
+		OutMax = FVector2D(HalfSizeM, HalfSizeM) * 100.0;
+	}
+	return true;
+}
+
+void FProcWorldGenerator::ClampToWorld(double& Xcm, double& Ycm, double MarginCm) const
+{
+	FVector2D Min, Max;
+	if (GetWorldBoundsCm(Min, Max))
+	{
+		Xcm = FMath::Clamp(Xcm, Min.X + MarginCm, Max.X - MarginCm);
+		Ycm = FMath::Clamp(Ycm, Min.Y + MarginCm, Max.Y - MarginCm);
+	}
+}
+
+FString FProcWorldGenerator::FormatLatLong(double Xcm, double Ycm) const
+{
+	auto Part = [](double Deg, TCHAR Pos, TCHAR Neg)
+	{
+		const double A = FMath::Abs(Deg);
+		int32 D = FMath::FloorToInt32(A);
+		int32 M = FMath::RoundToInt32((A - D) * 60.0);
+		if (M == 60)
+		{
+			++D;
+			M = 0;
+		}
+		return FString::Printf(TEXT("%d %02d'%c"), D, M, Deg >= 0.0 ? Pos : Neg);
+	};
+	return Part(GetLatitudeDeg(Xcm), TEXT('N'), TEXT('S')) + TEXT("  ") + Part(GetLongitudeDeg(Ycm), TEXT('E'), TEXT('W'));
+}
+
+float FProcWorldGenerator::MapHeightM(double Xcm, double Ycm) const
+{
+	// The islands' outlines (as the coast is calibrated on), scaled roughly to their heights: enough for a chart.
+	const double Xm = Xcm * 0.01, Ym = Ycm * 0.01;
+	const double L = double(RawLandness(Xm, Ym)) - Threshold;
+	if (L >= 0.0)
+	{
+		return float(FMath::Min(L / LandScale, 1.0) * Settings.MountainHeightM * 0.6 + 1.0);
+	}
+	return float(-FMath::Min(-L / OceanScale, 1.0) * Settings.AbyssDepthM);
 }
 
 double FProcWorldGenerator::CentralDistM(double Xm, double Ym) const
@@ -980,7 +1105,7 @@ double FProcWorldGenerator::SeaFloorM(double Xm, double Ym, double S) const
 bool FProcWorldGenerator::DesertIslandHeightM(double Xm, double Ym, double SeaFloor, double& OutH, float& OutCore) const
 {
 	using namespace ProcWorldGen;
-	if (DesertIslands.Num() == 0 && !Settings.bEndless)
+	if (DesertIslands.Num() == 0 && !IsOpen())
 	{
 		return false;
 	}
@@ -1585,7 +1710,7 @@ bool FProcWorldGenerator::GetCaveSiteInCell(const FIntPoint& Cell, FProcCaveSite
 	}
 	const double X = -GetHalfSizeCm() + (Cell.X + 0.15 + 0.7 * Rng.Unit()) * CellSize;
 	const double Y = -GetHalfSizeCm() + (Cell.Y + 0.15 + 0.7 * Rng.Unit()) * CellSize;
-	if (!Settings.bEndless && (FMath::Abs(X) > GetHalfSizeCm() * 0.95 || FMath::Abs(Y) > GetHalfSizeCm() * 0.95))
+	if (!IsOpen() && (FMath::Abs(X) > GetHalfSizeCm() * 0.95 || FMath::Abs(Y) > GetHalfSizeCm() * 0.95))
 	{
 		return false;
 	}
@@ -1643,7 +1768,7 @@ bool FProcWorldGenerator::GetWreckSiteInCell(const FIntPoint& Cell, FProcWreckSi
 	const float Sink = Rng.Range(60.f, 200.f);
 	Out.Seed = Rng.NextUInt();
 	Out.Scale = Rng.Range(0.85f, 1.2f);
-	if (!Settings.bEndless && (FMath::Abs(X) > GetHalfSizeCm() * 0.95 || FMath::Abs(Y) > GetHalfSizeCm() * 0.95))
+	if (!IsOpen() && (FMath::Abs(X) > GetHalfSizeCm() * 0.95 || FMath::Abs(Y) > GetHalfSizeCm() * 0.95))
 	{
 		return false;
 	}
@@ -1735,6 +1860,41 @@ void FProcWorldGenerator::ChooseSpawn()
 			{
 				Spot = P;
 				bFound = true;
+			}
+		}
+	}
+	// 1b) A small world (a kilometre or two across) may have no such meadow: then the most open, level dry ground near
+	//     the middle (a beach will do).
+	if (!bFound)
+	{
+		double LandScore = -1e30;
+		const double Reach = FMath::Min(6000.0, FMath::Max(HalfSizeM * 1.2, 500.0));
+		for (double R = 0.0; R <= Reach; R += 20.0)
+		{
+			const int32 Count = R <= 0.0 ? 1 : FMath::Max(8, FMath::CeilToInt32(2.0 * PI * R / 30.0));
+			for (int32 k = 0; k < Count; ++k)
+			{
+				const double A = R * 0.0137 + 2.0 * PI * k / Count;
+				const FVector2D P(R * FMath::Cos(A), R * FMath::Sin(A));
+				const double H = HeightM(P.X, P.Y);
+				if (H < 1.5)
+				{
+					continue;
+				}
+				// Level over a few metres, and open: no wall or drop within 8 m (the camera stands behind the player).
+				const double Flat = GetNormal(P.X * 100.0, P.Y * 100.0, 500.0).Z;
+				double Rough = 0.0;
+				for (int32 d = 0; d < 8; ++d)
+				{
+					const double B = d * (PI / 4.0);
+					Rough = FMath::Max(Rough, FMath::Abs(HeightM(P.X + 8.0 * FMath::Cos(B), P.Y + 8.0 * FMath::Sin(B)) - H));
+				}
+				const double Score = Flat * 100.0 - FMath::Min(Rough, 30.0) * 8.0 + FMath::Min(H, 4.0) * 3.0 - R * 0.003;
+				if (Score > LandScore)
+				{
+					LandScore = Score;
+					Spot = P;
+				}
 			}
 		}
 	}

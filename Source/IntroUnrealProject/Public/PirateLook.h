@@ -31,7 +31,7 @@ struct INTROUNREALPROJECT_API FPirateLook
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Look")
 	float Muscle = 0.f;
 
-	/** 0 clean shaven, a little: stubble, 1 his full beard. */
+	/** 0 clean shaven, a little: stubble, 1 his full beard. A woman has none (this is kept for if she is made a man). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Look")
 	float Beard = 1.f;
 

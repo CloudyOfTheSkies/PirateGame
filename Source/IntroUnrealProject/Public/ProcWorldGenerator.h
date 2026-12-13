@@ -34,18 +34,30 @@ struct INTROUNREALPROJECT_API FProcWorldSettings
 	int32 Seed = 2026;
 
 	/**
-	 * Width and length of the square world, in kilometres. Sea level is Z = 0. In an endless world this is the size of
-	 * the area the coastline, the biomes and the river erosion are worked out on; the islands go on past it.
+	 * Width and length of the square world, in kilometres (12,742 km, the Earth's width, unless the new-game screen
+	 * says otherwise). Sea level is Z = 0, X is north and Y is east.
+	 *
+	 * Up to RegionSizeKm the world is a square round the origin with open ocean round its rim, and it stands for the
+	 * northern hemisphere (the equator along its southern rim). A bigger world is a whole planet: the equator runs
+	 * across its middle, the poles are its northern and southern rims, and the origin, where the player starts, is in
+	 * the middle of the northern hemisphere (45 degrees north). Its land is built round the player as they go, as an
+	 * endless world's is. Either way the coastline, the biomes and the river erosion are worked out on the
+	 * RegionSizeKm square round the origin, and the islands go on past it the same way.
 	 */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "2", ClampMax = "400"))
-	float WorldSizeKm = 100.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "2", ClampMax = "20000"))
+	float WorldSizeKm = 12742.f;
 
 	/**
-	 * The sea and its islands go on in every direction, built round the player as they sail (thousands of km before
-	 * anything ends). Off: a square world WorldSizeKm across with open ocean round its rim.
+	 * The sea and its islands go on in every direction, built round the player as they sail, with no rim and no poles.
+	 * Off: a square world WorldSizeKm across with open ocean round its rim.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
-	bool bEndless = true;
+	bool bEndless = false;
+
+	/** The world's width when nothing else says (the Earth's, in km). */
+	static constexpr float DefaultWorldSizeKm = 12742.f;
+	/** The square the coastline and the biomes are worked out on, and the biggest world that is not a planet (km). */
+	static constexpr float RegionSizeKm = 100.f;
 
 	/** Share of the world's area that is ocean (0.855 = 85.5 percent). The coastline is calibrated to hit this. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "0.05", ClampMax = "0.995"))
@@ -220,11 +232,43 @@ public:
 	const TArray<FProcPeak>& GetLonePeaks() const { return LonePeaks; }
 
 	/**
-	 * Half the width (cm) of the square the terrain's quadtree covers: the world itself, or for an endless world one
-	 * 64 times wider (6,400 km for a 100 km world), with chunks only built near the player.
+	 * Half the width (cm) of the square round the origin the terrain's quadtree covers: the world itself; for an endless
+	 * world one 64 times wider than the region (6,400 km); for a planet, all of the planet (whose middle is south of the
+	 * origin). Chunks of the last two are only built near the player.
 	 */
-	double GetTerrainHalfSizeCm() const { return HalfSizeM * 100.0 * (Settings.bEndless ? 64.0 : 1.0); }
+	double GetTerrainHalfSizeCm() const;
 	bool IsEndless() const { return Settings.bEndless; }
+	/** A whole planet (bigger than the region square): its land is built round the player, and it has poles. */
+	bool IsPlanet() const { return bPlanet; }
+	/** The land is only built round the player (an endless world or a planet), not all of it at once. */
+	bool BuildsRoundPlayer() const { return Settings.bEndless || bPlanet; }
+
+	// --- Latitude and longitude (X is north, Y is east) ---
+
+	/**
+	 * Degrees north of the equator at a world X (cm), negative to the south. The origin is at 45 degrees north in every
+	 * world. A planet runs from the south pole (-90) to the north pole (90) over its width; an endless world is laid out
+	 * like an Earth-sized planet but goes on past the poles (the latitude stops at 90 there).
+	 */
+	double GetLatitudeDeg(double Xcm) const;
+	/** Degrees east (negative west) at a world Y (cm): 0 through the origin, 180 at the east and west rims. */
+	double GetLongitudeDeg(double Ycm) const;
+	/** World X (cm) of the equator. */
+	double GetEquatorXcm() const;
+	/** World X (cm) of a latitude (degrees). */
+	double GetXAtLatitudeCm(double LatDeg) const;
+	/** The world's rectangle (cm); false for an endless world, which has none. */
+	bool GetWorldBoundsCm(FVector2D& OutMin, FVector2D& OutMax) const;
+	/** Moves a point (cm) inside the world (an endless world leaves it as it is). */
+	void ClampToWorld(double& Xcm, double& Ycm, double MarginCm = 0.0) const;
+	/** "12 deg 30' N, 4 deg 10' W" for a place (cm). */
+	FString FormatLatLong(double Xcm, double Ycm) const;
+
+	/**
+	 * Height (m) and a rough biome colour for the big map at a place, cheaply (no erosion, cliffs or small features):
+	 * for drawing whole oceans, where Sample would be far too slow. Under 0 is sea.
+	 */
+	float MapHeightM(double Xcm, double Ycm) const;
 
 	/** 0..1: how much a point belongs to a mountain range (not counting lone peaks). For statistics. */
 	float GetRangeWeight(double Xcm, double Ycm) const;
@@ -319,11 +363,23 @@ private:
 	/** The tree line (m) at a point (it wanders up and down too). */
 	double TreeLineAtM(double Xm, double Ym) const;
 
+	/** 0 in the middle of a planet .. 1 at its rim (rounded square, like EdgeDistance). */
+	double PlanetEdgeDistance(double Xm, double Ym) const;
+	/** Islands, peaks and caves are worked out past the region square too (an endless world or a planet). */
+	bool IsOpen() const { return Settings.bEndless || bPlanet; }
+
 	FProcWorldSettings Settings;
 	FVector2D SunDir2D = FVector2D(-0.766, -0.643);
 	FProcNoise Noise;
 	FProcNoise DetailNoise;
+	/** Half the width of the region square (m): the whole world, unless it is endless or a planet. */
 	double HalfSizeM = 50000.0;
+	/** A planet: its half width (m), and the X (m) of its middle, on the equator. */
+	bool bPlanet = false;
+	double PlanetHalfM = 6371000.0;
+	double PlanetCenterXm = -3185500.0;
+	/** Half the width (m) of the planet the latitudes are laid out on (a planet's own, or an Earth for an endless world). */
+	double LatitudeHalfM = 6371000.0;
 	float Threshold = 0.f;
 	float LandScale = 1.f;
 	float OceanScale = 1.f;

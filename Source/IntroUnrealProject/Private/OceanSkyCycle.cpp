@@ -78,6 +78,38 @@ void UOceanSkyCycle::SetHour(float InHour)
 	Hour = FMath::Fmod(FMath::Fmod(InHour, 24.f) + 24.f, 24.f);
 }
 
+void UOceanSkyCycle::SetCalendarSeed(int32 Seed)
+{
+	CalendarSeed = Seed;
+	RefreshDate();
+}
+
+void UOceanSkyCycle::SetWorldDay(double WorldDay)
+{
+	DayNumber = FMath::FloorToDouble(WorldDay);
+	Hour = float((WorldDay - DayNumber) * 24.0);
+	RefreshDate();
+}
+
+void UOceanSkyCycle::RefreshDate()
+{
+	Date = OceanCalendar::DateAt(CalendarSeed, GetWorldDay());
+	Nature = OceanCalendar::Nature(Date);
+	Declination = OceanCalendar::SunDeclination(Date);
+}
+
+FString UOceanSkyCycle::GetSeasonText() const
+{
+	return FString::Printf(TEXT("%s, day %d of %d"), OceanCalendar::SeasonName(Date.Season), Date.SeasonDay, Date.SeasonDays);
+}
+
+double UOceanSkyCycle::GetDaylightHours() const
+{
+	// The sun is up while its height, CosLat cos(dec) cos(H) + SinLat sin(dec), is above the horizon.
+	const double CosH0 = -(SinLat * FMath::Sin(Declination)) / FMath::Max(CosLat * FMath::Cos(Declination), 1e-4);
+	return 24.0 * FMath::Acos(FMath::Clamp(CosH0, -1.0, 1.0)) / PI;
+}
+
 bool UOceanSkyCycle::GetBaseSunDirection(FVector& OutToSun) const
 {
 	OutToSun = BaseToSun;
@@ -130,8 +162,11 @@ void UOceanSkyCycle::FitSunPath()
 
 FVector UOceanSkyCycle::ToSunAt(double InHour) const
 {
+	// (With the season's declination: the sun climbs higher and stays up longer in summer, keeps low in winter.)
 	const double H = FMath::DegreesToRadians((InHour - 12.0) * 15.0);
-	return (SouthDir * (SinLat * FMath::Cos(H)) + EastDir * -FMath::Sin(H) + FVector::UpVector * (CosLat * FMath::Cos(H))).GetSafeNormal();
+	const double Sd = FMath::Sin(Declination), Cd = FMath::Cos(Declination);
+	return (SouthDir * (SinLat * Cd * FMath::Cos(H) - CosLat * Sd) + EastDir * -(Cd * FMath::Sin(H)) +
+		FVector::UpVector * (CosLat * Cd * FMath::Cos(H) + SinLat * Sd)).GetSafeNormal();
 }
 
 void UOceanSkyCycle::CreateNightPieces()
@@ -209,8 +244,13 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 	}
 	if (bRunning && DayLengthMinutes > 0.f)
 	{
-		SetHour(Hour + DeltaSeconds * 24.f / (DayLengthMinutes * 60.f));
+		// (Past midnight the day count goes on.)
+		const double Next = double(Hour) + DeltaSeconds * 24.0 / (DayLengthMinutes * 60.0);
+		const double Whole = FMath::FloorToDouble(Next / 24.0);
+		DayNumber += Whole;
+		Hour = float(Next - Whole * 24.0);
 	}
+	RefreshDate();
 
 	const FVector ToSun = ToSunAt(Hour);
 	// A little after sunset the moon rises in the east; it follows the sun's path half a day behind.

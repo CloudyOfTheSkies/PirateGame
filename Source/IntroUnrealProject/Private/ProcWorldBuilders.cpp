@@ -1,4 +1,6 @@
 #include "ProcWorldBuilders.h"
+#include "ProcForest.h"
+#include "OceanCalendar.h"
 
 #include "Async/ParallelFor.h"
 #include "ProceduralOceanWorld.h"
@@ -546,12 +548,253 @@ namespace ProcWorldBuild
 	// Foliage
 	// ------------------------------------------------------------------------------------------------
 
-	void BuildFoliageCell(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
-		float DensityScale, FProcFoliageCell& OutCell)
+	/** A tree's own random number, from where it stands (the same whenever its cell is built). */
+	static uint32 TreeHash(const FProcWorldGenerator& Gen, const FVector& At)
+	{
+		return FProcNoise::Hash(uint32(Gen.GetSettings().Seed), uint32(FMath::FloorToInt32(At.X)), uint32(FMath::FloorToInt32(At.Y)), 0x7EE5u);
+	}
+
+	static float HashUnit(uint32 H, uint32 A, uint32 B = 0u)
+	{
+		return float(FProcNoise::Hash(H, A, B, 0xC0DEu) & 0xFFFFFFu) / float(0x1000000);
+	}
+
+	/**
+	 * What lies round the trees of the parent type in this cell: their pinecones, the seedlings come up from those, or
+	 * their fallen fruit. The parent's trees are placed exactly as its own cell places them (and age the same way).
+	 */
+	static void BuildChildCell(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 NumVariants, const FIntPoint& Cell, float DensityScale,
+		FProcFoliageCell& OutCell, const FProcFoliageType& Parent, int32 ParentIndex, int32 ParentVariants)
 	{
 		TArray<TArray<FTransform>>& Out = OutCell.Instances;
 		Out.SetNum(FMath::Max(NumVariants, 1));
+		if (!OutCell.bSeasons || NumVariants <= 0 || ParentVariants <= 0)
+		{
+			return;
+		}
+		FProcFoliageCell Trees;
+		Trees.bSeasons = true;
+		Trees.WorldDay = OutCell.WorldDay;
+		Trees.StartDay = OutCell.StartDay;
+		Trees.Forest = OutCell.Forest; // (the parent's trees where its own cells have them)
+		FProcFoliageType ParentRules = Parent;
+		ParentRules.CellSizeM = Type.CellSizeM; // (the same cells as the parent's)
+		BuildFoliageCell(Gen, ParentRules, ParentIndex, ParentVariants, Cell, DensityScale, Trees);
+		const int32 Seed = Gen.GetSettings().Seed;
+		const double Years = (OutCell.WorldDay - OutCell.StartDay) / OceanCalendar::AverageYearDays;
+		const FOceanDate StartDate = OceanCalendar::DateAt(Seed, OutCell.StartDay);
+		const double Half = Gen.GetTerrainHalfSizeCm();
+		auto PlaceOnGround = [&](double X, double Y, const FQuat& Rot, float Scale, int32 Variant, bool bWantFlat)
+		{
+			if (FMath::Abs(X) > Half || FMath::Abs(Y) > Half)
+			{
+				return;
+			}
+			const double Z = Gen.GetHeight(X, Y);
+			if (Z < 30.0)
+			{
+				return; // not in the sea
+			}
+			if (bWantFlat)
+			{
+				const double Step = 120.0;
+				const FVector Nrm = FVector(Z - Gen.GetHeight(X + Step, Y), Z - Gen.GetHeight(X, Y + Step), Step).GetSafeNormal();
+				if (Nrm.Z < 0.82)
+				{
+					return;
+				}
+			}
+			Out[FMath::Clamp(Variant, 0, NumVariants - 1)].Add(FTransform(Rot, FVector(X, Y, Z - 2.0 * Scale), FVector(Scale)));
+		};
+		for (int32 pv = 0; pv < Trees.Instances.Num(); ++pv)
+		{
+			for (const FTransform& T : Trees.Instances[pv])
+			{
+				const FVector At = T.GetLocation();
+				const uint32 H = TreeHash(Gen, At);
+				float AgeAtStart, Lifespan;
+				OceanCalendar::TreeLife(H, AgeAtStart, Lifespan);
+				const float Age = AgeAtStart + float(Years);
+				const float TreeScale = float(T.GetScale3D().Z);
+				switch (Type.Child)
+				{
+				case EProcFoliageChild::Cones:
+				{
+					// This year's cones and last year's (the material shows this year's from the autumn drop on). Not every
+					// one is drawn: a fair sample of them.
+					const int32 Count = FMath::Min((OceanCalendar::ConesInYear(H, Age) + OceanCalendar::ConesInYear(H, Age - 1.f)) / 2, 28);
+					for (int32 k = 0; k < Count; ++k)
+					{
+						const float A = HashUnit(H, 10u + k) * 2.f * PI;
+						const float R = (70.f + 380.f * FMath::Sqrt(HashUnit(H, 200u + k))) * TreeScale;
+						// Lying on its side (as the model does), pointing any way, tipped a little. (Hardly tipped: out of season the
+						// material sinks it along its own up, which has to stay about the world's.)
+						const FQuat Rot = FQuat(FVector::UpVector, HashUnit(H, 400u + k) * 2.f * PI) * FQuat(FVector::ForwardVector, FMath::DegreesToRadians(-8.f + 16.f * HashUnit(H, 600u + k)));
+						PlaceOnGround(At.X + FMath::Cos(A) * R, At.Y + FMath::Sin(A) * R, Rot, 0.8f + 0.45f * HashUnit(H, 800u + k), int32(HashUnit(H, 900u + k) * NumVariants), false);
+					}
+					break;
+				}
+				case EProcFoliageChild::Saplings:
+				{
+					// The cones of each year (back to a dozen years before the world began) sprout in early to mid spring of
+					// the next; a few of those seedlings live and grow. Each grows from the day it came up.
+					const int32 FirstYear = -12, LastYear = FMath::FloorToInt32(Years);
+					for (int32 y = FirstYear; y <= LastYear; ++y)
+					{
+						const int32 Cones = OceanCalendar::ConesInYear(H, AgeAtStart + float(y));
+						for (int32 k = 0; k < Cones; ++k)
+						{
+							const uint32 Hk = FProcNoise::Hash(H, uint32(y + 1000), uint32(k), 0x5EEDu);
+							if (HashUnit(Hk, 1u) > 0.0045f)
+							{
+								continue;
+							}
+							const float When = HashUnit(Hk, 2u);
+							const double Sprout = OceanCalendar::WorldDayAt(Seed, StartDate.Year + y + 1, When < 0.5f ? EOceanSeason::EarlySpring : EOceanSeason::MidSpring,
+								When < 0.5f ? When * 2.0 : (When - 0.5) * 2.0);
+							if (Sprout > OutCell.WorldDay)
+							{
+								continue;
+							}
+							const double SeedYears = (OutCell.WorldDay - Sprout) / OceanCalendar::AverageYearDays;
+							// (The models are about 10 m tall: a seedling is that, scaled down.)
+							const float Height = OceanCalendar::SaplingHeightCm(Hk, SeedYears, 1000.f * TreeScale);
+							const float Scale = FMath::Max(Height / 1000.f, 0.004f);
+							const float A = HashUnit(Hk, 3u) * 2.f * PI;
+							const float R = (250.f + 1300.f * HashUnit(Hk, 4u)) * TreeScale;
+							PlaceOnGround(At.X + FMath::Cos(A) * R, At.Y + FMath::Sin(A) * R, FQuat(FVector::UpVector, HashUnit(Hk, 5u) * 2.f * PI), Scale,
+								int32(HashUnit(Hk, 6u) * NumVariants), true);
+						}
+					}
+					break;
+				}
+				case EProcFoliageChild::FallenFruit:
+				{
+					// Fruit trees bear from about six years old, more as they get older. The fruit models come in two
+					// halves (apples, then cherries), as the parent's tree models do.
+					const int32 Count = FMath::Clamp(FMath::FloorToInt32((Age - 5.f) * 2.5f), 0, 30);
+					const bool bSecondKind = pv >= ParentVariants / 2;
+					const int32 PerKind = FMath::Max(NumVariants / 2, 1);
+					for (int32 k = 0; k < Count; ++k)
+					{
+						const float A = HashUnit(H, 1000u + k) * 2.f * PI;
+						const float R = (40.f + 330.f * FMath::Sqrt(HashUnit(H, 1200u + k))) * TreeScale;
+						const FQuat Rot = FQuat(FVector::UpVector, HashUnit(H, 1400u + k) * 2.f * PI) * FQuat(FVector::ForwardVector, FMath::DegreesToRadians(HashUnit(H, 1500u + k) * 15.f));
+						PlaceOnGround(At.X + FMath::Cos(A) * R, At.Y + FMath::Sin(A) * R, Rot, 0.85f + 0.3f * HashUnit(H, 1600u + k),
+							(bSecondKind ? PerKind : 0) + int32(HashUnit(H, 1700u + k) * PerKind) % PerKind, false);
+					}
+					break;
+				}
+				default:
+					break;
+				}
+			}
+		}
+		// (Seedlings use tree models, whose material wants the ground's slope: they stand only on flat ground.)
+		if (OutCell.bWantSlopes)
+		{
+			OutCell.Slopes.SetNum(Out.Num());
+			for (int32 v = 0; v < Out.Num(); ++v)
+			{
+				OutCell.Slopes[v].SetNumZeroed(Out[v].Num());
+			}
+		}
+	}
+
+	/**
+	 * A tree row's trees in one cell, on the woods' shared spots (see ProcForest.h): the spots this row won, each tree
+	 * sized, turned and aged as the row's own rules say.
+	 */
+	static void BuildForestCell(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
+		FProcFoliageCell& OutCell)
+	{
+		TArray<TArray<FTransform>>& Out = OutCell.Instances;
+		const double CellSize = Type.CellSizeM * 100.0;
+		const FVector2D Min(Cell.X * CellSize, Cell.Y * CellSize);
+		TArray<FProcForest::FSite> Sites;
+		OutCell.Forest->GetSites(Gen, Min, Min + FVector2D(CellSize, CellSize), Sites);
+
+		// A stand of a few variants per cell (or all of them).
+		TArray<int32> Variants;
+		for (int32 v = 0; v < NumVariants; ++v)
+		{
+			Variants.Add(v);
+		}
+		if (Type.VariantsPerCell > 0 && Type.VariantsPerCell < NumVariants)
+		{
+			FProcRandom Pick(FProcNoise::Hash(uint32(Gen.GetSettings().Seed), uint32(Cell.X), uint32(Cell.Y), uint32(TypeIndex) * 104729u + 3u));
+			for (int32 v = NumVariants - 1; v > 0; --v)
+			{
+				Swap(Variants[v], Variants[int32(Pick.NextUInt() % uint32(v + 1))]);
+			}
+			Variants.SetNum(Type.VariantsPerCell);
+		}
+		const double Years = (OutCell.WorldDay - OutCell.StartDay) / OceanCalendar::AverageYearDays;
+		const double Step = 150.0;
+		for (const FProcForest::FSite& S : Sites)
+		{
+			if (S.TypeIndex != TypeIndex)
+			{
+				continue;
+			}
+			const double X = S.X, Y = S.Y;
+			const float Rs = HashUnit(S.Hash, 10u), Ryaw = HashUnit(S.Hash, 11u), Rt1 = HashUnit(S.Hash, 12u), Rt2 = HashUnit(S.Hash, 13u);
+			const float Rv = HashUnit(S.Hash, 14u), Rw = HashUnit(S.Hash, 15u);
+			// Trees have their own ages (see OceanCalendar): one that has reached the end of its life is gone (its spot
+			// stays empty), and the rest are a centimetre or two taller for every year since the world began.
+			const float Scale = FMath::Lerp(Type.ScaleMin, Type.ScaleMax, Rs);
+			float Grown = 1.f;
+			if (OutCell.bSeasons && Type.TreeLife != EProcTreeLife::None)
+			{
+				const uint32 H = TreeHash(Gen, FVector(X, Y, 0.0));
+				float AgeAtStart, Lifespan;
+				OceanCalendar::TreeLife(H, AgeAtStart, Lifespan);
+				if (AgeAtStart + Years > Lifespan)
+				{
+					continue;
+				}
+				Grown = 1.f + OceanCalendar::GrownSinceStartCm(H, Years) / (1000.f * FMath::Max(Scale, 0.1f));
+			}
+			const FVector Nrm(S.Normal);
+			const FVector Up = FMath::Lerp(FVector::UpVector, Nrm, Type.AlignToSlope).GetSafeNormal();
+			const FQuat Align = FQuat::FindBetweenNormals(FVector::UpVector, Up);
+			const FQuat Tilt = FQuat(FVector(FMath::Cos(Rt1 * 2 * PI), FMath::Sin(Rt1 * 2 * PI), 0), FMath::DegreesToRadians(Type.RandomTiltDeg * Rt2));
+			const FQuat Yaw(FVector::UpVector, Ryaw * 2.0 * PI);
+			const int32 Variant = Variants[FMath::Min(int32(Rv * Variants.Num()), Variants.Num() - 1)];
+			const float Wide = Scale * Grown * (1.f + (Rw * 2.f - 1.f) * Type.WidthVariation);
+			const float Broad = Scale * Grown * (1.f + (FMath::Frac(Rw * 17.31f) * 2.f - 1.f) * Type.WidthVariation);
+			Out[Variant].Add(FTransform(Align * Tilt * Yaw, FVector(X, Y, S.Z - Type.SinkM * 100.0 * Scale), FVector(Wide, Broad, Scale * Grown)));
+			if (OutCell.bWantSlopes)
+			{
+				OutCell.Slopes[Variant].Emplace(float((Gen.GetHeight(X + Step, Y) - Gen.GetHeight(X - Step, Y)) / (2.0 * Step)),
+					float((Gen.GetHeight(X, Y + Step) - Gen.GetHeight(X, Y - Step)) / (2.0 * Step)));
+			}
+		}
+	}
+
+	void BuildFoliageCell(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
+		float DensityScale, FProcFoliageCell& OutCell, const FProcFoliageType* Parent, int32 ParentIndex, int32 ParentVariants)
+	{
+		if (Type.Child != EProcFoliageChild::None)
+		{
+			if (Parent)
+			{
+				BuildChildCell(Gen, Type, NumVariants, Cell, DensityScale, OutCell, *Parent, ParentIndex, ParentVariants);
+			}
+			else
+			{
+				OutCell.Instances.SetNum(FMath::Max(NumVariants, 1));
+			}
+			return;
+		}
+		TArray<TArray<FTransform>>& Out = OutCell.Instances;
+		Out.SetNum(FMath::Max(NumVariants, 1));
 		OutCell.Slopes.SetNum(OutCell.bWantSlopes ? Out.Num() : 0);
+		if (OutCell.Forest.IsValid() && OutCell.Forest->IsForestRow(TypeIndex))
+		{
+			BuildForestCell(Gen, Type, TypeIndex, NumVariants, Cell, OutCell);
+			return;
+		}
 		const bool bUseBiomes = Type.Biomes.Max() > 0.f;
 		const float MaxMult = bUseBiomes ? Type.Biomes.Max() : 1.f;
 		const double CellSize = Type.CellSizeM * 100.0;
@@ -706,10 +949,25 @@ namespace ProcWorldBuild
 					const int32 PerGroup = NumVariants / 4;
 					Variant = Group * PerGroup + FMath::Min(int32(Rv * PerGroup), PerGroup - 1);
 				}
+				// Trees have their own ages (see OceanCalendar): one that has reached the end of its life is gone, and the
+				// rest are a centimetre or two taller for every year since the world began.
+				float Grown = 1.f;
+				if (OutCell.bSeasons && Type.TreeLife != EProcTreeLife::None)
+				{
+					const uint32 H = TreeHash(Gen, FVector(X, Y, 0.0));
+					float AgeAtStart, Lifespan;
+					OceanCalendar::TreeLife(H, AgeAtStart, Lifespan);
+					const double Years = (OutCell.WorldDay - OutCell.StartDay) / OceanCalendar::AverageYearDays;
+					if (AgeAtStart + Years > Lifespan)
+					{
+						continue;
+					}
+					Grown = 1.f + OceanCalendar::GrownSinceStartCm(H, Years) / (1000.f * FMath::Max(Scale, 0.1f));
+				}
 				// Wider or narrower than its height says, so even two copies of one tree model never match.
-				const float Wide = Scale * (1.f + (Rw * 2.f - 1.f) * Type.WidthVariation);
-				const float Broad = Scale * (1.f + (FMath::Frac(Rw * 17.31f) * 2.f - 1.f) * Type.WidthVariation);
-				Out[Variant].Add(FTransform(Align * Tilt * Yaw, FVector(X, Y, Hc - Type.SinkM * 100.0 * Scale), FVector(Wide, Broad, Scale)));
+				const float Wide = Scale * Grown * (1.f + (Rw * 2.f - 1.f) * Type.WidthVariation);
+				const float Broad = Scale * Grown * (1.f + (FMath::Frac(Rw * 17.31f) * 2.f - 1.f) * Type.WidthVariation);
+				Out[Variant].Add(FTransform(Align * Tilt * Yaw, FVector(X, Y, Hc - Type.SinkM * 100.0 * Scale), FVector(Wide, Broad, Scale * Grown)));
 				if (OutCell.bWantSlopes)
 				{
 					OutCell.Slopes[Variant].Emplace(float((Gen.GetHeight(X + Step, Y) - Gen.GetHeight(X - Step, Y)) / (2.0 * Step)),

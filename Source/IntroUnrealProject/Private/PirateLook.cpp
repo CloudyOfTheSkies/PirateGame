@@ -134,7 +134,8 @@ FPirateLook FPirateLook::Random(FRandomStream& Rand)
 	L.Height = FMath::Clamp(0.5f + (Rand.FRand() + Rand.FRand() - 1.f) * 0.6f - (L.bFemale ? 0.12f : 0.f), 0.f, 1.f);
 	L.Weight = FMath::Clamp(0.5f + (Rand.FRand() + Rand.FRand() - 1.f) * 0.7f, 0.f, 1.f);
 	L.Muscle = FMath::Square(Rand.FRand());
-	L.Beard = L.bFemale ? 0.f : (Rand.FRand() < 0.25f ? Rand.FRandRange(0.f, 0.2f) : Rand.FRandRange(0.5f, 1.f));
+	// (a woman's is not shown: it is kept for if she is made a man)
+	L.Beard = Rand.FRand() < 0.25f ? Rand.FRandRange(0.f, 0.2f) : Rand.FRandRange(0.5f, 1.f);
 	L.Skin = Rand.RandRange(0, NumSkins() - 1);
 	L.Hair = Rand.RandRange(0, NumHairs() - 1);
 	L.Coat = Rand.RandRange(0, NumCoats() - 1);
@@ -180,7 +181,7 @@ UPirateLookComponent::FShown UPirateLookComponent::Wanted(const FPirateLook& L)
 	S.Scale = L.GetScale();
 	S.Weight = L.Weight;
 	S.Muscle = L.Muscle;
-	S.Beard = L.Beard;
+	S.Beard = L.bFemale ? 0.f : L.Beard; // (a woman has none, whatever the slider was left at: the menu hides it)
 	S.Skin = Divide(SkinTones[L.Skin].Colour, BakedSkin);
 	S.Hair = Divide(HairColours[L.Hair].Colour, MadeHair);
 	S.Grey = HairColours[L.Hair].Grey;

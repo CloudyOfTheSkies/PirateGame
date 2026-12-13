@@ -6,8 +6,10 @@
    stubble grows (the Unreal material shades it in by how long the beard is).
 2. Shape keys, exported as Unreal morph targets: Female, Heavy, Thin, Muscle and Shave (no beard or moustache).
    They leave the coat's cloth skirt alone, and everything in reach of it (Unreal can't morph the simulated cloth).
+3. The head's own shape (head_shape): a shorter chin, a jaw with corners, a chin and cheekbones (it was an egg).
+   --only head reshapes it (from the positions kept the first time, so it can rerun) and makes the shape keys again.
 
-blender --background --factory-startup --python stage5_looks.py [-- --only face|shapes]
+blender --background --factory-startup --python stage5_looks.py [-- --only face|head|shapes]
 """
 import math
 import os
@@ -944,11 +946,14 @@ def body_fields(P, W, morph):
         d += arms(None, None, None, lambda t: 0.22 * (gauss(t, 0.15, 0.2) + 0.8 * gauss(t, 0.55, 0.18)), lambda t: 0.14 * gauss(t, 0.25, 0.3))
         d += legs(lambda t: 0.10 + 0 * t, lambda t: 0.10 * gauss(t, 0.3, 0.3))
     elif morph == "Female":
+        # The bust (user, 2026-12-12: bigger): a gentle slope above, a rounder, fuller underside.
+        bz = 1.34
+        sz = np.where(z > bz, 0.075, 0.06)
         for sx in (1.0, -1.0):
-            g = np.exp(-(((P[:, 0] - sx * 0.085) / 0.065) ** 2 + ((z - 1.35) / 0.06) ** 2)) * front(P, 0.03, 0.12)
-            d[:, 1] -= wt * 0.042 * g
-            d[:, 2] += wt * 0.006 * g
-            d[:, 0] += wt * sx * 0.006 * g
+            g = np.exp(-(((P[:, 0] - sx * 0.09) / 0.068) ** 2 + ((z - bz) / sz) ** 2)) * front(P, 0.03, 0.12)
+            d[:, 1] -= wt * 0.085 * g
+            d[:, 2] += wt * 0.002 * g
+            d[:, 0] += wt * sx * 0.012 * g
         waist = gauss(z, 1.14, 0.06) * above_belt
         d += wt[:, None] * trunk(P, -0.10 * waist, -0.05 * waist)
         d[:, 1] += wt * 0.04 * belly
@@ -961,8 +966,10 @@ def body_fields(P, W, morph):
     return d * body[:, None]
 
 
-def strands(o):
-    """Each hair of a strands object: per vertex, which hair and where its root is (and the root's centre point)."""
+def strands(o, co=None, mid=None):
+    """Each hair of a strands object: per vertex, which hair and where its root is (and the root's centre point).
+    co, mid: other positions and centres to read the roots from (the head as it was before head_shape)."""
+    given = co is not None
     me = o.data
     n = len(me.vertices)
     parent = np.arange(n)
@@ -987,12 +994,13 @@ def strands(o):
     vy = np.zeros(n, np.float32)
     vy[lv] = uv.reshape(-1, 2)[:, 1]
     t = np.where(vy > -0.5, 1.0 - vy, -1.0 - vy)
-    co = np.empty(n * 3, np.float32)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3)
-    mid = np.empty(n * 3, np.float32)
-    me.attributes["centre"].data.foreach_get("vector", mid)
-    mid = mid.reshape(-1, 3)
+    if not given:
+        co = np.empty(n * 3, np.float32)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        mid = np.empty(n * 3, np.float32)
+        me.attributes["centre"].data.foreach_get("vector", mid)
+        mid = mid.reshape(-1, 3)
     _, inv = np.unique(hair, return_inverse=True)
     order = np.lexsort((t, inv))
     first = np.ones(n, bool)
@@ -1015,12 +1023,13 @@ def skin_surface():
     return BVHTree.FromPolygons(co, tri)
 
 
-def shaved(points, bvh, depth=0.003):
+def shaved(points, bvh, depth=0.003, old=None):
     """Each point onto the nearest skin, then a little under it. (Under means towards the middle of the neck or head:
-    some of the old neck's faces point inwards.)"""
+    some of the old neck's faces point inwards.) old: the points where they were before head_shape."""
     out = np.empty_like(points)
+    below = (points if old is None else old)[:, 2] < 1.592
     for i, p in enumerate(points):
-        if p[2] < 1.592:
+        if below[i]:
             # Below the chin the old neck and kerchief are no tight shell: tuck it deep into the neck instead.
             out[i] = (p[0] * 0.3, -0.005 + (p[1] + 0.005) * 0.3, p[2])
             continue
@@ -1064,6 +1073,106 @@ def set_keys(o, deltas, centre_deltas=None):
             a.data.foreach_set("vector", centre_deltas.get(name, np.zeros((len(me.vertices), 3))).astype(np.float32).ravel())
 
 
+# =====================================================================================================================
+# 3. The head's own shape (user, 2026-12-12: "fix the head shape the player looks like an egg")
+# =====================================================================================================================
+# The old head is a smooth egg: 9.5 cm from the mouth to the bottom of the chin (about 5 on a real face), no corners to
+# its jaw (the face narrows evenly from the cheeks to a small round chin), no chin and no cheekbones. head_shape moves
+# everything near it by position (skin, neck, kerchief, beard, hairs, eye patch...), so it all stays together. It works
+# from the head as stage 4 left it (kept in the "head_base" attribute the first time), so it can rerun; the shape keys
+# are made on the new head afterwards, with their fields read on the old positions they were tuned on.
+CHIN_LIFT = 0.40  # share of the way the face below the nose is drawn up towards it
+
+
+def head_shape(P):
+    x, y, z = P[:, 0], P[:, 1], P[:, 2]
+    ax = np.abs(x)
+    d = np.zeros_like(P)
+    # A shorter chin: the lower face drawn up towards the nose; all of it at the chin, less under it, none behind the
+    # jaw. The neck under the chin follows, less and less down to the kerchief.
+    zt, zc = 1.69, 1.585
+    fwd = ss(-0.03, -0.10, y)
+    reach = np.where(z >= zc, 1.0, ss(1.53, zc, z))
+    d[:, 2] += CHIN_LIFT * np.maximum(zt - np.maximum(z, zc), 0.0) * ss(zt + 0.01, zt - 0.02, z) * fwd * reach
+    # A jaw with corners: the bottom of the face wider at its sides (not at the chin's middle, nor behind the ears).
+    jaw = gauss(z, 1.605, 0.03) * ss(0.02, 0.05, ax) * ss(0.02, -0.03, y)
+    d[:, 0] += x * 0.17 * jaw
+    # A chin: a little forward, and squarer at the bottom.
+    chin = np.exp(-((x / 0.03) ** 2 + ((z - 1.600) / 0.02) ** 2)) * ss(-0.07, -0.10, y)
+    d[:, 1] -= 0.006 * chin
+    d[:, 0] += x * 0.25 * gauss(z, 1.592, 0.015) * ss(-0.05, -0.08, y) * ss(0.05, 0.02, ax)
+    # Cheekbones, and a little hollow under them.
+    bone = np.exp(-(((ax - 0.062) / 0.022) ** 2 + ((z - 1.705) / 0.013) ** 2)) * ss(-0.06, -0.085, y)
+    d[:, 0] += np.sign(x) * 0.004 * bone
+    d[:, 1] -= 0.004 * bone
+    hollow = np.exp(-(((ax - 0.062) / 0.022) ** 2 + ((z - 1.668) / 0.016) ** 2)) * ss(-0.06, -0.085, y)
+    d[:, 1] += 0.004 * hollow
+    return d
+
+
+def head_base(o, attr="head_base", current=None):
+    """Positions (or, attr "head_base_centre", hair centres) as they were before head_shape, or None if it never ran."""
+    me = o.data
+    a = me.attributes.get(attr)
+    if a is None:
+        return None
+    b = np.empty(len(me.vertices) * 3, np.float32)
+    a.data.foreach_get("vector", b)
+    b = b.reshape(-1, 3).astype(np.float64)
+    if current is not None:
+        unset = ~np.any(b != 0.0, axis=1)  # (a vertex added since: none should be)
+        b[unset] = current[unset]
+    return b
+
+
+def keep_base(o, attr, values):
+    me = o.data
+    if attr not in me.attributes:
+        a = me.attributes.new(attr, "FLOAT_VECTOR", "POINT")
+        a.data.foreach_set("vector", values.astype(np.float32).ravel())
+
+
+def shape_head():
+    for col in LODS:
+        for o in sorted(col.objects, key=lambda o: o.name):
+            if o.type != "MESH" or o.get("section") in (None, "CoatSkirt"):
+                continue
+            me = o.data
+            n = len(me.vertices)
+            co = np.empty(n * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3).astype(np.float64)
+            if co[:, 2].max() < 1.40:
+                continue
+            if me.shape_keys:
+                o.shape_key_clear()  # (the mesh keeps the basis; make_shapes makes them again)
+            P0 = head_base(o, current=co)
+            if P0 is None:
+                P0 = co
+                keep_base(o, "head_base", P0)
+            name = base_name(o)
+            if name in HAIR:
+                mid = np.empty(n * 3, np.float32)
+                me.attributes["centre"].data.foreach_get("vector", mid)
+                mid = mid.reshape(-1, 3).astype(np.float64)
+                M0 = head_base(o, "head_base_centre", current=mid)
+                if M0 is None:
+                    M0 = mid
+                    keep_base(o, "head_base_centre", M0)
+                root0 = strands(o, P0, M0)[2]
+                d = head_shape(root0)  # each hair moves whole, with its root
+                me.attributes["centre"].data.foreach_set("vector", (M0 + d).astype(np.float32).ravel())
+            else:
+                d = head_shape(P0)
+                if name.startswith(RIGID):
+                    d[:] = d.mean(0)
+            me.vertices.foreach_set("co", (P0 + d).astype(np.float32).ravel())
+            me.update()
+            moved = np.linalg.norm(d, axis=1)
+            if moved.max() > 0.0005:
+                log("HEAD %-22s %6d verts  moved %.1fcm at most" % (o.name, n, moved.max() * 100))
+
+
 def make_shapes():
     bvh = skin_surface()
     for lod, col in enumerate(LODS):
@@ -1075,16 +1184,18 @@ def make_shapes():
             n = len(me.vertices)
             if name in HAIR:
                 co, mid, root, t = strands(o)
+                P0, M0 = head_base(o, current=co), head_base(o, "head_base_centre", current=mid)
+                root0 = strands(o, P0, M0)[2] if P0 is not None and M0 is not None else root
                 deltas, cdeltas = {}, {}
                 for m in MORPHS:
                     if m == "Shave":
                         if name != "BeardStrands":
                             continue
-                        uniq, inv = np.unique(np.round(root, 6), axis=0, return_inverse=True)
-                        target = shaved(uniq, bvh)[inv.ravel()]
+                        uniq, first, inv = np.unique(np.round(root, 6), axis=0, return_index=True, return_inverse=True)
+                        target = shaved(uniq, bvh, old=root0[first])[inv.ravel()]
                         deltas[m], cdeltas[m] = target - co, target - mid
                         continue
-                    rigid = head_fields(root, m)
+                    rigid = head_fields(root0, m)
                     deltas[m], cdeltas[m] = rigid.copy(), rigid.copy()
                     if m == "Female" and name == "BrowStrands":
                         # Finer brows: shorter hairs.
@@ -1096,15 +1207,17 @@ def make_shapes():
             co = np.empty(n * 3, np.float32)
             me.vertices.foreach_get("co", co)
             P = co.reshape(-1, 3).astype(np.float64)
+            P0 = head_base(o, current=P)
+            P0 = P if P0 is None else P0  # (the fields were tuned on the head before head_shape)
             W = region_weights(o)
-            L = lock(P)[:, None]
+            L = lock(P0)[:, None]
             deltas = {}
             for m in MORPHS:
                 if m == "Shave":
                     if name == "Beard":
-                        deltas[m] = shaved(P, bvh) - P
+                        deltas[m] = shaved(P, bvh, old=P0) - P
                     continue
-                d = (head_fields(P, m) + body_fields(P, W, m)) * L
+                d = (head_fields(P0, m) + body_fields(P0, W, m)) * L
                 if name.startswith(RIGID):
                     d[:] = d.mean(0)  # props move without bending
                 if name.startswith("Brow_") and m == "Female":
@@ -1116,10 +1229,13 @@ def make_shapes():
             log("SHAPES %-22s %6d verts  " % (o.name, n) + "  ".join("%s %.1fcm" % (m, v * 100) for m, v in big.items()))
 
 
-if ONLY in ("", "shapes"):
+if ONLY in ("", "head"):
+    shape_head()
+
+if ONLY in ("", "head", "shapes"):
     make_shapes()
 
-if ONLY in ("", "face", "shapes"):
+if ONLY in ("", "face", "head", "shapes"):
     pc.set_active(bpy.data.objects["PirateRig"])
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(pc.ROOT, "Pirate.blend"), compress=True, relative_remap=True)
     log("saved Pirate.blend")

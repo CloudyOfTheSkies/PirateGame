@@ -5,6 +5,7 @@
 #include "ProcWorldGenerator.h"
 
 struct FProcFoliageType;
+class FProcForest;
 
 /** Mesh arrays in the layout UProceduralMeshComponent wants. */
 struct FProcMeshBuffers
@@ -68,6 +69,20 @@ struct FProcFoliageCell
 	TArray<TArray<FTransform>> Instances;
 	/** How the ground slopes under each of them: its rise along world X and Y. */
 	TArray<TArray<FVector2f>> Slopes;
+	/**
+	 * The calendar (set these first, with bSeasons): the day it is and the day the world began. Trees then have ages
+	 * (older ones die), grow a little year by year, drop cones, and seedlings come up from those.
+	 */
+	bool bSeasons = false;
+	double WorldDay = 0.0;
+	double StartDay = 0.0;
+	/** Which refresh of the seasonal plants it was built for (see AProceduralOceanWorld::RefreshSeasonalFoliage). */
+	int32 Epoch = 0;
+	/**
+	 * The woods' shared spots (set this first): the trees of every tree row stand on them, no two too close together
+	 * and more of them evergreens the higher the ground (see ProcForest.h). Without it each row scatters its own.
+	 */
+	TSharedPtr<const FProcForest, ESPMode::ThreadSafe> Forest;
 };
 
 namespace ProcWorldBuild
@@ -96,6 +111,7 @@ namespace ProcWorldBuild
 	void BuildCave(const FProcWorldGenerator& Gen, const FProcCaveSite& Site, FProcCaveBuildResult& Out);
 
 	/** Scatters one foliage type over one cell. */
+	/** For a child type (cones, seedlings, fallen fruit) Parent is the type of tree it is placed round. */
 	void BuildFoliageCell(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
-		float DensityScale, FProcFoliageCell& Out);
+		float DensityScale, FProcFoliageCell& Out, const FProcFoliageType* Parent = nullptr, int32 ParentIndex = INDEX_NONE, int32 ParentVariants = 0);
 }

@@ -656,7 +656,8 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 		int32 First = MAX_int32;
 		FParse::Value(*Params, TEXT("OnlyTrees="), OnlyTrees);
 		FParse::Value(*Params, TEXT("First="), First);
-		bOk &= OceanWorldAssets::BuildTreeModels(OnlyTrees, First);
+		// (-BareOnly: only the bare models of the trees that lose their leaves.)
+		bOk &= OceanWorldAssets::BuildTreeModels(OnlyTrees, First, FParse::Param(*Params, TEXT("BareOnly")));
 	}
 	else if (FParse::Param(*Params, TEXT("GrassTrees")))
 	{
@@ -664,11 +665,21 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 		FParse::Value(*Params, TEXT("OnlyTrees="), OnlyTrees);
 		bOk &= OceanWorldAssets::BuildGrassAndTrees(OnlyTrees);
 	}
+	else if (FParse::Param(*Params, TEXT("Seasons")))
+	{
+		FString OnlyTrees;
+		FParse::Value(*Params, TEXT("OnlyTrees="), OnlyTrees);
+		bOk &= OceanWorldAssets::BuildSeasons(OnlyTrees);
+	}
 	FString PiratePreviewDir;
 	const bool bPiratePreview = FParse::Value(*Params, TEXT("PiratePreview="), PiratePreviewDir);
 	if (FParse::Param(*Params, TEXT("PirateBlender")))
 	{
 		bOk &= OceanWorldAssets::ImportBlenderPirate();
+	}
+	if (FParse::Param(*Params, TEXT("FarTrees")))
+	{
+		bOk &= OceanWorldAssets::BuildFarTrees();
 	}
 	if (FParse::Param(*Params, TEXT("Pirate")) || bPiratePreview)
 	{

@@ -773,6 +773,12 @@ void UOceanWorldDebugOverlay::RefreshWeatherAndBiome(const FVector& Loc, bool bH
 	if (Sky)
 	{
 		T += FString::Printf(TEXT("Time %s, %s (a day lasts %.0f min)"), *Sky->GetClockText(), *Sky->GetPartOfDay(), Sky->DayLengthMinutes);
+		// The season: which, how far into it, the year, and how long the daylight is now.
+		const FOceanNature& N = Sky->GetNature();
+		T += FString::Printf(TEXT("\n%s, year %d: daylight %.1f h, leaves %d%%%s%s"), *Sky->GetSeasonText(), Sky->GetDate().Year,
+			Sky->GetDaylightHours(), FMath::RoundToInt32(N.LeafOut * 100.f),
+			N.Blossom > 0.2f ? TEXT(", fruit trees in blossom") : (N.FruitOnTree > 0.3f ? TEXT(", fruit on the trees") : TEXT("")),
+			N.Frost > 0.3f ? TEXT(", frost") : TEXT(""));
 	}
 	WeatherText->SetText(T.TrimEnd());
 	if (WeatherIcon.IsValid())

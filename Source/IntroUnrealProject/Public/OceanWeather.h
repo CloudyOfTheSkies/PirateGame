@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "OceanWaves.h"
+#include "OceanCalendar.h"
 #include "Async/Future.h"
 #include "OceanWeather.generated.h"
 
@@ -256,6 +257,8 @@ private:
 	};
 	TArray<FThunder> Thunders;
 	float Puddles = 0.f;
+	/** What the season is doing (from the sky's calendar): warmer or colder, and the plants' and the ground's look. */
+	FOceanNature Season;
 	double SandDriftCm = 0.0; // how far the blown sand has streamed downwind (wraps round)
 	float SandBlow = 0.f;
 	FVector2D CloudOffset2Km = FVector2D(37.0, 11.0);

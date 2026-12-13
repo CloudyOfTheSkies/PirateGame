@@ -58,6 +58,26 @@ enum class EProcGroundRule : uint8
 	Meadow,  // where the ground shows a grass texture: grass, and not the bare floor deep in the woods
 };
 
+/** How a kind of tree lives through the years and the seasons (see OceanCalendar). */
+UENUM(BlueprintType)
+enum class EProcTreeLife : uint8
+{
+	None,      // not a tree (or one that is left as it is)
+	Deciduous, // ages, grows and dies; loses its leaves in winter (the leaves are the material's business)
+	Conifer,   // evergreen; drops pinecones once it is old enough, and seedlings come up from them
+	Fruit,     // like a deciduous tree, and blossoms and bears fruit that falls under it
+};
+
+/** Something a tree puts on the ground round it, placed from that tree type's own trees (Parent names the type). */
+UENUM(BlueprintType)
+enum class EProcFoliageChild : uint8
+{
+	None,
+	Cones,       // pinecones lying under the conifers (more every year as they get older)
+	Saplings,    // young conifers come up from the cones, growing year by year (the parent's own meshes)
+	FallenFruit, // fruit lying under the fruit trees (the material shows it in its season)
+};
+
 /** One kind of plant, tree or rock that the world scatters over the terrain around the viewer. */
 USTRUCT(BlueprintType)
 struct INTROUNREALPROJECT_API FProcFoliageType
@@ -70,6 +90,23 @@ struct INTROUNREALPROJECT_API FProcFoliageType
 	/** Look-alike variants; each instance is one of them. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Foliage")
 	TArray<TObjectPtr<UStaticMesh>> Meshes;
+
+	/** Trees: how they age through the years (None for everything else). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seasons")
+	EProcTreeLife TreeLife = EProcTreeLife::None;
+
+	/** Placed round the trees of another type (named in Parent), not by the rules below. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seasons")
+	EProcFoliageChild Child = EProcFoliageChild::None;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seasons")
+	FString Parent;
+
+	/**
+	 * Trees that lose their leaves: each of Meshes again without its leaves (none where a variant keeps them, as the
+	 * cypresses among the poplars). Drawn in winter, and far off whenever the leaves are less than half out.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Seasons")
+	TArray<TObjectPtr<UStaticMesh>> BareMeshes;
 
 	/** Use only this many of the variants in any one streaming cell (stands of similar trees); 0 = all. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Foliage", meta = (ClampMin = "0"))
@@ -290,6 +327,17 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Vegetation", meta = (ClampMin = "0", ClampMax = "4"))
 	float FoliageDensityScale = 1.f;
 
+	/**
+	 * No two trees (of any kind) stand closer than this (m): every tree row places its trees on one shared set of spots
+	 * this far apart (see ProcForest.h).
+	 */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Vegetation", meta = (ClampMin = "1.5", ClampMax = "20"))
+	float MinTreeSpacingM = 3.5f;
+
+	/** Deep in the woods, this share of those spots has a tree (1 = every one). */
+	UPROPERTY(EditAnywhere, Category = "Ocean World|Vegetation", meta = (ClampMin = "0", ClampMax = "1"))
+	float ForestFill = 0.92f;
+
 	// --- Editor preview (flying around the level without playing) ---
 
 	/** In the editor (not playing), plants are shown only this share of their normal distance... */
@@ -367,6 +415,20 @@ public:
 	 */
 	void ShowMessage(const FString& Text, EOceanMessage Kind, float Seconds = 4.f, int32 Key = -1);
 
+	// --- New worlds, admin and commands ---
+
+	/**
+	 * Starts a new world from the new-game screen: SizeKm across (0 = endless), with commands allowed (Admin) or not,
+	 * starting in that season.
+	 */
+	void StartNewWorld(int32 Seed, float SizeKm, bool bAdmin, int32 StartSeason);
+	/** Runs a command typed in the "/" box (with or without its slash); what it says back goes in OutLines. */
+	void RunCommand(const FString& Line, TArray<FString>& OutLines);
+	/** Commands are on in this world and the player is one of its admins. */
+	bool IsAdmin() const;
+	bool IsAdminWorld() const { return bAdminWorld; }
+	const FString& GetPlayerName() const { return PlayerName; }
+
 	/** Where the player is and which way they look. */
 	bool GetPlayerPosition(FVector& OutLocation, FRotator& OutView) const;
 	const TArray<FOceanWaypoint>& GetWaypoints() const { return Waypoints; }
@@ -387,6 +449,14 @@ public:
 	const class UOceanSkyCycle* GetSkyCycle() const { return SkyCycle; }
 	/** Wind and weather. */
 	const class UOceanWeather* GetWeather() const { return Weather; }
+	/** The buried treasure: what has been dug up, and the gold. */
+	const class UOceanTreasureHunt* GetTreasureHunt() const { return TreasureHunt; }
+	/** The screenshot tour is flying the camera (the map stays hidden, but at the stops that show it). */
+	bool IsTourRunning() const { return bTourActive; }
+	bool HidesMapForTour() const { return bTourActive && !bTourMap; }
+	/** The map: the small one in the corner, or the big one (M). */
+	void ToggleMap();
+	bool IsBigMapShown() const;
 
 	/**
 	 * How far the land, plants, caves and wrecks are drawn (m, MinRenderDistanceM..MaxRenderDistanceM); the sea and the
@@ -411,6 +481,8 @@ public:
 	FVector GetSpawnLocation(float& OutYaw) const;
 
 	const FProcWorldGenerator* GetGenerator() const { return Generator.Get(); }
+	/** The same, to keep it alive while a background job (the map's drawing) reads it. */
+	TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> GetGeneratorShared() const { return Generator; }
 
 	virtual void OnConstruction(const FTransform& Transform) override;
 	virtual void BeginPlay() override;
@@ -446,6 +518,10 @@ protected:
 	/** The wind cloth feels (the pirate's coat): the weather's wind where the player is, with a quick flutter on top. */
 	UPROPERTY(VisibleAnywhere, Category = "Ocean World")
 	TObjectPtr<class UWindDirectionalSourceComponent> CoatWind;
+
+	/** Buried treasure on the islands near the equator: the X marks, digging (E), and what has been found. */
+	UPROPERTY(VisibleAnywhere, Category = "Ocean World")
+	TObjectPtr<class UOceanTreasureHunt> TreasureHunt;
 
 private:
 	// --- shared ---
@@ -554,17 +630,55 @@ private:
 	float CrownArmFull = 0.f;  // and as it is when there is nothing in the way
 	/** True for the trees, whose roots are laid along the slope of the ground (two custom floats per instance, see M_OW_Vegetation). */
 	bool HasRoots(const FProcFoliageType& Type) const;
+	/**
+	 * How far away a foliage type's plants still move (world position offset). Trees stop at 90 m for speed; leaves
+	 * coming or going are drawn in to their stalks by it, so trees near the player keep it further while they do (see
+	 * ApplyTreeLook).
+	 */
+	int32 FoliageMotionDistance(const FProcFoliageType& Type) const;
+	/**
+	 * How much of a tree type is out (leaves, and a fruit tree's blossom and fruit): 1 all of it, 0 bare. Trees near the
+	 * player show it leaf by leaf; further off they are drawn bare below a half (BareMeshes), whole above.
+	 */
+	float TreeLeafState(const FProcFoliageType& Type) const;
+	/** Gives one cell's component of a tree type the model (leafy or bare) and the motion its distance from View needs. */
+	void ApplyTreeLook(int32 TypeIndex, const FVector2D& CellCenter, const FVector& View, class UInstancedStaticMeshComponent* C) const;
+	/** Which band the leaves are in (all out / changing, more or less than half / bare): a change looks at every tree again. */
+	int32 LeafBand = -1;
 	/** Per cell, one component per variant that has instances there (owned through FoliageComponents). */
 	TMap<FFoliageCellKey, TArray<class UInstancedStaticMeshComponent*>> FoliageCells;
+	/** Cells built for an earlier season: they stay up until the new ones are ready (see RefreshSeasonalFoliage). */
+	TSet<FFoliageCellKey> StaleFoliageCells;
 	TMap<FFoliageCellKey, UE::Tasks::TTask<TSharedPtr<FProcFoliageCell>>> PendingFoliage;
 	/** Spare components per (type << 16 | variant). */
 	TMap<uint32, TArray<class UInstancedStaticMeshComponent*>> FoliagePool;
+	/** The woods' shared tree spots (see ProcForest.h), for this generator. */
+	TSharedPtr<class FProcForest, ESPMode::ThreadSafe> ForestSpots;
+	const FProcWorldGenerator* ForestSpotsFor = nullptr;
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UActorComponent>> FoliageComponents;
 
+	// --- far trees ---
+	/** Stand-ins for the woods past where the trees are drawn, out to the render distance (see ProcFarTrees.h). */
+	TSharedPtr<class FOceanFarTrees> FarTrees;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UActorComponent>> FarTreeComponents;
+
 	// --- ocean / player ---
 	void UpdateOcean(const FVector& CameraLocation);
+	/**
+	 * Keeps the sky's planet (the atmosphere, and the clouds on it) under the camera: it is a ball the size of the Earth,
+	 * and left round the origin, a player a few thousand km away would stand on its side, above the air, in a black sky.
+	 * The sky light (which lights the land with the sky as seen from where it stands) goes along with it.
+	 */
+	void KeepSkyOverhead(const FVector& View);
+	TWeakObjectPtr<class USkyAtmosphereComponent> SkyAtmosphere;
+	/** The sky light goes along too: it lights the land with the sky as seen from where it stands. */
+	TWeakObjectPtr<class USkyLightComponent> SkyLightFollows;
+	double SkyLightHeight = 0.0;
+	bool bSkyAtmosphereLooked = false;
+	FVector SkyAtmosphereAt = FVector(1e30);
 	/** Makes the round sea meshes (in place of the flat planes, which are too coarse to carry waves). */
 	void CreateSeaMeshes();
 	void SetupPlayer();
@@ -595,6 +709,13 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<class UOceanWorldHud> Hud;
+
+	/** The map in the top right corner, and big over most of the screen (M). */
+	UPROPERTY(Transient)
+	TObjectPtr<class UOceanWorldMap> WorldMap;
+	void EnsureMap();
+	/** Digging for treasure and the map's keys, each frame while playing. */
+	void UpdateTreasureAndMap(class APlayerController* PC);
 
 	TArray<FOceanWaypoint> Waypoints;
 	int32 NextWaypoint = 0;
@@ -641,6 +762,23 @@ private:
 	float FoliageDistanceScale() const;
 	/** Streaming cell size (cm) for a kind of plant. */
 	double FoliageCellCm(int32 TypeIndex) const;
+	/** The type a child type is placed from (or INDEX_NONE). */
+	int32 FoliageParent(int32 TypeIndex) const;
+	/** Builds the trees' cells (and their cones, seedlings and fallen fruit) again for a new date. */
+	void RefreshSeasonalFoliage();
+	/** Bumped by RefreshSeasonalFoliage: cells built for an earlier one are thrown away. */
+	int32 FoliageEpoch = 0;
+	/** The season (Year * 16 + season) the trees' cells were last built for. */
+	int32 SeasonalFoliageKey = -1;
+	/** The world day this world began on (its trees' ages count from it). */
+	double WorldStartDay = 0.0;
+	bool bAdminWorld = false;
+	TArray<FString> Admins;
+	FString PlayerName = TEXT("Captain");
+	/** The "/" box. */
+	TSharedPtr<class SOceanCommandBox> CommandBox;
+	void OpenCommandBox();
+	void CloseCommandBox();
 
 	// --- performance test: -OceanWorldEditorPerf (editor viewport) or -OceanWorldGamePerf (playing) ---
 	void UpdatePerfTest(float DeltaSeconds);
@@ -692,6 +830,7 @@ private:
 		FVector Location;
 		FRotator Rotation;
 		float Hour = -1.f; // the time of day for this shot (-1: leave it)
+		float Season = -1.f; // the season for this shot (0..12: early spring .. late winter, the fraction how far into it; -1: leave it)
 		int32 Weather = -1; // the weather for this shot (an EOceanWeather; -1: leave it)
 		bool bLog = false;  // with the captain's log (F12) up
 		float RenderM = -1.f; // the render distance for this shot (m; -1: 10 km)
@@ -710,6 +849,8 @@ private:
 	double TourFrameMs = 16.0;
 	bool bTourShotTaken = false;
 	bool bTourActive = false;
+	/** This stop of the tour shows the map. */
+	bool bTourMap = false;
 
 	UPROPERTY(Transient)
 	TObjectPtr<class ACameraActor> TourCamera;

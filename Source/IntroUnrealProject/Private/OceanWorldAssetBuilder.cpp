@@ -8,6 +8,7 @@
 #include "ProcWorldGenerator.h"
 #include "ProceduralOceanWorld.h"
 #include "ProcPirate.h"
+#include "ProcFarTrees.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Misc/PackageName.h"
@@ -597,6 +598,29 @@ float3 snow = float3(0.86, 0.89, 0.93) * lerp(0.92, 1.03, mv) * lerp(0.93, 1.03,
 }
 col = lerp(col, snow, snowC);
 
+// The seasons: the grass dies back to straw in late autumn and winter, fallen leaves lie in drifts under the trees from
+// mid autumn into winter, and frost whitens the open ground (the flatter, the more) in the depths of winter.
+float landOk = (1.0 - under) * (1.0 - snowC);
+[branch] if (GrassDead > 0.01)
+{
+	float grassy = saturate(grassW) * (1.0 - sandW) * (1.0 - rockW) * landOk;
+	float3 straw = dot(col, lum) * float3(1.85, 1.45, 0.72) + float3(0.025, 0.018, 0.006);
+	col = lerp(col, straw, grassy * GrassDead * lerp(0.55, 1.0, mv));
+}
+[branch] if (Litter > 0.01)
+{
+	float litterW = saturate(treeCover * 2.2 - 0.35) * landOk * (1.0 - rockW) * (1.0 - sandW * 0.85);
+	float drift = smoothstep(0.3, 0.7, mb * 0.6 + mv * 0.6 + Litter * 0.45 - 0.35);
+	float3 fallen = lerp(lerp(float3(0.17, 0.07, 0.025), float3(0.25, 0.14, 0.035), mv), float3(0.11, 0.07, 0.04), saturate(1.0 - Litter * 1.4) + (1.0 - mb) * 0.3);
+	col = lerp(col, fallen, litterW * drift * saturate(Litter * 1.5));
+}
+float frostW = 0.0;
+[branch] if (Frost > 0.01)
+{
+	frostW = Frost * landOk * saturate(n.z * 1.6 - 0.35) * lerp(0.65, 1.0, mv) * (1.0 - sandW * 0.6) * (1.0 - wet);
+	col = lerp(col, float3(0.70, 0.74, 0.79) * lerp(0.9, 1.05, mb), frostW * 0.8);
+}
+
 // Up close, rock and the soil under the lawn get the bumps of the cliff texture's normal map (triplanar, added to
 // the surface normal in each projection's plane).
 float3 nOut = n;
@@ -653,6 +677,7 @@ rough = lerp(rough, 0.32, quick);
 rough = lerp(rough, 0.78, rockW);
 rough = lerp(rough, 0.8, under);
 rough = lerp(rough, 0.5, snowC);
+rough = lerp(rough, 0.6, frostW * 0.6);
 // After rain the ground is darker and shines; flat ground stays wet longest, steep rock drains.
 float rainWet = saturate(RainWet) * (1.0 - snowC) * (1.0 - under) * lerp(0.55, 1.0, saturate(n.z * 1.4 - 0.2));
 col *= lerp(1.0, lerp(0.7, 0.8, sandW), rainWet);
@@ -665,7 +690,8 @@ rough = lerp(rough, 0.36, mudWet);
 // Puddles: in steady rain water gathers on flat ground in the hollows of the bare patches, the deepest first, and
 // lies dark and still, mirroring the sky, with rings where the drops land.
 float puddle = 0.0;
-float puddleOk = saturate(Puddles * 8.0) * smoothstep(0.975, 0.995, n.z) * (1.0 - sandW * 0.85) * (1.0 - rockW) * (1.0 - snowC)
+float pool = max(Puddles, Ice * 0.55);
+float puddleOk = saturate(pool * 8.0) * smoothstep(0.975, 0.995, n.z) * (1.0 - sandW * 0.85) * (1.0 - rockW) * (1.0 - snowC)
 	* (1.0 - under) * (1.0 - quick) * (1.0 - smoothstep(6000.0, 12000.0, dist));
 [branch] if (puddleOk > 0.001)
 {
@@ -686,7 +712,7 @@ float puddleOk = saturate(Puddles * 8.0) * smoothstep(0.975, 0.995, n.z) * (1.0 
 		hollow += lerp(lerp(hr.x, hr.y, hf.x), lerp(hr.z, hr.w, hf.x), hf.y) * (po == 0 ? 0.65 : 0.35);
 	}
 	// The deepest hollows fill first; round each puddle the ground is soaked dark.
-	float puddleLevel = lerp(0.95, 0.6, saturate(Puddles));
+	float puddleLevel = lerp(0.95, 0.6, saturate(pool));
 	puddle = smoothstep(puddleLevel, puddleLevel + 0.03, hollow) * puddleOk;
 	float damp = smoothstep(puddleLevel - 0.08, puddleLevel, hollow) * puddleOk * (1.0 - puddle);
 	col *= 1.0 - 0.35 * damp;
@@ -696,8 +722,11 @@ float puddleOk = saturate(Puddles * 8.0) * smoothstep(0.975, 0.995, n.z) * (1.0 
 {
 	col = lerp(col, col * 0.22 + float3(0.008, 0.01, 0.012), puddle);
 	rough = lerp(rough, 0.025, puddle);
+	// Frozen over: pale grey-blue ice, cloudy at its edges, no rings.
+	col = lerp(col, float3(0.42, 0.5, 0.56) * lerp(0.85, 1.1, mv), puddle * Ice * 0.85);
+	rough = lerp(rough, 0.12, puddle * Ice);
 	float2 rip = float2(0.0, 0.0);
-	[branch] if (Ripples > 0.01)
+	[branch] if (Ripples > 0.01 && Ice < 0.5)
 	{
 		// Rings spreading from the drops: one drop in each 40 cm square, again and again (in two overlapping grids).
 		[unroll] for (int pk = 0; pk < 2; pk++)
@@ -768,6 +797,10 @@ return col;
 		{ TEXT("Drift"), G.Weather(TEXT("SandDrift")) },
 		{ TEXT("WindD"), G.Weather(TEXT("WindDir")) },
 		{ TEXT("SandRel"), FromPoint(G, TEXT("WaveOrigin")) },
+		{ TEXT("GrassDead"), G.Weather(TEXT("GrassDead")) },
+		{ TEXT("Litter"), G.Weather(TEXT("Litter")) },
+		{ TEXT("Frost"), G.Weather(TEXT("Frost")) },
+		{ TEXT("Ice"), G.Weather(TEXT("Ice")) },
 	};
 	for (int32 i = 0; i < SandTex.Num(); ++i)
 	{
@@ -1038,6 +1071,22 @@ UMaterialParameterCollection* BuildWeatherCollection()
 	Scalar(TEXT("RainRipples"), 0.f);
 	Vector(TEXT("SandDrift"), FLinearColor(0.f, 0.f, 0.f, 0.f));
 	Scalar(TEXT("SandBlow"), 0.f);
+	// The seasons (see OceanCalendar.h): leaves out (0 bare .. 1 full), turned (0 green .. 1 autumn colours), litter on the
+	// ground, the early and late flowers, fruit trees' blossom, their fruit growing, on the tree and on the ground, pinecones
+	// on the ground, the grass dying back, frost, ice. (UOceanWeather writes them each frame; these are high summer's.)
+	Scalar(TEXT("LeafOut"), 1.f);
+	Scalar(TEXT("LeafTurn"), 0.f);
+	Scalar(TEXT("Litter"), 0.f);
+	Scalar(TEXT("FlowersEarly"), 0.f);
+	Scalar(TEXT("FlowersLate"), 1.f);
+	Scalar(TEXT("Blossom"), 0.f);
+	Scalar(TEXT("FruitGrow"), 0.5f);
+	Scalar(TEXT("FruitOnTree"), 1.f);
+	Scalar(TEXT("FruitOnGround"), 0.f);
+	Scalar(TEXT("Cones"), 0.5f);
+	Scalar(TEXT("GrassDead"), 0.f);
+	Scalar(TEXT("Frost"), 0.f);
+	Scalar(TEXT("Ice"), 0.f);
 	// The sea's waves (see OceanWaves.h): the point their phases are kept at, then for each wave its direction (xy),
 	// wave number and height (cm), and its phase there, how sharp its crests are and how far the mesh can carry it.
 	// ShoreOrigin: the middle of the distance-from-shore map (xy), its width (cm), and 1 once there is one.
@@ -1528,6 +1577,15 @@ UMaterial* BuildVegetationMaterial(UTexture2D* NeutralDetail, UTexture2D* FlatNo
 	DetailN->Coordinates.Connect(0, UV);
 	UMaterialExpression* Strength = G.Scalar(TEXT("DetailStrength"), 0.f);
 	UMaterialExpression* Random = G.Add<UMaterialExpressionPerInstanceRandom>();
+	// The seasons. SeasonKind: 0 none, 1 leaves that fall (a share of the plants, EvergreenShare, keep theirs), 2 grass,
+	// 3 flowers, 4 a fruit tree's leaves, blossom and fruit, 5 fruit on the ground, 6 pinecones, 7 evergreen leaves.
+	// Leaves, blossom and fruit carry their pivots in UV1/UV2 (see FProcModelSection::UV1).
+	auto* PivotUV = G.Add<UMaterialExpressionTextureCoordinate>();
+	PivotUV->CoordinateIndex = 1;
+	auto* PartUV = G.Add<UMaterialExpressionTextureCoordinate>();
+	PartUV->CoordinateIndex = 2;
+	UMaterialExpression* SeasonKind = G.Scalar(TEXT("SeasonKind"), 0.f);
+	UMaterialExpression* EvergreenShare = G.Scalar(TEXT("EvergreenShare"), 0.f);
 
 	UMaterialExpressionCustom* Surface = G.Custom(TEXT("Vertex colour albedo"), TEXT(R"(
 float r1 = R, r2 = frac(R * 7.31), r3 = frac(R * 13.17), r4 = frac(R * 29.71);
@@ -1541,6 +1599,41 @@ c = lerp(c, r2 > 0.5 ? warm : cool, abs(r2 - 0.5) * 2.0 * HueVar);
 c *= lerp(1.0, lerp(0.8, 1.2, r3), HueVar);
 float autumn = step(1.0 - Autumn, r4);
 c = lerp(c, dot(c, float3(0.3, 0.59, 0.11)) * float3(2.3, 1.15, 0.3), autumn * (0.55 + 0.35 * r3));
+// The seasons (see the shape below for which parts show when).
+float kind = round(Kind);
+float tag = floor(Part.y + 0.001);
+float pr = frac(Part.y);
+float lumC = dot(c, float3(0.3, 0.59, 0.11));
+bool keeps = frac(R * 61.7) < Evergreen;
+if ((kind == 1.0 || kind == 4.0) && !keeps && tag > 0.5 && tag < 1.5)
+{
+	// New leaves come out a fresh yellow-green; in autumn each turns, at its own time, red, orange, yellow or brown.
+	c = lerp(c, lumC * float3(1.5, 1.9, 0.45), saturate(1.0 - LeafOut) * (1.0 - saturate(LeafTurn * 4.0)) * 0.6);
+	float turn = saturate((LeafTurn - pr * 0.55 - frac(R * 5.3) * 0.3) * 5.0);
+	float pick = frac(pr * 13.7 + r1 * 3.1);
+	float3 fall = pick < 0.3 ? float3(1.0, 0.13, 0.05) : (pick < 0.55 ? float3(1.0, 0.45, 0.06) : (pick < 0.8 ? float3(1.0, 0.78, 0.1) : float3(0.62, 0.36, 0.16)));
+	c = lerp(c, fall * (lumC * 2.6 + 0.01), turn);
+}
+if (kind == 4.0 && tag > 2.5)
+{
+	// Fruit start small and green and ripen to their own colour late in the summer.
+	c = lerp(float3(0.10, 0.2, 0.025) * lerp(0.8, 1.2, pr), c, smoothstep(0.55, 1.0, FruitGrow));
+}
+if (kind == 5.0)
+{
+	c = lerp(c, c * float3(0.55, 0.42, 0.3), saturate(1.0 - FruitOnGround) * 0.7); // (going brown as it rots)
+}
+if (kind == 2.0)
+{
+	// Grass dying back to straw from late autumn, and white with frost in midwinter.
+	float3 straw = lumC * float3(2.0, 1.55, 0.7) + float3(0.02, 0.015, 0.005);
+	c = lerp(c, straw, GrassDead * lerp(0.6, 1.0, r2));
+}
+if (kind > 0.5)
+{
+	float frost = Frost * (kind == 2.0 ? lerp(0.7, 0.95, r3) : 0.5 * saturate(NWS.z * 1.4 + 0.2));
+	c = lerp(c, float3(0.72, 0.76, 0.8), frost);
+}
 // Under the sea, sunlight loses its red, then its green, on the way down.
 c *= exp(-max(-WP.z, 0.0) / 100.0 * float3(0.06, 0.022, 0.014));
 Subsurface = c * SSS;
@@ -1555,6 +1648,16 @@ return c;
 		{ TEXT("SSS"), G.Scalar(TEXT("Subsurface"), 0.5f) },
 		{ TEXT("HueVar"), G.Scalar(TEXT("HueVariation"), 0.f) },
 		{ TEXT("Autumn"), G.Scalar(TEXT("Autumn"), 0.f) },
+		{ TEXT("Kind"), SeasonKind },
+		{ TEXT("Evergreen"), EvergreenShare },
+		{ TEXT("Part"), PartUV },
+		{ TEXT("NWS"), G.Add<UMaterialExpressionVertexNormalWS>() },
+		{ TEXT("LeafOut"), G.Weather(TEXT("LeafOut")) },
+		{ TEXT("LeafTurn"), G.Weather(TEXT("LeafTurn")) },
+		{ TEXT("FruitGrow"), G.Weather(TEXT("FruitGrow")) },
+		{ TEXT("FruitOnGround"), G.Weather(TEXT("FruitOnGround")) },
+		{ TEXT("GrassDead"), G.Weather(TEXT("GrassDead")) },
+		{ TEXT("Frost"), G.Weather(TEXT("Frost")) },
 	}, { { TEXT("Subsurface"), CMOT_Float3 } });
 
 	// (Tree leaves are drawn from both sides, and light the same from either: turning the normal over here undoes the
@@ -1582,6 +1685,60 @@ return normalize(lerp(float3(0.0, 0.0, 1.0), N, DetailStrength)) * Sided;
 	LocalWS->TransformSourceType = TRANSFORMSOURCE_Instance;
 	LocalWS->TransformType = TRANSFORM_World;
 	LocalWS->Input.Connect(0, LocalPos);
+	// The seasons' shape: leaves, blossom and fruit shrink to their stalks when they are not out (and the material is
+	// opaque, so that is how they go), and flowers, fruit and pinecones on the ground sink into it out of season.
+	UMaterialExpressionCustom* SeasonShape = G.Custom(TEXT("Seasons: what is out"), TEXT(R"(
+float kind = round(Kind);
+float tag = floor(Part.y + 0.001);
+float pr = frac(Part.y);
+float3 pivot = float3(Pivot.x, Pivot.y, Part.x);
+float3 off = float3(0.0, 0.0, 0.0);
+Sink = 0.0;
+bool keeps = frac(R * 61.7) < Evergreen;
+if ((kind == 1.0 || kind == 4.0) && !keeps && tag > 0.5)
+{
+	float own = frac(R * 5.3); // (each tree a little ahead or behind the others)
+	float g = 1.0;
+	if (tag < 1.5) g = saturate((LeafOut - pr * 0.45 - own * 0.15) / 0.4);
+	else if (tag < 2.5) g = saturate((Blossom - pr * 0.5) / 0.5);
+	else g = saturate((FruitOnTree - pr * 0.6) / 0.4) * lerp(0.2, 1.0, saturate(FruitGrow));
+	off = (pivot - LP) * (1.0 - g);
+}
+else if (kind == 3.0)
+{
+	float a = frac(R * 7.77) < 0.4 ? FlowersEarly : FlowersLate;
+	Sink = 1.0 - saturate((a - frac(R * 3.3) * 0.6) / 0.4);
+}
+else if (kind == 5.0)
+{
+	Sink = 1.0 - saturate((FruitOnGround - frac(R * 3.3) * 0.7) / 0.3);
+}
+else if (kind == 6.0)
+{
+	Sink = 1.0 - saturate((Cones - frac(R * 3.3) * 0.7) / 0.3);
+}
+return off;
+)"), CMOT_Float3, {
+		{ TEXT("Kind"), SeasonKind },
+		{ TEXT("Evergreen"), EvergreenShare },
+		{ TEXT("Pivot"), PivotUV },
+		{ TEXT("Part"), PartUV },
+		{ TEXT("LP"), LocalPos },
+		{ TEXT("R"), Random },
+		{ TEXT("LeafOut"), G.Weather(TEXT("LeafOut")) },
+		{ TEXT("Blossom"), G.Weather(TEXT("Blossom")) },
+		{ TEXT("FruitGrow"), G.Weather(TEXT("FruitGrow")) },
+		{ TEXT("FruitOnTree"), G.Weather(TEXT("FruitOnTree")) },
+		{ TEXT("FruitOnGround"), G.Weather(TEXT("FruitOnGround")) },
+		{ TEXT("FlowersEarly"), G.Weather(TEXT("FlowersEarly")) },
+		{ TEXT("FlowersLate"), G.Weather(TEXT("FlowersLate")) },
+		{ TEXT("Cones"), G.Weather(TEXT("Cones")) },
+	}, { { TEXT("Sink"), CMOT_Float1 } });
+	auto* SeasonWS = G.Add<UMaterialExpressionTransform>();
+	SeasonWS->TransformSourceType = TRANSFORMSOURCE_Instance;
+	SeasonWS->TransformType = TRANSFORM_World;
+	SeasonWS->Input.Connect(0, SeasonShape);
+
 	auto* SlopeX = G.Add<UMaterialExpressionPerInstanceCustomData>();
 	SlopeX->DataIndex = 0;
 	auto* SlopeY = G.Add<UMaterialExpressionPerInstanceCustomData>();
@@ -1630,6 +1787,9 @@ if (Warp > 0.0)
 // (the bark near the ground only: A, the sway, is nothing there).
 float foot = saturate(1.0 - A * 8.0) * (1.0 - smoothstep(80.0, 260.0, LW.z));
 offset.z += clamp(LW.x * SlopeX + LW.y * SlopeY, -220.0, 220.0) * foot;
+// The seasons: leaves drawn in to their stalks, and things on the ground sunk into it, out of season.
+offset += Season;
+shrink = max(shrink, saturate(Sink));
 return offset * (1.0 - shrink) - LZ * shrink;
 )"), CMOT_Float3, {
 		{ TEXT("P"), G.FracWorld(5000.0, WPT_ExcludeAllShaderOffsets) },
@@ -1655,6 +1815,8 @@ return offset * (1.0 - shrink) - LZ * shrink;
 		{ TEXT("WindAmp"), G.Weather(TEXT("WindAmp")) },
 		{ TEXT("Phase"), G.Weather(TEXT("WindPhase")) },
 		{ TEXT("Gust"), G.Weather(TEXT("Gust")) },
+		{ TEXT("Season"), SeasonWS },
+		{ TEXT("Sink"), SeasonShape, 1 },
 	});
 	G.Data()->BaseColor.Connect(0, Surface);
 	G.Data()->SubsurfaceColor.Connect(1, Surface);
@@ -1851,7 +2013,9 @@ UStaticMesh* MakeMesh(const FString& Name, const FProcModel& Model, const TArray
 	TVertexInstanceAttributesRef<FVector2f> UVs = Attr.GetVertexInstanceUVs();
 	TVertexInstanceAttributesRef<FVector4f> Colors = Attr.GetVertexInstanceColors();
 	TPolygonGroupAttributesRef<FName> SlotNames = Attr.GetPolygonGroupMaterialSlotNames();
-	UVs.SetNumChannels(1);
+	// (Leaves, blossom and fruit carry their pivots for the seasons in two more channels: see FProcModelSection::UV1.)
+	const bool bSeasonUVs = Model.Sections.ContainsByPredicate([](const FProcModelSection& S) { return S.UV1.Num() > 0; });
+	UVs.SetNumChannels(bSeasonUVs ? 3 : 1);
 
 	TArray<FStaticMaterial> StaticMaterials;
 	for (int32 s = 0; s < Model.Sections.Num(); ++s)
@@ -1874,6 +2038,11 @@ UStaticMesh* MakeMesh(const FString& Name, const FProcModel& Model, const TArray
 			const FVertexInstanceID I = MD.CreateVertexInstance(V);
 			Normals[I] = Sec.Normals[v];
 			UVs.Set(I, 0, Sec.UVs[v]);
+			if (bSeasonUVs)
+			{
+				UVs.Set(I, 1, Sec.UV1.IsValidIndex(v) ? Sec.UV1[v] : FVector2f::ZeroVector);
+				UVs.Set(I, 2, Sec.UV2.IsValidIndex(v) ? Sec.UV2[v] : FVector2f::ZeroVector);
+			}
 			// The builders store sRGB colours; the mesh builder re-encodes this linear value to the same bytes.
 			Colors[I] = FVector4f(FLinearColor::FromSRGBColor(Sec.Colors[v]));
 			Instances[v] = I;
@@ -1953,13 +2122,14 @@ UStaticMesh* MakeMesh(const FString& Name, const FProcModel& Model, const TArray
 void BuildTreeMaterials(UMaterial* Veg)
 {
 	using ProcTextures::EVeins;
-	auto Leaf = [Veg](const TCHAR* Name, EVeins Type, float Autumn, float Detail)
+	auto Leaf = [Veg](const TCHAR* Name, EVeins Type, float Autumn, float Detail, float Kind = 0.f, float EvergreenShare = 0.f)
 	{
 		const FString Veins = FString(TEXT("T_OW_Leaf_")) + ProcTextures::VeinsName(Type);
 		auto Tex = [](const FString& TexName) { return LoadAsset<UTexture2D>(*(FString(TextureDir) / TexName + TEXT(".") + TexName)); };
 		UMaterialInstanceConstant* MI = MakeInstance(Name, Veg,
 			{ { TEXT("Subsurface"), 0.75f }, { TEXT("Roughness"), 0.7f }, { TEXT("Specular"), 0.15f }, { TEXT("WindStrength"), 25.f }, { TEXT("Flutter"), 0.12f },
-			  { TEXT("DetailStrength"), Detail }, { TEXT("HueVariation"), 0.8f }, { TEXT("Autumn"), Autumn }, { TEXT("Bend"), 45.f }, { TEXT("Warp"), 1.f } },
+			  { TEXT("DetailStrength"), Detail }, { TEXT("HueVariation"), 0.8f }, { TEXT("Autumn"), Autumn }, { TEXT("Bend"), 45.f }, { TEXT("Warp"), 1.f },
+			  { TEXT("SeasonKind"), Kind }, { TEXT("EvergreenShare"), EvergreenShare } },
 			{},
 			{ { TEXT("DetailTex"), Tex(Veins) }, { TEXT("DetailNormal"), Tex(Veins + TEXT("_N")) } });
 		MI->PreEditChange(nullptr);
@@ -1968,11 +2138,15 @@ void BuildTreeMaterials(UMaterial* Veg)
 		MI->PostEditChange();
 		SaveAsset(MI);
 	};
-	Leaf(TEXT("MI_OW_TreeLeaves"), EVeins::Pinnate, 0.07f, 0.6f);
-	Leaf(TEXT("MI_OW_TreeLeaves_Palmate"), EVeins::Palmate, 0.1f, 0.6f);
-	Leaf(TEXT("MI_OW_TreeLeaves_Narrow"), EVeins::Narrow, 0.04f, 0.5f);
-	Leaf(TEXT("MI_OW_TreeLeaves_Scale"), EVeins::Narrow, 0.f, 0.5f);
-	Leaf(TEXT("MI_OW_TreeNeedles"), EVeins::Needle, 0.f, 0.25f);
+	// (The trees that lose their leaves turn with the seasons now, not at random.)
+	Leaf(TEXT("MI_OW_TreeLeaves"), EVeins::Pinnate, 0.f, 0.6f, 1.f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Palmate"), EVeins::Palmate, 0.f, 0.6f, 1.f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Willow"), EVeins::Narrow, 0.f, 0.5f, 1.f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Fruit"), EVeins::Pinnate, 0.f, 0.6f, 4.f);
+	Leaf(TEXT("MI_OW_BushLeaves"), EVeins::Pinnate, 0.f, 0.6f, 1.f, 0.35f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Narrow"), EVeins::Narrow, 0.04f, 0.5f, 7.f);
+	Leaf(TEXT("MI_OW_TreeLeaves_Scale"), EVeins::Narrow, 0.f, 0.5f, 7.f);
+	Leaf(TEXT("MI_OW_TreeNeedles"), EVeins::Needle, 0.f, 0.25f, 7.f);
 	for (const TCHAR* Name : { TEXT("MI_OW_Bark"), TEXT("MI_OW_Bark_Birch"), TEXT("MI_OW_Bark_Smooth"), TEXT("MI_OW_Bark_Plated"), TEXT("MI_OW_Bark_Scaly"),
 		TEXT("MI_OW_Bark_Fibrous"), TEXT("MI_OW_Bark_Dead"), TEXT("MI_OW_Bark_Palm"), TEXT("MI_OW_Fronds") })
 	{
@@ -1992,6 +2166,12 @@ void BuildTreeMaterials(UMaterial* Veg)
 	}
 }
 
+/** A generated mesh of that name, if there is one. */
+UStaticMesh* FindMesh(const FString& Name)
+{
+	return LoadObject<UStaticMesh>(nullptr, *(FString(MeshDir) / Name + TEXT(".") + Name), nullptr, LOAD_NoWarn | LOAD_Quiet);
+}
+
 /** The generated material (instance) of that name. */
 UMaterialInterface* NamedMaterial(const TCHAR* Name)
 {
@@ -2002,7 +2182,7 @@ UMaterialInterface* NamedMaterial(const TCHAR* Name)
  * All the tree models (their bark and leaf materials must exist already), or only the kinds named in Only, as Oak+Birch
  * (and only the first so many of each). With bForget nothing is kept in memory, or returned.
  */
-TMap<EProcTreeSpecies, TArray<UStaticMesh*>> BuildTrees(const FString& Only = FString(), int32 First = MAX_int32, bool bForget = false)
+TMap<EProcTreeSpecies, TArray<UStaticMesh*>> BuildTrees(const FString& Only = FString(), int32 First = MAX_int32, bool bForget = false, bool bBareOnly = false)
 {
 	FMeshOptions TreeOpt;
 	TreeOpt.bPreserveArea = true;
@@ -2015,7 +2195,8 @@ TMap<EProcTreeSpecies, TArray<UStaticMesh*>> BuildTrees(const FString& Only = FS
 		{ EProcTreeSpecies::Cypress, TEXT("Cypress"), 3 }, { EProcTreeSpecies::Acacia, TEXT("Acacia"), 5 }, { EProcTreeSpecies::Pine, TEXT("Pine"), 8 },
 		{ EProcTreeSpecies::Spruce, TEXT("Spruce"), 8 }, { EProcTreeSpecies::Fir, TEXT("Fir"), 8 }, { EProcTreeSpecies::Cedar, TEXT("Cedar"), 4 },
 		{ EProcTreeSpecies::SnowySpruce, TEXT("SnowySpruce"), 5 }, { EProcTreeSpecies::CoconutPalm, TEXT("CoconutPalm"), 8 },
-		{ EProcTreeSpecies::DatePalm, TEXT("DatePalm"), 4 }, { EProcTreeSpecies::DeadTree, TEXT("DeadTree"), 5 }, { EProcTreeSpecies::Sapling, TEXT("Sapling"), 4 } };
+		{ EProcTreeSpecies::DatePalm, TEXT("DatePalm"), 4 }, { EProcTreeSpecies::DeadTree, TEXT("DeadTree"), 5 }, { EProcTreeSpecies::Sapling, TEXT("Sapling"), 4 },
+		{ EProcTreeSpecies::Apple, TEXT("Apple"), 4 }, { EProcTreeSpecies::Cherry, TEXT("Cherry"), 4 } };
 	TArray<FString> Kinds;
 	Only.ParseIntoArray(Kinds, TEXT("+"));
 	TMap<EProcTreeSpecies, TArray<UStaticMesh*>> Trees;
@@ -2031,7 +2212,9 @@ TMap<EProcTreeSpecies, TArray<UStaticMesh*>> BuildTrees(const FString& Only = FS
 		case EProcTreeSpecies::Birch: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Birch")); break;
 		case EProcTreeSpecies::Beech: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Smooth")); break;
 		case EProcTreeSpecies::Maple: LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Palmate")); break;
-		case EProcTreeSpecies::Willow: LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Narrow")); break;
+		case EProcTreeSpecies::Willow: LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Willow")); break;
+		case EProcTreeSpecies::Apple: LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Fruit")); break;
+		case EProcTreeSpecies::Cherry: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Smooth")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Fruit")); break;
 		case EProcTreeSpecies::Acacia: LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Narrow")); break;
 		case EProcTreeSpecies::Poplar: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Fibrous")); break;
 		case EProcTreeSpecies::Cypress: BarkMat = NamedMaterial(TEXT("MI_OW_Bark_Fibrous")); LeafMat = NamedMaterial(TEXT("MI_OW_TreeLeaves_Scale")); break;
@@ -2059,7 +2242,34 @@ TMap<EProcTreeSpecies, TArray<UStaticMesh*>> BuildTrees(const FString& Only = FS
 				}
 				continue;
 			}
-			UStaticMesh* Mesh = MakeMesh(Name, ProcPlants::Tree(Sp.Species, Seed), { BarkMat, LeafMat }, TreeOpt);
+			FProcModel Model = ProcPlants::Tree(Sp.Species, Seed);
+			UStaticMesh* Mesh = bBareOnly ? nullptr : MakeMesh(Name, Model, { BarkMat, LeafMat }, TreeOpt);
+			// The trees that lose their leaves, again without them: drawn in winter, and far off while they are thin.
+			switch (Sp.Species)
+			{
+			case EProcTreeSpecies::Oak: case EProcTreeSpecies::Maple: case EProcTreeSpecies::Birch: case EProcTreeSpecies::Beech:
+			case EProcTreeSpecies::Willow: case EProcTreeSpecies::Poplar: case EProcTreeSpecies::Sapling: case EProcTreeSpecies::Apple:
+			case EProcTreeSpecies::Cherry:
+			{
+				Model.Sections.SetNum(1);
+				UStaticMesh* Bare = MakeMesh(Name + TEXT("_Bare"), Model, { BarkMat }, TreeOpt);
+				if (bForget)
+				{
+					Bare->ClearFlags(RF_Standalone);
+				}
+				break;
+			}
+			default:
+				break;
+			}
+			if (!Mesh)
+			{
+				if (bForget)
+				{
+					CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+				}
+				continue;
+			}
 			++TreeCount;
 			if (bForget)
 			{
@@ -2085,7 +2295,7 @@ TArray<UStaticMesh*> BuildBushes()
 	TArray<UStaticMesh*> Bushes;
 	for (int32 i = 0; i < 6; ++i)
 	{
-		Bushes.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Bush_%d"), i), ProcPlants::Bush(501 + i * 5), { NamedMaterial(TEXT("MI_OW_TreeLeaves")) }, Opt));
+		Bushes.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Bush_%d"), i), ProcPlants::Bush(501 + i * 5), { NamedMaterial(TEXT("MI_OW_Bark")), NamedMaterial(TEXT("MI_OW_BushLeaves")) }, Opt));
 	}
 	return Bushes;
 }
@@ -2223,6 +2433,38 @@ FFoliageSpec TreeSpec()
 	return T;
 }
 
+/**
+ * Which rows' trees grow old with the years (they grow and, in the end, die: see OceanCalendar::TreeLife), and how their
+ * leaves go with the seasons. Dead trees stay as they are.
+ */
+void SetTreeLife(TArray<FProcFoliageType>& Foliage)
+{
+	for (FProcFoliageType& T : Foliage)
+	{
+		if (T.Name == TEXT("Broadleaf trees") || T.Name == TEXT("Willows") || T.Name == TEXT("Poplars and cypresses"))
+		{
+			T.TreeLife = EProcTreeLife::Deciduous;
+		}
+		else if (T.Name == TEXT("Fruit trees"))
+		{
+			T.TreeLife = EProcTreeLife::Fruit;
+		}
+		else if (T.Name != TEXT("Dead trees") && T.Child == EProcFoliageChild::None)
+		{
+			T.TreeLife = EProcTreeLife::Conifer; // (the evergreens: conifers, cedars, acacias, palms)
+		}
+		// The bare models of the trees that lose their leaves (none for a variant that keeps them).
+		T.BareMeshes.Reset();
+		if (T.TreeLife == EProcTreeLife::Deciduous || T.TreeLife == EProcTreeLife::Fruit)
+		{
+			for (const TObjectPtr<UStaticMesh>& M : T.Meshes)
+			{
+				T.BareMeshes.Add(M ? FindMesh(M->GetName() + TEXT("_Bare")) : nullptr);
+			}
+		}
+	}
+}
+
 /** The trees, first in the foliage table. (Biomes: Ocean, Beach, Forest, Grassland, Desert, Mountain, DesertIsland, Hills.) */
 TArray<FProcFoliageType> TreeFoliage(const TMap<EProcTreeSpecies, TArray<UStaticMesh*>>& Trees)
 {
@@ -2250,6 +2492,11 @@ TArray<FProcFoliageType> TreeFoliage(const TMap<EProcTreeSpecies, TArray<UStatic
 	S.Density = 0.06f; S.MaxH = 500.f; S.PatchM = 80.f; S.PatchCover = 0.35f;
 	S.Biomes = Biomes(0, 0, 0, 0.3f, 0, 0, 0, 1.f);
 	AddFoliage(Foliage, TEXT("Poplars and cypresses"), TreesOf({ EProcTreeSpecies::Poplar, EProcTreeSpecies::Cypress }), S);
+	// Wild apples and cherries in small groves in the meadows and hills (apples first, then cherries: see the fallen fruit).
+	S = TreeSpec();
+	S.Density = 0.05f; S.MinH = 2.f; S.MaxH = 450.f; S.Slope = 24.f; S.PatchM = 90.f; S.PatchCover = 0.3f; S.ScaleMin = 0.85f; S.ScaleMax = 1.15f;
+	S.Biomes = Biomes(0, 0, 0.12f, 1.f, 0, 0, 0, 0.8f);
+	AddFoliage(Foliage, TEXT("Fruit trees"), TreesOf({ EProcTreeSpecies::Apple, EProcTreeSpecies::Cherry }), S);
 	S = TreeSpec();
 	S.Density = 0.03f; S.MaxH = 600.f; S.DryMin = 0.45f;
 	S.Biomes = Biomes(0, 0, 0, 1.f, 0.15f, 0, 0, 0.3f);
@@ -2270,6 +2517,7 @@ TArray<FProcFoliageType> TreeFoliage(const TMap<EProcTreeSpecies, TArray<UStatic
 	S.Density = 0.03f; S.MaxH = 400.f; S.PatchM = 120.f; S.PatchCover = 0.15f; S.Ground = EProcGroundRule::Any;
 	S.Biomes = Biomes(0, 0.1f, 0, 0, 1.f, 0, 0, 0);
 	AddFoliage(Foliage, TEXT("Date palms"), TreesOf({ EProcTreeSpecies::DatePalm }), S);
+	SetTreeLife(Foliage);
 	return Foliage;
 }
 
@@ -2286,7 +2534,109 @@ TArray<FProcFoliageType> EvergreenFoliage(const TMap<EProcTreeSpecies, TArray<US
 	S.Density = 0.02f; S.MinH = 4.f; S.MaxH = 700.f;
 	S.Biomes = Biomes(0, 0, 0.6f, 0.6f, 0, 0.2f, 0, 1.f);
 	AddFoliage(Foliage, TEXT("Cedars"), TreesOfKinds(Trees, { EProcTreeSpecies::Cedar }), S);
+	SetTreeLife(Foliage);
 	return Foliage;
+}
+
+
+/**
+ * What lies round the trees (see BuildChildCell in ProcWorldBuilders.cpp): the conifers' pinecones and the seedlings that
+ * come up from them, and the fruit trees' fallen fruit. Each follows its parent row's trees, cell by cell.
+ */
+TArray<FProcFoliageType> SeasonalFoliage(const TMap<EProcTreeSpecies, TArray<UStaticMesh*>>& Trees)
+{
+	TArray<FProcFoliageType> Foliage;
+	auto Load = [](const TCHAR* Base, int32 Count)
+	{
+		TArray<UStaticMesh*> Out;
+		for (int32 i = 0; i < Count; ++i)
+		{
+			if (UStaticMesh* M = FindMesh(FString::Printf(TEXT("%s_%d"), Base, i)))
+			{
+				Out.Add(M);
+			}
+		}
+		return Out;
+	};
+	const TArray<UStaticMesh*> Cones = Load(TEXT("SM_OW_Pinecone"), 3);
+	const TArray<UStaticMesh*> Fruit = Load(TEXT("SM_OW_FallenFruit"), 4);
+	const TArray<UStaticMesh*> Conifers = TreesOfKinds(Trees, { EProcTreeSpecies::Pine, EProcTreeSpecies::Spruce, EProcTreeSpecies::Fir });
+	auto Child = [&Foliage](const TCHAR* Name, const TCHAR* Parent, EProcFoliageChild Kind, const TArray<UStaticMesh*>& Meshes, float ViewM, bool bShadow)
+	{
+		FFoliageSpec S;
+		S.ViewM = ViewM; S.CellM = 300.f; S.bShadow = bShadow; S.Tilt = 0.f; S.Sink = 0.f; S.Slope = 90.f;
+		const int32 Before = Foliage.Num();
+		AddFoliage(Foliage, Name, Meshes, S);
+		if (Foliage.Num() > Before)
+		{
+			Foliage.Last().Child = Kind;
+			Foliage.Last().Parent = Parent;
+		}
+	};
+	Child(TEXT("Pinecones"), TEXT("Conifers"), EProcFoliageChild::Cones, Cones, 70.f, false);
+	Child(TEXT("Lowland pinecones"), TEXT("Lowland evergreens"), EProcFoliageChild::Cones, Cones, 70.f, false);
+	Child(TEXT("Conifer seedlings"), TEXT("Conifers"), EProcFoliageChild::Saplings, Conifers, 350.f, true);
+	Child(TEXT("Lowland seedlings"), TEXT("Lowland evergreens"), EProcFoliageChild::Saplings, Conifers, 350.f, true);
+	Child(TEXT("Fallen fruit"), TEXT("Fruit trees"), EProcFoliageChild::FallenFruit, Fruit, 70.f, false);
+	return Foliage;
+}
+
+/** The materials only the seasons need: flowers that come and go, pinecones and fallen fruit on the ground. */
+void MakeSeasonMaterials(UMaterial* Veg)
+{
+	MakeInstance(TEXT("MI_OW_Flowers"), Veg, { { TEXT("Subsurface"), 0.6f }, { TEXT("Roughness"), 0.7f }, { TEXT("WindStrength"), 9.f }, { TEXT("WindSpeed"), 1.6f }, { TEXT("Flutter"), 0.2f }, { TEXT("HueVariation"), 0.3f },
+		{ TEXT("ShrinkStart"), 12000.f }, { TEXT("ShrinkEnd"), 15600.f }, { TEXT("SeasonKind"), 3.f } });
+	MakeInstance(TEXT("MI_OW_Pinecone"), Veg, { { TEXT("Subsurface"), 0.05f }, { TEXT("Roughness"), 0.85f }, { TEXT("WindStrength"), 0.f }, { TEXT("HueVariation"), 0.3f },
+		{ TEXT("SeasonKind"), 6.f } });
+	MakeInstance(TEXT("MI_OW_FallenFruit"), Veg, { { TEXT("Subsurface"), 0.25f }, { TEXT("Roughness"), 0.42f }, { TEXT("Specular"), 0.5f }, { TEXT("WindStrength"), 0.f },
+		{ TEXT("HueVariation"), 0.4f }, { TEXT("SeasonKind"), 5.f } });
+}
+
+/** The grass, the lawn and the weeds die back and frost over in winter (set on their instances as they are). */
+void SetSeasonKinds()
+{
+	for (const TCHAR* Name : { TEXT("MI_OW_Grass"), TEXT("MI_OW_GrassTurf"), TEXT("MI_OW_Weeds") })
+	{
+		if (UMaterialInstanceConstant* MI = LoadAsset<UMaterialInstanceConstant>(*(FString(MaterialDir) / Name + TEXT(".") + Name)))
+		{
+			MI->PreEditChange(nullptr);
+			MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("SeasonKind")), 2.f);
+			MI->PostEditChange();
+			SaveAsset(MI);
+		}
+	}
+}
+
+/** Pinecones and fallen fruit (apples, then cherries), and the flowers onto their own material if they are not yet. */
+void BuildSeasonProps(bool bFlowers)
+{
+	FMeshOptions Opt;
+	Opt.bPreserveArea = true;
+	Opt.DistanceFieldScale = 0.f;
+	for (int32 i = 0; i < 3; ++i)
+	{
+		MakeMesh(FString::Printf(TEXT("SM_OW_Pinecone_%d"), i), ProcPlants::Pinecone(4101 + i * 13), { NamedMaterial(TEXT("MI_OW_Pinecone")) }, Opt);
+	}
+	for (int32 i = 0; i < 4; ++i)
+	{
+		MakeMesh(FString::Printf(TEXT("SM_OW_FallenFruit_%d"), i), ProcPlants::FallenFruit(4201 + i * 7, i >= 2), { NamedMaterial(TEXT("MI_OW_FallenFruit")) }, Opt);
+	}
+	UMaterialInterface* FlowerMat = NamedMaterial(TEXT("MI_OW_Flowers"));
+	for (int32 i = 0; bFlowers && FlowerMat && i < 4; ++i)
+	{
+		if (UStaticMesh* SM = FindMesh(FString::Printf(TEXT("SM_OW_Flowers_%d"), i)))
+		{
+			TArray<FStaticMaterial> Mats = SM->GetStaticMaterials();
+			if (Mats.Num() > 0 && Mats[0].MaterialInterface != FlowerMat)
+			{
+				SM->PreEditChange(nullptr);
+				Mats[0].MaterialInterface = FlowerMat;
+				SM->SetStaticMaterials(Mats);
+				SM->PostEditChange();
+				SaveAsset(SM);
+			}
+		}
+	}
 }
 
 /** Brings the trees and bushes in the saved level's foliage table up to date, and leaves the rest of the level as it is. */
@@ -2301,6 +2651,7 @@ bool UpdateLevelFoliage(const TMap<EProcTreeSpecies, TArray<UStaticMesh*>>& Tree
 	}
 	TArray<FProcFoliageType> Types = TreeFoliage(Trees);
 	Types.Append(EvergreenFoliage(Trees));
+	Types.Append(SeasonalFoliage(Trees));
 	AProceduralOceanWorld* Ocean = nullptr;
 	for (AActor* A : World->PersistentLevel->Actors)
 	{
@@ -2443,9 +2794,35 @@ bool BuildWeather()
 	return true;
 }
 
-bool BuildTreeModels(const FString& OnlyTrees, int32 First)
+bool BuildSeasons(const FString& OnlyTrees)
 {
-	BuildTrees(OnlyTrees, First, true);
+	// The weather collection gains the seasons' values, and everything that reads it is built again over what there is.
+	if (!BuildWeather())
+	{
+		return false;
+	}
+	UMaterial* Veg = LoadAsset<UMaterial>(*(FString(MaterialDir) / TEXT("M_OW_Vegetation.M_OW_Vegetation")));
+	if (!Veg)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Seasons build: no M_OW_Vegetation"));
+		return false;
+	}
+	BuildTreeMaterials(Veg);
+	MakeSeasonMaterials(Veg);
+	SetSeasonKinds();
+	BuildSeasonProps(true);
+	const TArray<UStaticMesh*> Bushes = BuildBushes();
+	const bool bOk = UpdateLevelFoliage(BuildTrees(OnlyTrees.IsEmpty() ? FString(TEXT("None")) : OnlyTrees), Bushes);
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	return bOk;
+}
+
+bool BuildTreeModels(const FString& OnlyTrees, int32 First, bool bBareOnly)
+{
+	BuildTrees(OnlyTrees, First, true, bBareOnly);
 	return true;
 }
 
@@ -2620,6 +2997,9 @@ bool BuildAll()
 	WreckOpt.bComplexCollision = true;
 
 	BuildTreeMaterials(Veg);
+	MakeSeasonMaterials(Veg);
+	SetSeasonKinds();
+	BuildSeasonProps(false);
 	TMap<EProcTreeSpecies, TArray<UStaticMesh*>> Trees = BuildTrees();
 
 	// Five kinds of stone, three of each.
@@ -2657,7 +3037,7 @@ bool BuildAll()
 			Grasses[Style].Add(MakeMesh(FString::Printf(TEXT("SM_OW_Grass_S%d_%d"), Style, i), ProcPlants::GrassClump(601 + i * 3 + Style * 37, Style), { Grass }, SmallOpt));
 		}
 	}
-	for (int32 i = 0; i < 4; ++i) Flowers.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Flowers_%d"), i), ProcPlants::FlowerClump(701 + i, i), { Grass }, SmallOpt));
+	for (int32 i = 0; i < 4; ++i) Flowers.Add(MakeMesh(FString::Printf(TEXT("SM_OW_Flowers_%d"), i), ProcPlants::FlowerClump(701 + i, i), { NamedMaterial(TEXT("MI_OW_Flowers")) }, SmallOpt));
 	TArray<UStaticMesh*> Turfs = BuildTurfs();
 	// Weeds, three of each kind.
 	const TCHAR* WeedNames[] = { TEXT("Dandelion"), TEXT("Clover"), TEXT("Plantain"), TEXT("Thistle"), TEXT("Dock") };
@@ -2890,6 +3270,7 @@ bool BuildAll()
 		S.PatchM = 40.f; S.PatchCover = 0.3f; S.ScaleMin = 0.8f; S.ScaleMax = 1.6f; S.Align = 0.7f; S.bShadow = false;
 		AddFoliage(Foliage, TEXT("Deep glow plants"), { DeepGlow }, S);
 		Foliage.Append(EvergreenFoliage(Trees));
+		Foliage.Append(SeasonalFoliage(Trees));
 	}
 
 	// --- The level ---
@@ -3015,6 +3396,8 @@ bool BuildAll()
 			}
 		}
 	}
+	// The woods past where the trees are drawn.
+	BuildFarTrees();
 	// The pirate (its own step, so -run=OceanWorld -Pirate can rebuild just him).
 	BuildPirate(FString(), true);
 	if (FPaths::FileExists(FPaths::ProjectDir() / TEXT("SourceArt/Pirate/ToUnreal/Pirate.json")))
@@ -3023,6 +3406,76 @@ bool BuildAll()
 	}
 	UE_LOG(LogOceanWorldBuild, Display, TEXT("Ocean world assets built in %.1fs"), FPlatformTime::Seconds() - T0);
 	return bSaved;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Far trees
+// ---------------------------------------------------------------------------------------------------------
+
+bool BuildFarTrees()
+{
+	// The woods past where the trees are drawn (ProcFarTrees.h): clumps of low-poly crowns in M_OW_FarTrees, whose colours
+	// follow the seasons. Broadleaf crowns turn in autumn and go bare in winter; conifers only take the frost, and snow
+	// up high, as the snowy spruces have.
+	if (!GWeather)
+	{
+		GWeather = LoadAsset<UMaterialParameterCollection>(*(FString(MaterialDir) / TEXT("MPC_OW_Weather.MPC_OW_Weather")));
+	}
+	UMaterial* M = BeginMaterial(*OceanFarTrees::MaterialName());
+	FGraph G(M);
+	// (Until the seasons are in the weather collection, parameters stand in for them: in full leaf, green, no frost.)
+	auto Season = [&G](const TCHAR* Name, float Default)
+	{
+		return (GWeather && GWeather->GetParameterId(Name).IsValid()) ? G.Weather(Name) : G.Scalar(Name, Default);
+	};
+	auto* VC = G.Add<UMaterialExpressionVertexColor>();
+	UMaterialExpressionCustom* C = G.Custom(TEXT("Far trees"), TEXT(R"(
+float3 c = pow(saturate(VC), 2.2);
+float leaf = VA;
+float conifer = UV.x;
+float r2 = frac(R * 7.31 + 0.37);
+c *= lerp(0.82, 1.15, r2);
+float broad = leaf * (1.0 - conifer);
+// Autumn: each clump its own colour (red, orange, yellow or brown), some turning sooner than others.
+float3 autumn = R < 0.25 ? float3(0.20, 0.035, 0.018) : (R < 0.5 ? float3(0.30, 0.10, 0.018) : (R < 0.8 ? float3(0.33, 0.24, 0.035) : float3(0.10, 0.05, 0.02)));
+c = lerp(c, autumn * lerp(0.75, 1.05, r2), broad * saturate(Turn * (0.7 + 0.6 * r2)));
+// Winter: bare branches, which from this far off are a grey-brown haze (as the trees' leaves, each a little ahead or
+// behind the others).
+float leafy = saturate((Out - frac(R * 5.3) * 0.25) / 0.6);
+c = lerp(float3(0.16, 0.14, 0.115) * lerp(0.85, 1.1, r2), c, lerp(1.0, leafy, broad));
+// Frost on the tops, and snow on the conifers up high.
+float top = saturate(N.z * 1.4 - 0.2) * leaf;
+float snow = saturate(Frost) * 0.55 + conifer * smoothstep(125000.0, 160000.0, WP.z) * 0.7;
+return lerp(c, float3(0.62, 0.65, 0.68), saturate(snow) * top);
+)"), CMOT_Float3, {
+		{ TEXT("VC"), VC, 0 },
+		{ TEXT("VA"), VC, 4 },
+		{ TEXT("UV"), G.Add<UMaterialExpressionTextureCoordinate>() },
+		{ TEXT("R"), G.Add<UMaterialExpressionPerInstanceRandom>() },
+		{ TEXT("N"), G.Add<UMaterialExpressionVertexNormalWS>() },
+		{ TEXT("WP"), G.WorldPos() },
+		{ TEXT("Out"), Season(TEXT("LeafOut"), 1.f) },
+		{ TEXT("Turn"), Season(TEXT("LeafTurn"), 0.f) },
+		{ TEXT("Frost"), Season(TEXT("Frost"), 0.f) },
+	});
+	G.Data()->BaseColor.Connect(0, C);
+	G.Data()->Roughness.Connect(0, G.Scalar(TEXT("Roughness"), 0.92f));
+	FinishMaterial(M, true);
+
+	FMeshOptions Opt;
+	Opt.DistanceFieldScale = 0.f; // (no distance field: they take no part in that lighting)
+	for (int32 k = 0; k < OceanFarTrees::NumKinds; ++k)
+	{
+		for (int32 v = 0; v < OceanFarTrees::NumVariants; ++v)
+		{
+			MakeMesh(OceanFarTrees::MeshName(k, v), OceanFarTrees::Clump(k, v), { M }, Opt);
+		}
+	}
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------

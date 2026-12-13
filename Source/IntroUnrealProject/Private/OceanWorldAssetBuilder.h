@@ -25,10 +25,23 @@ namespace OceanWorldAssets
 	bool BuildGrassAndTrees(const FString& OnlyTrees);
 
 	/**
+	 * The seasons: the weather collection's season values and the materials that read them, the leaves' instances, the
+	 * pinecones and fallen fruit, the bushes, and the trees' rows in the level (their ages, and what lies round them). Tree
+	 * models are built only of the kinds named (as Oak+Birch; none if empty): -TreeModels builds them side by side.
+	 */
+	bool BuildSeasons(const FString& OnlyTrees);
+
+	/**
 	 * Builds only tree models (of those kinds, given as Oak+Birch, if any are named, and only the first so many of each).
 	 * Several can run side by side, each with its own kinds, before one BuildGrassAndTrees("None") for all the rest.
 	 */
-	bool BuildTreeModels(const FString& OnlyTrees, int32 First);
+	bool BuildTreeModels(const FString& OnlyTrees, int32 First, bool bBareOnly = false);
+
+	/**
+	 * Builds the woods past where the trees are drawn (ProcFarTrees.h): /Game/OceanWorld/Meshes/SM_OW_FarTrees_* and
+	 * their material M_OW_FarTrees.
+	 */
+	bool BuildFarTrees();
 
 	/** Removes the health, fall damage and sprint features (and their bars) from the third person character. */
 	bool RemoveHealthAndSprint();

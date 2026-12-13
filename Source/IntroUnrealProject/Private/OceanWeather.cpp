@@ -452,6 +452,7 @@ void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, co
 	const FLook L = CurrentLook();
 	SampleSurroundings(CameraLocation, Generator.Get(), Hour);
 	bNight = Sky && Sky->IsNight();
+	Season = Sky ? Sky->GetNature() : FOceanNature();
 	ApplyLook(L, CameraLocation, Dt, Sky ? Sky->GetDaylight() : 1.f, Hour);
 	UpdateLightning(L, CameraLocation, Dt, Generator.Get());
 	// The sea after the wind (it reads the wind's direction and strength).
@@ -552,7 +553,8 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 
 	// --- Temperature and the air ---
 	const float Diurnal = FMath::Cos((Hour - 15.f) / 24.f * 2.f * PI);
-	TemperatureC = BiomeTempC - 6.5f * AltitudeM / 1000.f + DayRange * Diurnal * (1.f - 0.55f * L.Cover) - 2.5f * L.Cover - 3.f * L.Precip - 1.5f * Fogginess;
+	TemperatureC = BiomeTempC - 6.5f * AltitudeM / 1000.f + DayRange * Diurnal * (1.f - 0.55f * L.Cover) - 2.5f * L.Cover - 3.f * L.Precip - 1.5f * Fogginess
+		+ Season.TempOffsetC; // (summer warmer, winter colder: a winter storm can bring snow down to the coast)
 
 	// --- What falls from the sky here ---
 	EOceanPrecip Want = EOceanPrecip::None;
@@ -729,6 +731,25 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 			P->SetScalarParameterValue(RainRipples, PrecipType == EOceanPrecip::Rain ? PrecipAmount : 0.f);
 			P->SetVectorParameterValue(SandDrift, FLinearColor(float(SandDriftCm), 0.f, 0.f, 0.f));
 			P->SetScalarParameterValue(OceanWeatherImpl::SandBlow, SandBlow);
+			// The season: leaves, flowers, blossom and fruit, pinecones, dying grass, frost and ice.
+			static const FName LeafOut(TEXT("LeafOut")), LeafTurn(TEXT("LeafTurn")), Litter(TEXT("Litter")), FlowersEarly(TEXT("FlowersEarly")),
+				FlowersLate(TEXT("FlowersLate")), Blossom(TEXT("Blossom")), FruitGrow(TEXT("FruitGrow")), FruitOnTree(TEXT("FruitOnTree")),
+				FruitOnGround(TEXT("FruitOnGround")), Cones(TEXT("Cones")), GrassDead(TEXT("GrassDead")), Frost(TEXT("Frost")), Ice(TEXT("Ice"));
+			P->SetScalarParameterValue(LeafOut, Season.LeafOut);
+			P->SetScalarParameterValue(LeafTurn, Season.LeafTurn);
+			P->SetScalarParameterValue(Litter, Season.Litter);
+			P->SetScalarParameterValue(FlowersEarly, Season.EarlyFlowers);
+			P->SetScalarParameterValue(FlowersLate, Season.LateFlowers);
+			P->SetScalarParameterValue(Blossom, Season.Blossom);
+			P->SetScalarParameterValue(FruitGrow, Season.FruitGrow);
+			P->SetScalarParameterValue(FruitOnTree, Season.FruitOnTree);
+			P->SetScalarParameterValue(FruitOnGround, Season.FruitOnGround);
+			P->SetScalarParameterValue(Cones, Season.Cones);
+			// (No frost, ice or winter-dead grass where the winters are warm: the deserts, the desert islands, the beaches.)
+			const float Cold = FMath::Clamp((26.f - BiomeTempC) / 6.f, 0.f, 1.f);
+			P->SetScalarParameterValue(GrassDead, Season.GrassDead * Cold);
+			P->SetScalarParameterValue(Frost, Season.Frost * Cold);
+			P->SetScalarParameterValue(Ice, Season.Ice * Cold);
 		}
 	}
 	if (CloudMID)

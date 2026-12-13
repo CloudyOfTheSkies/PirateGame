@@ -244,11 +244,12 @@ TSharedRef<SWidget> MakeBoard(const TSharedRef<FPageState>& State, const FBoardS
 	const TSharedRef<SWidget> Body = SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0.f, 0.f, 6.f, 0.f)
 		[
-			Plank(TEXT("Man"), Chosen(false), [Change]() { Change([](FPirateLook& L) { L.bFemale = false; L.Beard = L.Beard < 0.05f ? 1.f : L.Beard; }); })
+			// (the beard is left as it was: a woman has none, and a man gets his own back)
+			Plank(TEXT("Man"), Chosen(false), [Change]() { Change([](FPirateLook& L) { L.bFemale = false; }); })
 		]
 		+ SHorizontalBox::Slot().FillWidth(1.f).Padding(6.f, 0.f, 0.f, 0.f)
 		[
-			Plank(TEXT("Woman"), Chosen(true), [Change]() { Change([](FPirateLook& L) { L.bFemale = true; L.Beard = 0.f; }); })
+			Plank(TEXT("Woman"), Chosen(true), [Change]() { Change([](FPirateLook& L) { L.bFemale = true; }); })
 		];
 	const TSharedRef<SWidget> Dice = SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot().FillWidth(1.f).Padding(0.f, 0.f, 6.f, 0.f)
@@ -294,10 +295,15 @@ TSharedRef<SWidget> MakeBoard(const TSharedRef<FPageState>& State, const FBoardS
 				Row(TEXT("Muscle"), [](const FPirateLook& L) { return MuscleName(L.Muscle); },
 					Slider([](const FPirateLook& L) { return L.Muscle; }, [](FPirateLook& L, float V) { L.Muscle = V; }))
 			]
+			// (not for a woman: the row goes, and the rows below move up)
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[
-				Row(TEXT("Beard"), [](const FPirateLook& L) { return L.BeardName(); },
-					Slider([](const FPirateLook& L) { return L.Beard; }, [](FPirateLook& L, float V) { L.Beard = V; }))
+				SNew(SBox)
+				.Visibility_Lambda([State]() { return State->Get().bFemale ? EVisibility::Collapsed : EVisibility::Visible; })
+				[
+					Row(TEXT("Beard"), [](const FPirateLook& L) { return L.BeardName(); },
+						Slider([](const FPirateLook& L) { return L.Beard; }, [](FPirateLook& L, float V) { L.Beard = V; }))
+				]
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 			[

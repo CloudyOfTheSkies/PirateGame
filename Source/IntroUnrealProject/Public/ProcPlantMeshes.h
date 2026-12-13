@@ -22,6 +22,18 @@ struct INTROUNREALPROJECT_API FProcModelSection
 	}
 	/** Adds a triangle whose front face looks along Dir. */
 	void AddTriFacing(int32 A, int32 B, int32 C, const FVector& Dir);
+
+	/**
+	 * What the seasons need to know of each part (empty if nothing was tagged; MakeMesh writes them as UV channels 1 and 2):
+	 * UV1 = the part's pivot (x, y), UV2 = (its z, tag + a random 0..1 of its own). Tags: 0 none, 1 a leaf (grows in
+	 * spring and falls in autumn about its stalk), 2 a blossom, 3 a fruit.
+	 */
+	TArray<FVector2f> UV1;
+	TArray<FVector2f> UV2;
+	/** Tags every separate piece among the vertices from First on (each leaf is one) with Tag, each about its first vertex. */
+	void TagParts(int32 First, int32 Tag, uint32 Seed);
+	/** Tags the vertices First..Num-1 as one part about Pivot. */
+	void TagRange(int32 First, const FVector& Pivot, int32 Tag, float Random);
 };
 
 /** A generated mesh: sections (one per material slot) and simple collision shapes. Units: centimetres. */
@@ -71,6 +83,8 @@ enum class EProcTreeSpecies : uint8
 	Sapling,     // young broadleaf
 	Fir,         // a straight, blue-green cone of branches held out flat
 	Cedar,       // a thick trunk and wide flat storeys of needles
+	Apple,       // short and wide, gnarled: white-pink blossom in late spring, apples in summer and autumn
+	Cherry,      // taller, red-brown bark: pink blossom, then cherries
 	Count
 };
 
@@ -114,8 +128,12 @@ namespace ProcPlants
 	INTROUNREALPROJECT_API FProcModel BroadleafTree(uint32 Seed);
 	/** Slot 0 bark, slot 1 fronds. */
 	INTROUNREALPROJECT_API FProcModel PalmTree(uint32 Seed);
-	/** Slot 0 leaves. */
+	/** Slot 0 stems, slot 1 leaves. */
 	INTROUNREALPROJECT_API FProcModel Bush(uint32 Seed);
+	/** Slot 0: a pinecone lying on the ground. */
+	INTROUNREALPROJECT_API FProcModel Pinecone(uint32 Seed);
+	/** Slot 0: an apple (or a pair of cherries) lying on the ground. */
+	INTROUNREALPROJECT_API FProcModel FallenFruit(uint32 Seed, bool bCherry);
 	/** Slot 0 blades (two-sided). Style 0 meadow, 1 tall with seed heads, 2 dry straw, 3 short alpine. */
 	INTROUNREALPROJECT_API FProcModel GrassClump(uint32 Seed, int32 Style = 0);
 	/** Slot 0 stems and petals (two-sided). Palette 0..3. */

@@ -24,6 +24,83 @@ void FProcModelSection::AddTriFacing(int32 A, int32 B, int32 C, const FVector& D
 
 namespace
 {
+float PartRandom(uint32 Seed, uint32 Index)
+{
+	uint32 H = Seed * 0x9E3779B9u ^ (Index + 0x7F4A7C15u) * 0x85EBCA6Bu;
+	H ^= H >> 15;
+	H *= 0x2C1B3C6Du;
+	H ^= H >> 12;
+	H *= 0x297A2D39u;
+	H ^= H >> 15;
+	return float(H & 0xFFFFFFu) / float(0x1000000);
+}
+}
+
+void FProcModelSection::TagParts(int32 First, int32 Tag, uint32 Seed)
+{
+	const int32 N = Positions.Num();
+	UV1.SetNumZeroed(N);
+	UV2.SetNumZeroed(N);
+	if (First >= N)
+	{
+		return;
+	}
+	// Join the vertices of each triangle; each piece's root is its first vertex (a leaf's is at its stalk).
+	TArray<int32> Root;
+	Root.SetNumUninitialized(N - First);
+	for (int32 i = 0; i < Root.Num(); ++i)
+	{
+		Root[i] = i;
+	}
+	auto Find = [&Root](int32 i)
+	{
+		while (Root[i] != i)
+		{
+			Root[i] = Root[Root[i]];
+			i = Root[i];
+		}
+		return i;
+	};
+	auto Join = [&](int32 A, int32 B)
+	{
+		const int32 RA = Find(A), RB = Find(B);
+		if (RA != RB)
+		{
+			Root[FMath::Max(RA, RB)] = FMath::Min(RA, RB);
+		}
+	};
+	for (int32 t = 0; t + 2 < Indices.Num(); t += 3)
+	{
+		const int32 A = Indices[t] - First, B = Indices[t + 1] - First, C = Indices[t + 2] - First;
+		if (A >= 0 && B >= 0 && C >= 0)
+		{
+			Join(A, B);
+			Join(A, C);
+		}
+	}
+	for (int32 i = 0; i < Root.Num(); ++i)
+	{
+		const int32 R = Find(i);
+		const FVector3f& P = Positions[First + R];
+		UV1[First + i] = FVector2f(P.X, P.Y);
+		UV2[First + i] = FVector2f(P.Z, float(Tag) + 0.98f * PartRandom(Seed, uint32(First + R)));
+	}
+}
+
+void FProcModelSection::TagRange(int32 First, const FVector& Pivot, int32 Tag, float Random)
+{
+	const int32 N = Positions.Num();
+	UV1.SetNumZeroed(N);
+	UV2.SetNumZeroed(N);
+	for (int32 i = FMath::Max(First, 0); i < N; ++i)
+	{
+		UV1[i] = FVector2f(float(Pivot.X), float(Pivot.Y));
+		UV2[i] = FVector2f(float(Pivot.Z), float(Tag) + 0.98f * FMath::Clamp(Random, 0.f, 1.f));
+	}
+}
+
+namespace
+{
 using FSection = FProcModelSection;
 
 const FVector Up(0.0, 0.0, 1.0);
@@ -1454,8 +1531,9 @@ FProcModel ProcPlants::Bush(uint32 Seed)
 	static const ELeafShape BushLeaves[] = { ELeafShape::Deltoid, ELeafShape::Oval, ELeafShape::Serrated };
 	const ELeafShape Shape = BushLeaves[Seed % 3u];
 	FProcModel M;
-	M.Sections.SetNum(1);
+	M.Sections.SetNum(2);
 	FSection& S = M.Sections[0];
+	FSection& LeafSec = M.Sections[1];
 	FProcRandom Rng(Seed * 3266489917u + 11u);
 	const float Size = Rng.Range(80.f, 150.f);
 	const float H = Size * Rng.Range(0.75f, 1.1f);
@@ -1489,7 +1567,91 @@ FProcModel ProcPlants::Bush(uint32 Seed)
 			Light.Tint = Vary(LeafCol, Rng, 0.12f, 0.06f);
 			Light.Light = FMath::Lerp(0.55f, 1.05f, FMath::Clamp(float(A.Z / H), 0.f, 1.f));
 			Light.Sway = 0.4f;
-			AddLeafSpray(S, S, Rng, Shape, A, D, Size * Rng.Range(0.24f, 0.4f), 16, LeafLen, LeafLen * (Shape == ELeafShape::Deltoid ? 0.9f : 0.65f), 0.1f, StemCol, Light);
+			AddLeafSpray(S, LeafSec, Rng, Shape, A, D, Size * Rng.Range(0.24f, 0.4f), 16, LeafLen, LeafLen * (Shape == ELeafShape::Deltoid ? 0.9f : 0.65f), 0.1f, StemCol, Light);
+		}
+	}
+	LeafSec.TagParts(0, 1, Seed);
+	return M;
+}
+
+FProcModel ProcPlants::Pinecone(uint32 Seed)
+{
+	FProcModel M;
+	M.Sections.SetNum(1);
+	FSection& S = M.Sections[0];
+	FProcRandom Rng(Seed * 2246822519u + 5u);
+	const float Len = Rng.Range(7.f, 11.f);
+	const float Rad = Len * Rng.Range(0.27f, 0.33f);
+	const FLinearColor Brown = Vary(FLinearColor(0.20f, 0.11f, 0.05f), Rng, 0.15f, 0.06f);
+	// Lying on its side along X, its core sunk a little into the ground, with rows of woody scales spiralling round it.
+	const FVector Axis(1, 0, 0);
+	const FVector Mid(0, 0, Rad * 0.8f);
+	AddBlob(S, Mid, FVector(Len * 0.5f, Rad * 0.62f, Rad * 0.62f), 1, MakeColor(Brown * 0.6f, 0.f));
+	FLeafShapeScope Scope(ELeafShape::Obovate);
+	const int32 Rings = 9;
+	for (int32 r = 0; r < Rings; ++r)
+	{
+		const float t = (r + 0.5f) / Rings;
+		const float Bulge = FMath::Sin(PI * FMath::Lerp(0.08f, 0.95f, t));
+		const FVector At = Mid + Axis * (Len * (t - 0.5f));
+		const int32 Scales = 7;
+		for (int32 k = 0; k < Scales; ++k)
+		{
+			const float Ang = 2.f * PI * (k + 0.5f * (r & 1)) / Scales + Rng.Range(-0.15f, 0.15f);
+			const FVector Out(0.0, FMath::Cos(Ang), FMath::Sin(Ang));
+			const FVector Along = (Out * 0.85f - Axis * 0.55f).GetSafeNormal();
+			const FVector Face = FVector::CrossProduct(Along, FVector::CrossProduct(Out, Along)).GetSafeNormal();
+			const FLinearColor C = Vary(Brown, Rng, 0.12f, 0.05f);
+			AddLeaf(S, At + Out * (Rad * 0.45f * Bulge), Along, Face, Rad * (0.55f + 0.5f * Bulge), Rad * 0.6f * (0.6f + 0.4f * Bulge), Out,
+				MakeColor(C * 0.8f, 0.f), MakeColor(C * 1.25f, 0.f));
+		}
+	}
+	return M;
+}
+
+FProcModel ProcPlants::FallenFruit(uint32 Seed, bool bCherry)
+{
+	FProcModel M;
+	M.Sections.SetNum(1);
+	FSection& S = M.Sections[0];
+	FProcRandom Rng(Seed * 3266489917u + 77u);
+	const FLinearColor Stalk(0.10f, 0.07f, 0.03f);
+	if (!bCherry)
+	{
+		// An apple: a little wider than tall, red flushed over yellow-green, a brown bruise where it landed.
+		const float R = Rng.Range(3.4f, 4.3f);
+		const FLinearColor Skin = LerpColor(FLinearColor(0.55f, 0.05f, 0.03f), FLinearColor(0.40f, 0.42f, 0.06f), Rng.Range(0.f, 0.45f));
+		const FVector C(0, 0, R * 0.85f);
+		const int32 First = S.Positions.Num();
+		AddBlob(S, C, FVector(R, R, R * 0.88f), 2, MakeColor(Skin, 0.f));
+		const FVector Bruise = RandomUnit(Rng) * FVector(1, 1, 0.3);
+		for (int32 i = First; i < S.Positions.Num(); ++i)
+		{
+			const FVector D = (FVector(S.Positions[i]) - C).GetSafeNormal();
+			const float Spot = FMath::Clamp(float(FVector::DotProduct(D, Bruise.GetSafeNormal())) * 3.f - 2.f, 0.f, 1.f);
+			const FLinearColor Here = LerpColor(LerpColor(Skin, FLinearColor(0.42f, 0.36f, 0.05f), FMath::Clamp(float(-D.Z), 0.f, 1.f) * 0.5f), FLinearColor(0.12f, 0.06f, 0.02f), Spot);
+			S.Colors[i] = MakeColor(Here, 0.f);
+		}
+		const FVector Top = C + FVector(0, 0, R * 0.8f);
+		const FVector Tp[2] = { Top, Top + (FVector(Rng.Range(-0.4f, 0.4f), Rng.Range(-0.4f, 0.4f), 1.0)).GetSafeNormal() * 2.2f };
+		const float Tr[2] = { 0.22f, 0.16f };
+		const FColor Tc[2] = { MakeColor(Stalk, 0.f), MakeColor(Stalk, 0.f) };
+		AddTube(S, Tp, Tr, Tc, 4);
+	}
+	else
+	{
+		// Two cherries on their joined stalks.
+		const FLinearColor Skin = Vary(FLinearColor(0.30f, 0.01f, 0.025f), Rng, 0.15f, 0.05f);
+		const FVector Join(Rng.Range(-0.5f, 0.5f), 0.f, 0.6f);
+		for (int32 k = 0; k < 2; ++k)
+		{
+			const float R = Rng.Range(0.95f, 1.2f);
+			const FVector C(k == 0 ? -1.6f : 1.6f, Rng.Range(-1.f, 1.f) + 2.5f, R * 0.9f);
+			AddBlob(S, C, FVector(R, R, R * 0.92f), 1, MakeColor(Skin * Rng.Range(0.85f, 1.15f), 0.f));
+			const FVector Tp[3] = { C + FVector(0, 0, R * 0.8f), FMath::Lerp(C, Join, 0.5) + FVector(0, 0, 1.2f), Join + FVector(0, -1.5f, 0.4f) };
+			const float Tr[3] = { 0.12f, 0.1f, 0.09f };
+			const FColor Tc[3] = { MakeColor(Stalk * 1.6f, 0.f), MakeColor(Stalk * 1.6f, 0.f), MakeColor(Stalk, 0.f) };
+			AddTube(S, Tp, Tr, Tc, 3);
 		}
 	}
 	return M;
@@ -2096,6 +2258,8 @@ struct FTreeStyle
 	float Hang = 0.12f;
 	int32 BarkPattern = 0;    // 0 plain, 1 birch, 2 pine (orange further up)
 	FLinearColor Bark = FLinearColor(0.10f, 0.08f, 0.06f);
+	int32 Fruit = 0;          // 1 apples, 2 cherries (with their blossom first)
+	bool bDeciduous = false;  // loses its leaves in autumn: each leaf is tagged for the seasons (see FProcModelSection::TagParts)
 };
 
 /** A trunk, limb or twig: the points down its middle and how thick it is there. */
@@ -2145,6 +2309,9 @@ void AddLimb(FSection& S, const FWood& W, const TArray<FColor>& Colors, int32 Si
  * spread evenly through the crown, each joined to the nearest branch. The crown's shape is different for every seed:
  * lopsided, lumpy, wider or narrower, its trunk leaning and bending.
  */
+void AddPetalRing(FSection& S, FProcRandom& Rng, const FVector& At, const FVector& Facing, int32 Petals, float PetalLen, float PetalWidth,
+	const FLinearColor& PetalCol, float Cup);
+
 struct FTreeBuilder
 {
 	struct FNode
@@ -2163,6 +2330,12 @@ struct FTreeBuilder
 	FVector Lean, Lop;
 	float Ph[6];
 	TArray<FNode> Nodes;
+	/** Where blossom opens and fruit hangs (fruit trees). */
+	struct FSpot
+	{
+		FVector P;
+		FVector D;
+	};
 
 	FTreeBuilder(const FTreeStyle& InStyle, ELeafShape InShape, uint32 Seed, TConstArrayView<FLinearColor> Tones)
 		: St(InStyle), Shape(InShape), Rng(Seed * 747796405u + 2891336453u)
@@ -2475,6 +2648,7 @@ struct FTreeBuilder
 		FSection& Wood = M.Sections[0];
 		FSection& Leaves = M.Sections[1];
 		const FLinearColor TwigCol = St.BarkPattern == 1 ? FLinearColor(0.12f, 0.08f, 0.06f) : Bark * 0.9f;
+		TArray<FSpot> FruitSpots; // where blossom opens and fruit hangs: out along the leafy twigs
 		for (const FVector& P : Clumps)
 		{
 			const FVector OffP = P - CrownAxis(float(P.Z));
@@ -2522,6 +2696,10 @@ struct FTreeBuilder
 				else
 				{
 					AddLeafSpray(Wood, Leaves, Rng, Shape, A, D, L, St.SprayLeaves, St.LeafLen, St.LeafLen * St.LeafAspect, St.Hang, TwigCol, Light);
+					if (St.Fruit > 0 && Rng.Unit() < 0.8f)
+					{
+						FruitSpots.Add({ A + D * (L * Rng.Range(0.45f, 0.9f)) - Up * (L * 0.04f), D });
+					}
 				}
 			}
 			if (St.Foliage == ETreeFoliage::Weeping && Edge > 0.5f)
@@ -2534,7 +2712,64 @@ struct FTreeBuilder
 				}
 			}
 		}
+		if (St.bDeciduous || St.Fruit > 0)
+		{
+			Leaves.TagParts(0, 1, Rng.NextUInt());
+		}
+		if (St.Fruit > 0)
+		{
+			AddBlossomAndFruit(Leaves, FruitSpots);
+		}
 		return MoveTemp(M);
+	}
+
+	/**
+	 * Blossom (tagged 2) and fruit (tagged 3) at the spots: the material opens the blossom in late spring, then swaps it
+	 * for small green fruit that swell and ripen through the summer and drop in the autumn.
+	 */
+	void AddBlossomAndFruit(FSection& Leaves, const TArray<FSpot>& Spots)
+	{
+		const bool bCherry = St.Fruit == 2;
+		const FLinearColor Petal = bCherry ? FLinearColor(0.95f, 0.55f, 0.68f) : FLinearColor(0.98f, 0.86f, 0.86f);
+		const FLinearColor Ripe = bCherry ? FLinearColor(0.32f, 0.01f, 0.03f) : FLinearColor(0.58f, 0.06f, 0.03f);
+		const FColor Heart = MakeColor(FLinearColor(0.85f, 0.7f, 0.15f), 0.6f);
+		const FColor Stalk = MakeColor(FLinearColor(0.10f, 0.12f, 0.03f), 0.6f);
+		for (const FSpot& S : Spots)
+		{
+			// A cluster of three to five flowers, each a ring of five petals round a yellow heart.
+			const int32 Flowers = Rng.RangeInt(3, 5);
+			for (int32 f = 0; f < Flowers; ++f)
+			{
+				const FVector At = S.P + RandomUnit(Rng) * (bCherry ? 4.f : 5.f);
+				const FVector Facing = (RandomUnit(Rng) + Up * 0.6f + S.D * 0.3f).GetSafeNormal();
+				const int32 First = Leaves.Positions.Num();
+				const float Size = Rng.Range(0.85f, 1.15f) * (bCherry ? 1.6f : 1.9f);
+				AddPetalRing(Leaves, Rng, At, Facing, 5, Size, Size * 0.8f, Vary(Petal, Rng, 0.06f, 0.04f), 0.25f);
+				AddBlob(Leaves, At + Facing * 0.2f, FVector(Size * 0.22f), 0, Heart);
+				for (int32 i = First; i < Leaves.Colors.Num(); ++i)
+				{
+					Leaves.Colors[i].A = 153; // (they sway like the leaves)
+				}
+				Leaves.TagRange(First, At, 2, Rng.Unit());
+			}
+			// Then the fruit: an apple or two, or a few cherries on long stalks.
+			const int32 Fruits = bCherry ? Rng.RangeInt(2, 4) : (Rng.Unit() < 0.45f ? 2 : 1);
+			for (int32 f = 0; f < Fruits; ++f)
+			{
+				const int32 First = Leaves.Positions.Num();
+				const FVector Hang = S.P + RandomDisk(Rng, bCherry ? 3.f : 4.f);
+				const float StalkLen = bCherry ? Rng.Range(3.f, 4.5f) : Rng.Range(1.2f, 2.f);
+				const float R = bCherry ? Rng.Range(0.95f, 1.2f) : Rng.Range(3.3f, 4.2f);
+				const FVector Bottom = Hang - Up * StalkLen + RandomDisk(Rng, 0.6f);
+				const FVector Tp[2] = { Hang, Bottom };
+				const float Tr[2] = { bCherry ? 0.12f : 0.25f, bCherry ? 0.1f : 0.2f };
+				const FColor Tc[2] = { Stalk, Stalk };
+				AddTube(Leaves, Tp, Tr, Tc, 3);
+				const FLinearColor Skin = bCherry ? Vary(Ripe, Rng, 0.15f, 0.05f) : LerpColor(Ripe, FLinearColor(0.42f, 0.40f, 0.05f), Rng.Range(0.f, 0.4f));
+				AddBlob(Leaves, Bottom - Up * (R * 0.85f), FVector(R, R, R * 0.9f), bCherry ? 1 : 2, MakeColor(Skin, 0.65f));
+				Leaves.TagRange(First, Hang, 3, Rng.Unit());
+			}
+		}
 	}
 };
 
@@ -2840,11 +3075,42 @@ FProcModel ProcPlants::Tree(EProcTreeSpecies Species, uint32 Seed)
 		St.LimbMin = 5; St.LimbMax = 7; St.SecMin = 2; St.SecMax = 4; St.Foliage = ETreeFoliage::None; St.TrunkEnd = 0.3f; St.Tufts = 34; St.TuftR = 45.f;
 		St.Bark = FLinearColor(0.16f, 0.15f, 0.14f);
 		break;
+	case EProcTreeSpecies::Apple:
+		// Short and wide, with a crooked trunk that soon divides into a few big limbs.
+		Shape = ELeafShape::Oval;
+		St.Hmin = 430.f; St.Hmax = 620.f; St.TrunkRadius = 0.05f; St.TrunkTop = 0.55f; St.TrunkTaper = 0.6f; St.Wander = 0.06f; St.Lean = 0.12f; St.Fork = 0.45f;
+		St.TrunkEnd = 0.3f; St.CrownBase = 0.3f; St.CrownRadius = 0.62f; St.CrownMax = 0.45f; St.Round = 0.45f;
+		St.LimbMin = 5; St.LimbMax = 7; St.LimbStart = 0.24f; St.LimbEnd = 0.5f; St.ElevLow = 18.f; St.ElevHigh = 52.f;
+		St.Tufts = 92; St.TuftR = 56.f; St.Sprays = 6; St.SprayLeaves = 16; St.LeafLen = 13.f; St.LeafAspect = 0.6f; St.Hang = 0.18f;
+		St.Bark = FLinearColor(0.11f, 0.085f, 0.065f);
+		St.Fruit = 1;
+		Tones = { FLinearColor(0.05f, 0.11f, 0.03f), FLinearColor(0.06f, 0.12f, 0.032f) };
+		break;
+	case EProcTreeSpecies::Cherry:
+		// Taller and more upright, with red-brown bark.
+		Shape = ELeafShape::Serrated;
+		St.Hmin = 620.f; St.Hmax = 880.f; St.TrunkRadius = 0.03f; St.TrunkTop = 0.8f; St.TrunkTaper = 0.8f; St.Fork = 0.25f;
+		St.CrownBase = 0.32f; St.CrownRadius = 0.42f; St.CrownMax = 0.5f; St.Round = 0.55f;
+		St.LimbMin = 6; St.LimbMax = 8; St.LimbEnd = 0.66f; St.ElevLow = 28.f; St.ElevHigh = 60.f;
+		St.Tufts = 104; St.TuftR = 58.f; St.Sprays = 6; St.SprayLeaves = 18; St.LeafLen = 15.f; St.LeafAspect = 0.5f; St.Hang = 0.22f;
+		St.Bark = FLinearColor(0.17f, 0.085f, 0.07f);
+		St.Fruit = 2;
+		Tones = { FLinearColor(0.06f, 0.12f, 0.03f), FLinearColor(0.07f, 0.13f, 0.035f) };
+		break;
 	case EProcTreeSpecies::Sapling:
 		Shape = (Seed & 1u) ? ELeafShape::Serrated : ELeafShape::Oval;
 		St.Hmin = 240.f; St.Hmax = 380.f; St.TrunkRadius = 0.02f; St.CrownRadius = 0.36f; St.Fork = 0.2f;
 		St.LimbMin = 4; St.LimbMax = 6; St.SecMin = 1; St.SecMax = 2; St.Tufts = 34; St.TuftR = 36.f; St.Sprays = 5; St.SprayLeaves = 16; St.LeafLen = 13.f;
 		Tones = { FLinearColor(0.08f, 0.16f, 0.03f), FLinearColor(0.10f, 0.17f, 0.035f) };
+		break;
+	default:
+		break;
+	}
+	switch (Species)
+	{
+	case EProcTreeSpecies::Oak: case EProcTreeSpecies::Maple: case EProcTreeSpecies::Birch: case EProcTreeSpecies::Beech:
+	case EProcTreeSpecies::Willow: case EProcTreeSpecies::Poplar: case EProcTreeSpecies::Sapling:
+		St.bDeciduous = true;
 		break;
 	default:
 		break;

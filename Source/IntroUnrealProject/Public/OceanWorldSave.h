@@ -53,6 +53,30 @@ struct INTROUNREALPROJECT_API FOceanWorldRecord
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
 	TArray<FOceanWaypoint> Waypoints;
+
+	/** The calendar: the day it was when the player left (-1: not saved yet), and the day the world began. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	double WorldDay = -1.0;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	double StartDay = 0.0;
+
+	/** As it was made on the new-game screen: its size (km; 0: not saved, from before there was a choice), or endless. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	float WorldSizeKm = 0.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	bool bEndless = true;
+
+	/** Commands are allowed in this world (the Admin switch on the new-game screen), and who may use them. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	bool bAdmin = false;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	TArray<FString> Admins;
+
+	/** Where the player has dug up buried treasure in this world (cm), and the gold doubloons they have. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	TArray<FVector> TreasuresFound;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World")
+	int32 Gold = 0;
 };
 
 /** The ocean worlds the player has played, most recent first (the menu's "Play Another Game" list). */
@@ -72,6 +96,10 @@ public:
 	/** How the player's pirate looks (the menu's Character page), the same in every world. */
 	UPROPERTY()
 	FPirateLook Look;
+
+	/** The player's name (for "/set admin <name>"). */
+	UPROPERTY()
+	FString PlayerName = TEXT("Captain");
 
 	/** Load the saved worlds (or an empty list). */
 	static UOceanWorldSaveGame* Load();

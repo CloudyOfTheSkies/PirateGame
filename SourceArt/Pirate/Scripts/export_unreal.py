@@ -26,9 +26,12 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pirate_common as pc
 
-# (Hat, Bandana, Sash: clothes the game shows or hides. Unreal gives a LOD's sections the material slots in order, so the
-# hairs, which LOD2 hasn't, come last, as in OceanWorldAssetBuilder's list of slots.)
-SECTIONS = ["Pirate", "Coat", "CoatSkirt", "Hat", "Bandana", "Sash", "Beard", "CoatSim"]
+# (From Hat on: clothes the game shows or hides, UPirateLookComponent::ApplyClothes. Unreal gives a LOD's sections the
+# material slots in order, so every LOD has all of them, and the hairs, which LOD2 hasn't, come last; the import takes
+# its slots from this list as Pirate.json gives it.)
+SECTIONS = ["Pirate", "Coat", "CoatSkirt", "Hat", "Bandana", "Sash", "Bicorne", "Cap", "HairCap", "Epaulettes", "Waistcoat",
+            "Neckerchief", "Cravat", "GloveL", "GloveR", "BootCuffs", "EyePatch", "Earring", "EarringR", "HandL", "Hook",
+            "Beard", "CoatSim"]
 MORPHS = ["Female", "Heavy", "Thin", "Muscle", "Shave"]
 TEX_DIR = os.path.join(pc.ROOT, "Textures")
 
@@ -178,6 +181,8 @@ for lod in (0, 1, 2):
                 objs = sorted((o for o in col.objects if o.type == "MESH" and o.get("section") == sec), key=lambda o: o.name)
             data = collect(objs)
             if data is None:
+                if sec not in ("Beard", "CoatSim"):
+                    raise RuntimeError("LOD%d has no %s: every LOD needs every section but the hairs" % (lod, sec))
                 continue
             if sec in ("CoatSkirt", "CoatSim"):
                 data[7] = {m: (np.zeros((0, 3), np.float32), np.zeros((0, 3), np.float32)) for m in MORPHS}  # (cloth: Unreal can't morph it)

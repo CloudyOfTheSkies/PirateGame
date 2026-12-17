@@ -474,8 +474,11 @@ public:
 	/** The Character page's camera: it swings round in front of the player, framed to the left of the page. */
 	void BeginCharacterView();
 	void EndCharacterView();
-	/** Walks the Character page's camera round the player (degrees). */
+	/** Walks the Character page's camera round the player (degrees); 0 just eases it on to where it is going. */
 	void TurnCharacterView(float DeltaYaw);
+	/** What the Pirate page's camera frames: 0 all of the pirate, 1 the head and shoulders, 2 the coat. It eases there
+	 *  (as TurnCharacterView(0) is called each frame). */
+	void FocusCharacterView(int32 Part);
 	bool IsCharacterViewOn() const { return bCharacterView; }
 	bool IsDebugOverlayShown() const;
 	/** Day and night (the time, how light it is). */
@@ -793,6 +796,8 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<class ACameraActor> CharacterCamera;
 	float CharacterViewYaw = 0.f;
+	int32 CharacterViewFocus = 0;
+	FVector CharacterViewAim = FVector::ZeroVector;
 	bool bCharacterView = false;
 	void PlaceCharacterCamera(bool bJump);
 	/** Blows the coat (and any other cloth) about with the weather's wind. */

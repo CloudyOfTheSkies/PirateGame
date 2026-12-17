@@ -168,8 +168,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 52736,
-     "triangles": 94994
+     "vertices": 44385,
+     "triangles": 79395
     },
     {
      "name": "Coat",
@@ -197,6 +197,81 @@
      "triangles": 1684
     },
     {
+     "name": "Bicorne",
+     "vertices": 3425,
+     "triangles": 5600
+    },
+    {
+     "name": "Cap",
+     "vertices": 1242,
+     "triangles": 2376
+    },
+    {
+     "name": "HairCap",
+     "vertices": 1242,
+     "triangles": 2376
+    },
+    {
+     "name": "Epaulettes",
+     "vertices": 922,
+     "triangles": 1568
+    },
+    {
+     "name": "Waistcoat",
+     "vertices": 2216,
+     "triangles": 3319
+    },
+    {
+     "name": "Neckerchief",
+     "vertices": 4359,
+     "triangles": 8000
+    },
+    {
+     "name": "Cravat",
+     "vertices": 2772,
+     "triangles": 4928
+    },
+    {
+     "name": "GloveL",
+     "vertices": 2779,
+     "triangles": 5499
+    },
+    {
+     "name": "GloveR",
+     "vertices": 2780,
+     "triangles": 5500
+    },
+    {
+     "name": "BootCuffs",
+     "vertices": 1078,
+     "triangles": 1920
+    },
+    {
+     "name": "EyePatch",
+     "vertices": 913,
+     "triangles": 1500
+    },
+    {
+     "name": "Earring",
+     "vertices": 300,
+     "triangles": 600
+    },
+    {
+     "name": "EarringR",
+     "vertices": 300,
+     "triangles": 600
+    },
+    {
+     "name": "HandL",
+     "vertices": 2779,
+     "triangles": 5499
+    },
+    {
+     "name": "Hook",
+     "vertices": 595,
+     "triangles": 1030
+    },
+    {
      "name": "Beard",
      "vertices": 281820,
      "triangles": 236580
@@ -213,8 +288,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 19767,
-     "triangles": 32542
+     "vertices": 16773,
+     "triangles": 27353
     },
     {
      "name": "Coat",
@@ -242,6 +317,81 @@
      "triangles": 796
     },
     {
+     "name": "Bicorne",
+     "vertices": 1637,
+     "triangles": 2514
+    },
+    {
+     "name": "Cap",
+     "vertices": 452,
+     "triangles": 840
+    },
+    {
+     "name": "HairCap",
+     "vertices": 452,
+     "triangles": 840
+    },
+    {
+     "name": "Epaulettes",
+     "vertices": 406,
+     "triangles": 636
+    },
+    {
+     "name": "Waistcoat",
+     "vertices": 1083,
+     "triangles": 1401
+    },
+    {
+     "name": "Neckerchief",
+     "vertices": 1529,
+     "triangles": 2530
+    },
+    {
+     "name": "Cravat",
+     "vertices": 1047,
+     "triangles": 1744
+    },
+    {
+     "name": "GloveL",
+     "vertices": 988,
+     "triangles": 1924
+    },
+    {
+     "name": "GloveR",
+     "vertices": 988,
+     "triangles": 1922
+    },
+    {
+     "name": "BootCuffs",
+     "vertices": 464,
+     "triangles": 784
+    },
+    {
+     "name": "EyePatch",
+     "vertices": 372,
+     "triangles": 525
+    },
+    {
+     "name": "Earring",
+     "vertices": 105,
+     "triangles": 210
+    },
+    {
+     "name": "EarringR",
+     "vertices": 105,
+     "triangles": 210
+    },
+    {
+     "name": "HandL",
+     "vertices": 988,
+     "triangles": 1924
+    },
+    {
+     "name": "Hook",
+     "vertices": 326,
+     "triangles": 538
+    },
+    {
      "name": "Beard",
      "vertices": 47660,
      "triangles": 34900
@@ -253,8 +403,8 @@
    "sections": [
     {
      "name": "Pirate",
-     "vertices": 7518,
-     "triangles": 11217
+     "vertices": 6458,
+     "triangles": 9481
     },
     {
      "name": "Coat",
@@ -280,6 +430,81 @@
      "name": "Sash",
      "vertices": 196,
      "triangles": 284
+    },
+    {
+     "name": "Bicorne",
+     "vertices": 687,
+     "triangles": 966
+    },
+    {
+     "name": "Cap",
+     "vertices": 148,
+     "triangles": 260
+    },
+    {
+     "name": "HairCap",
+     "vertices": 148,
+     "triangles": 260
+    },
+    {
+     "name": "Epaulettes",
+     "vertices": 178,
+     "triangles": 252
+    },
+    {
+     "name": "Waistcoat",
+     "vertices": 567,
+     "triangles": 633
+    },
+    {
+     "name": "Neckerchief",
+     "vertices": 565,
+     "triangles": 827
+    },
+    {
+     "name": "Cravat",
+     "vertices": 399,
+     "triangles": 600
+    },
+    {
+     "name": "GloveL",
+     "vertices": 344,
+     "triangles": 658
+    },
+    {
+     "name": "GloveR",
+     "vertices": 348,
+     "triangles": 660
+    },
+    {
+     "name": "BootCuffs",
+     "vertices": 180,
+     "triangles": 280
+    },
+    {
+     "name": "EyePatch",
+     "vertices": 115,
+     "triangles": 179
+    },
+    {
+     "name": "Earring",
+     "vertices": 36,
+     "triangles": 72
+    },
+    {
+     "name": "EarringR",
+     "vertices": 36,
+     "triangles": 72
+    },
+    {
+     "name": "HandL",
+     "vertices": 344,
+     "triangles": 658
+    },
+    {
+     "name": "Hook",
+     "vertices": 163,
+     "triangles": 250
     }
    ]
   }

@@ -96,6 +96,20 @@ const FDye ScarfColours[] = {
 	{ TEXT("White"), FLinearColor(0.65f, 0.64f, 0.60f), 1.f },
 };
 
+/** The waistcoat's brocade (the gold flowers in it stay gold). */
+const FDye WaistcoatColours[] = {
+	{ TEXT("Burgundy"), FLinearColor(0.20f, 0.02f, 0.03f), 1.f },
+	{ TEXT("Bottle green"), FLinearColor(0.02f, 0.09f, 0.04f), 1.f },
+	{ TEXT("Navy"), FLinearColor(0.015f, 0.025f, 0.10f), 1.f },
+	{ TEXT("Black"), FLinearColor(0.015f, 0.015f, 0.017f), 1.f },
+	{ TEXT("Ivory"), FLinearColor(0.50f, 0.46f, 0.36f), 1.f },
+	{ TEXT("Gold"), FLinearColor(0.42f, 0.27f, 0.05f), 1.f },
+	{ TEXT("Plum"), FLinearColor(0.12f, 0.03f, 0.14f), 1.f },
+};
+
+const TCHAR* HeadwearNames[FPirateLook::NumHeadwear] = { TEXT("Tricorn hat"), TEXT("Headscarf"), TEXT("Captain's bicorne"), TEXT("Knitted cap"), TEXT("No hat") };
+const TCHAR* NeckwearNames[FPirateLook::NumNeckwear] = { TEXT("Neckerchief"), TEXT("Cravat"), TEXT("Open collar") };
+
 FLinearColor DyeParam(const FDye& D)
 {
 	return FLinearColor(D.Colour.R, D.Colour.G, D.Colour.B, D.Amount);
@@ -143,7 +157,11 @@ FLinearColor FPirateLook::ScarfSwatch(int32 I) { return Swatch(ScarfColours[FMat
 FString FPirateLook::ShirtName(int32 I) { return ShirtColours[FMath::Clamp(I, 0, NumShirts() - 1)].Name; }
 FString FPirateLook::TrousersName(int32 I) { return TrouserColours[FMath::Clamp(I, 0, NumTrousers() - 1)].Name; }
 FString FPirateLook::ScarfName(int32 I) { return ScarfColours[FMath::Clamp(I, 0, NumScarves() - 1)].Name; }
-FString FPirateLook::HeadwearName() const { return Headwear == 1 ? TEXT("Headscarf") : TEXT("Tricorn hat"); }
+int32 FPirateLook::NumWaistcoats() { return UE_ARRAY_COUNT(WaistcoatColours); }
+FLinearColor FPirateLook::WaistcoatSwatch(int32 I) { return Swatch(WaistcoatColours[FMath::Clamp(I, 0, NumWaistcoats() - 1)].Colour, 1.6f); }
+FString FPirateLook::WaistcoatName(int32 I) { return WaistcoatColours[FMath::Clamp(I, 0, NumWaistcoats() - 1)].Name; }
+FString FPirateLook::HeadwearName(int32 I) { return HeadwearNames[FMath::Clamp(I, 0, NumHeadwear - 1)]; }
+FString FPirateLook::NeckwearName(int32 I) { return NeckwearNames[FMath::Clamp(I, 0, NumNeckwear - 1)]; }
 FString FPirateLook::CoatCutName() const { return CoatCut == 1 ? TEXT("Short coat") : TEXT("Long coat"); }
 
 FString FPirateLook::WeightName() const
@@ -178,11 +196,16 @@ void FPirateLook::Sanitize()
 	Skin = FMath::Clamp(Skin, 0, NumSkins() - 1);
 	Hair = FMath::Clamp(Hair, 0, NumHairs() - 1);
 	Coat = FMath::Clamp(Coat, 0, NumCoats() - 1);
-	Headwear = FMath::Clamp(Headwear, 0, 1);
+	Headwear = FMath::Clamp(Headwear, 0, NumHeadwear - 1);
 	CoatCut = FMath::Clamp(CoatCut, 0, 1);
 	Shirt = FMath::Clamp(Shirt, 0, NumShirts() - 1);
 	Trousers = FMath::Clamp(Trousers, 0, NumTrousers() - 1);
 	Scarf = FMath::Clamp(Scarf, 0, NumScarves() - 1);
+	Waistcoat = FMath::Clamp(Waistcoat, 0, NumWaistcoats() - 1);
+	Neckwear = FMath::Clamp(Neckwear, 0, NumNeckwear - 1);
+	Boots = FMath::Clamp(Boots, 0, 1);
+	EyePatch = HasEyePatch() ? 1 : 0; // (a save from before there was a choice keeps what it showed)
+	Earrings = FMath::Clamp(Earrings, 0, 2);
 }
 
 FPirateLook FPirateLook::Random(FRandomStream& Rand)
@@ -197,10 +220,39 @@ FPirateLook FPirateLook::Random(FRandomStream& Rand)
 	L.Skin = Rand.RandRange(0, NumSkins() - 1);
 	L.Hair = Rand.RandRange(0, NumHairs() - 1);
 	L.Coat = Rand.RandRange(0, NumCoats() - 1);
-	// (so not every pirate dresses alike: about a third in a headscarf, a third in a short coat, two in five with a sash)
-	L.Headwear = Rand.FRand() < 0.35f ? 1 : 0;
+	// (so not every pirate dresses alike, and the grander things are rarer)
+	auto Pick = [&Rand](std::initializer_list<float> Odds)
+	{
+		float Total = 0.f;
+		for (float O : Odds)
+		{
+			Total += O;
+		}
+		float R = Rand.FRand() * Total;
+		int32 i = 0;
+		for (float O : Odds)
+		{
+			if (R < O)
+			{
+				return i;
+			}
+			R -= O;
+			++i;
+		}
+		return i - 1;
+	};
+	L.Headwear = Pick({ 0.30f, 0.20f, 0.14f, 0.20f, 0.16f }); // tricorn, headscarf, bicorne, cap, none
 	L.CoatCut = Rand.FRand() < 0.35f ? 1 : 0;
+	L.bEpaulettes = Rand.FRand() < (L.Headwear == 2 ? 0.6f : 0.12f);
+	L.bWaistcoat = Rand.FRand() < 0.4f;
+	L.Waistcoat = Rand.RandRange(0, NumWaistcoats() - 1);
+	L.Neckwear = Pick({ 0.5f, 0.28f, 0.22f });
 	L.bSash = Rand.FRand() < 0.4f;
+	L.bGloves = Rand.FRand() < 0.3f;
+	L.Boots = Rand.FRand() < 0.35f ? 1 : 0;
+	L.EyePatch = Rand.FRand() < 0.3f ? 1 : 0;
+	L.Earrings = Pick({ 0.35f, 0.4f, 0.25f });
+	L.bHook = Rand.FRand() < 0.12f;
 	L.Shirt = Rand.RandRange(0, NumShirts() - 1);
 	L.Trousers = Rand.RandRange(0, NumTrousers() - 1);
 	L.Scarf = Rand.RandRange(0, NumScarves() - 1);
@@ -256,6 +308,7 @@ UPirateLookComponent::FShown UPirateLookComponent::Wanted(const FPirateLook& L)
 	S.Shirt = DyeParam(ShirtColours[L.Shirt]);
 	S.Trousers = DyeParam(TrouserColours[L.Trousers]);
 	S.Scarf = DyeParam(ScarfColours[L.Scarf]);
+	S.Waistcoat = DyeParam(WaistcoatColours[L.Waistcoat]);
 	return S;
 }
 
@@ -285,10 +338,11 @@ void UPirateLookComponent::TickComponent(float DeltaTime, ELevelTick TickType, F
 	EaseC(Shown.Shirt, W.Shirt);
 	EaseC(Shown.Trousers, W.Trousers);
 	EaseC(Shown.Scarf, W.Scarf);
+	EaseC(Shown.Waistcoat, W.Waistcoat);
 	Apply();
 	bSettled = Shown.Female == W.Female && Shown.Scale == W.Scale && Shown.Weight == W.Weight && Shown.Muscle == W.Muscle && Shown.Beard == W.Beard
 		&& Shown.Grey == W.Grey && Shown.CoatAmount == W.CoatAmount && Shown.Skin == W.Skin && Shown.Hair == W.Hair
-		&& Shown.Shirt == W.Shirt && Shown.Trousers == W.Trousers && Shown.Scarf == W.Scarf;
+		&& Shown.Shirt == W.Shirt && Shown.Trousers == W.Trousers && Shown.Scarf == W.Scarf && Shown.Waistcoat == W.Waistcoat;
 }
 
 void UPirateLookComponent::Apply()
@@ -308,7 +362,7 @@ void UPirateLookComponent::Apply()
 
 	// The colours: parameters of the mesh's own material instances (made the first time).
 	static const FName Skin(TEXT("LookSkin")), Hair(TEXT("LookHair")), Coat(TEXT("LookCoat")), Extra(TEXT("LookExtra"));
-	static const FName Shirt(TEXT("LookShirt")), Trousers(TEXT("LookTrousers")), Scarf(TEXT("LookScarf"));
+	static const FName Shirt(TEXT("LookShirt")), Trousers(TEXT("LookTrousers")), Scarf(TEXT("LookScarf")), Waistcoat(TEXT("LookWaistcoat"));
 	for (int32 i = 0; i < M->GetNumMaterials(); ++i)
 	{
 		UMaterialInterface* Mat = M->GetMaterial(i);
@@ -326,6 +380,7 @@ void UPirateLookComponent::Apply()
 			Mid->SetVectorParameterValue(Shirt, Shown.Shirt);
 			Mid->SetVectorParameterValue(Trousers, Shown.Trousers);
 			Mid->SetVectorParameterValue(Scarf, Shown.Scarf);
+			Mid->SetVectorParameterValue(Waistcoat, Shown.Waistcoat);
 		}
 	}
 	ApplyClothes(M);
@@ -359,30 +414,50 @@ void UPirateLookComponent::Apply()
 
 void UPirateLookComponent::ApplyClothes(USkeletalMeshComponent* M)
 {
-	const int32 Want = (Target.Headwear == 1 ? 1 : 0) | (Target.CoatCut == 1 ? 2 : 0) | (Target.bSash ? 4 : 0);
-	const FSkeletalMeshRenderData* RenderData = M->GetSkinnedAsset() ? M->GetSkinnedAsset()->GetResourceForRendering() : nullptr;
-	if (Want == AppliedClothes || !RenderData)
-	{
-		return;
-	}
-	// Each piece is a material slot of its own (OceanWorldAssetBuilder's Blender pirate), in every LOD that has it.
+	// Each piece is a material slot of its own (export_unreal.py's sections), in every LOD; shown or not by the look.
 	struct FPiece
 	{
 		const TCHAR* Slot;
 		bool bShow;
 	};
+	const FPirateLook& L = Target;
 	const FPiece Pieces[] = {
-		{ TEXT("Hat"), (Want & 1) == 0 },
-		{ TEXT("Bandana"), (Want & 1) != 0 },
-		{ TEXT("CoatSkirt"), (Want & 2) == 0 },
-		{ TEXT("Sash"), (Want & 4) != 0 },
+		{ TEXT("Hat"), L.Headwear == 0 },
+		{ TEXT("Bandana"), L.Headwear == 1 },
+		{ TEXT("Bicorne"), L.Headwear == 2 },
+		{ TEXT("Cap"), L.Headwear == 3 },
+		{ TEXT("HairCap"), L.Headwear == 4 },
+		{ TEXT("CoatSkirt"), L.CoatCut == 0 },
+		{ TEXT("Epaulettes"), L.bEpaulettes },
+		{ TEXT("Waistcoat"), L.bWaistcoat },
+		{ TEXT("Neckerchief"), L.Neckwear == 0 },
+		{ TEXT("Cravat"), L.Neckwear == 1 },
+		{ TEXT("Sash"), L.bSash },
+		{ TEXT("GloveL"), L.bGloves && !L.bHook },
+		{ TEXT("GloveR"), L.bGloves },
+		{ TEXT("BootCuffs"), L.Boots == 1 },
+		{ TEXT("EyePatch"), L.HasEyePatch() },
+		{ TEXT("Earring"), L.Earrings >= 1 },
+		{ TEXT("EarringR"), L.Earrings >= 2 },
+		{ TEXT("HandL"), !L.bHook },
+		{ TEXT("Hook"), L.bHook },
 	};
+	int64 Want = 0;
+	for (int32 i = 0; i < UE_ARRAY_COUNT(Pieces); ++i)
+	{
+		Want |= Pieces[i].bShow ? (int64(1) << i) : 0;
+	}
+	const FSkeletalMeshRenderData* RenderData = M->GetSkinnedAsset() ? M->GetSkinnedAsset()->GetResourceForRendering() : nullptr;
+	if (Want == AppliedClothes || !RenderData)
+	{
+		return;
+	}
 	for (const FPiece& Piece : Pieces)
 	{
 		const int32 Slot = M->GetMaterialIndex(FName(Piece.Slot));
 		if (Slot == INDEX_NONE)
 		{
-			continue;
+			continue; // (a mesh from before that piece was made)
 		}
 		for (int32 Lod = 0; Lod < RenderData->LODRenderData.Num(); ++Lod)
 		{

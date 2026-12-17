@@ -6316,6 +6316,7 @@ void AProceduralOceanWorld::BeginCharacterView()
 	if (!bCharacterView)
 	{
 		CharacterViewYaw = 0.f;
+		CharacterViewFocus = 0;
 	}
 	bCharacterView = true;
 	PlaceCharacterCamera(true);
@@ -6342,6 +6343,12 @@ void AProceduralOceanWorld::TurnCharacterView(float DeltaYaw)
 	PlaceCharacterCamera(false);
 }
 
+void AProceduralOceanWorld::FocusCharacterView(int32 Part)
+{
+	CharacterViewFocus = FMath::Clamp(Part, 0, 2);
+	PlaceCharacterCamera(false);
+}
+
 void AProceduralOceanWorld::PlaceCharacterCamera(bool bJump)
 {
 	APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
@@ -6360,9 +6367,18 @@ void AProceduralOceanWorld::PlaceCharacterCamera(bool bJump)
 	const FRotator Rot(-6.f, Yaw, 0.f);
 	const FVector Fwd = Rot.Vector();
 	const FVector Right = FRotator(0.f, Yaw + 90.f, 0.f).Vector();
-	// He stands in the left of the screen (the page is on the right), hat to boots between the title and the rail.
-	const double Dist = 800.0 * FMath::Max(Scale, 0.9f);
-	const FVector Aim = Feet + FVector(0, 0, 97.0 * Scale) + Right * (0.30 * Dist * FMath::Tan(FMath::DegreesToRadians(20.0)) * 2.0);
+	// He stands in the left of the screen (the page is on the right), hat to boots between the title and the rail; or,
+	// for the page's Head and Coat tabs, closer: his head and shoulders, or his coat.
+	static const double FocusDist[] = { 800.0, 300.0, 470.0 };
+	static const double FocusHeight[] = { 97.0, 160.0, 128.0 };
+	const int32 Focus = FMath::Clamp(CharacterViewFocus, 0, 2);
+	const double Dist = FocusDist[Focus] * FMath::Max(Scale, 0.9f);
+	FVector Aim = Feet + FVector(0, 0, FocusHeight[Focus] * Scale) + Right * (0.30 * Dist * FMath::Tan(FMath::DegreesToRadians(20.0)) * 2.0);
+	if (!bJump && !CharacterViewAim.IsZero())
+	{
+		Aim = FMath::VInterpTo(CharacterViewAim, Aim, GetWorld()->GetDeltaSeconds(), 8.f);
+	}
+	CharacterViewAim = Aim;
 	FVector Loc = Aim - Fwd * Dist;
 	// Not inside a hill (a trace would stop at every blade of grass): above the ground and the sea there.
 	if (Generator.IsValid())

@@ -142,4 +142,22 @@ namespace OceanBuildings
 
 	/** The vertex colour of a face made of S. */
 	inline FColor Surf(uint8 R, uint8 G, uint8 B, ESurf S) { return FColor(R, G, B, uint8(int32(S) * 16 + 8)); }
+
+	/**
+	 * The surface textures of M_OW_Buildings (OceanBuildingTextures.cpp): one slice of a texture array for each kind of
+	 * surface with a pattern, baked so that they tile, and filter and mip properly far off. A slice spans TileMetres() of
+	 * the face (of the world, for paving). Its colour is a multiplier of the face's colour (in sRGB, stored halved), its
+	 * alpha the relief (0 in the deepest joint, 1 on the tops); the second array holds the matching normal maps.
+	 */
+	namespace SurfaceTextures
+	{
+		enum ESlice : int32 { Plaster, Ashlar, Rubble, Planks, Timber, Thatch, Tiles, Shingles, Cobbles, Dirt, Turf, NumSlices };
+		constexpr int32 Size = 1024;
+		INTROUNREALPROJECT_API double TileMetres(int32 Slice);
+		/** One slice: Size x Size pixels of each, rows from V = 0 (BGRA). */
+		INTROUNREALPROJECT_API void Bake(int32 Slice, TArray<FColor>& OutColour, TArray<FColor>& OutNormal);
+		/** /Game/OceanWorld/Textures/<name>. */
+		inline const TCHAR* ColourName() { return TEXT("TA_OW_Buildings"); }
+		inline const TCHAR* NormalName() { return TEXT("TA_OW_Buildings_N"); }
+	}
 }

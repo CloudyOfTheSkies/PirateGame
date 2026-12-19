@@ -9,6 +9,7 @@
 #include "ProceduralOceanWorld.h"
 #include "ProcPirate.h"
 #include "ProcFarTrees.h"
+#include "OceanBuildingKit.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Misc/PackageName.h"
@@ -3437,6 +3438,8 @@ bool BuildAll()
 	}
 	// The woods past where the trees are drawn.
 	BuildFarTrees();
+	// The settlements' buildings.
+	BuildSettlements();
 	// The pirate (its own step, so -run=OceanWorld -Pirate can rebuild just him).
 	BuildPirate(FString(), true);
 	if (FPaths::FileExists(FPaths::ProjectDir() / TEXT("SourceArt/Pirate/ToUnreal/Pirate.json")))
@@ -3514,6 +3517,367 @@ return lerp(c, float3(0.62, 0.65, 0.68), saturate(snow) * top);
 	{
 		GShaderCompilingManager->FinishAllCompilation();
 	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The settlements' buildings
+// ---------------------------------------------------------------------------------------------------------
+
+namespace
+{
+/**
+ * M_OW_Buildings: every face of the building kit (OceanBuildingKit.h). The vertex colour is the colour, its alpha says
+ * what the face is made of (OceanBuildings::ESurf), and UV0 runs in metres along the face, so the material draws each
+ * surface's pattern itself: lime plaster, cut stone in courses, rubble, boards, beams, thatch, clay tiles, shingles,
+ * glass, iron, cloth, cobbles and earth (those two laid out on the world, so neighbouring squares of paving match). A
+ * relief from the pattern bends the normal (no tangents needed). Painted faces take one of a palette per building.
+ * Windows and fires glow at night ("Night", set by the world), and roofs whiten with frost in the cold.
+ */
+const TCHAR* BuildingHLSL = TEXT(R"(
+struct FBld
+{
+	float H2(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+	float N2(float2 p)
+	{
+		float2 i = floor(p);
+		float2 f = frac(p);
+		f = f * f * (3.0 - 2.0 * f);
+		return lerp(lerp(H2(i), H2(i + float2(1, 0)), f.x), lerp(H2(i + float2(0, 1)), H2(i + float2(1, 1)), f.x), f.y);
+	}
+	float Fbm(float2 p) { return N2(p) * 0.5 + N2(p * 2.03 + 1.7) * 0.3 + N2(p * 4.11 + 3.1) * 0.2; }
+	// Distance to the nearest and second nearest of a jittered grid of points, and the nearest one's random.
+	float3 Vor(float2 p)
+	{
+		float2 i = floor(p);
+		float2 f = frac(p);
+		float d1 = 8.0, d2 = 8.0, id = 0.0;
+		for (int y = -1; y <= 1; y++)
+		{
+			for (int x = -1; x <= 1; x++)
+			{
+				float2 o = float2(x, y);
+				float2 r = o + float2(H2(i + o), H2(i + o + 17.0)) * 0.8 + 0.1 - f;
+				float d = dot(r, r);
+				if (d < d1) { d2 = d1; d1 = d; id = H2(i + o + 3.3); }
+				else if (d < d2) { d2 = d; }
+			}
+		}
+		return float3(sqrt(d1), sqrt(d2), id);
+	}
+	float3 Pal(int fam, float pick)
+	{
+		float3 c;
+		if (fam == 0)
+		{
+			c = pick < 0.22 ? float3(236, 230, 214) : (pick < 0.36 ? float3(234, 214, 168) : (pick < 0.5 ? float3(214, 172, 102) : (pick < 0.62 ? float3(170, 198, 210)
+				: (pick < 0.74 ? float3(222, 170, 152) : (pick < 0.86 ? float3(182, 208, 172) : float3(236, 222, 148))))));
+		}
+		else if (fam == 1)
+		{
+			c = pick < 0.4 ? float3(234, 228, 210) : (pick < 0.7 ? float3(230, 216, 184) : float3(222, 198, 152));
+		}
+		else if (fam == 2)
+		{
+			c = pick < 0.35 ? float3(128, 40, 30) : (pick < 0.55 ? float3(108, 36, 30) : (pick < 0.7 ? float3(186, 136, 60) : (pick < 0.85 ? float3(72, 54, 40) : float3(212, 210, 200))));
+		}
+		else if (fam == 3)
+		{
+			c = pick < 0.2 ? float3(52, 96, 62) : (pick < 0.4 ? float3(48, 84, 126) : (pick < 0.58 ? float3(122, 42, 36) : (pick < 0.74 ? float3(98, 64, 38)
+				: (pick < 0.9 ? float3(40, 104, 104) : float3(112, 114, 110)))));
+		}
+		else
+		{
+			c = pick < 0.3 ? float3(172, 46, 40) : (pick < 0.55 ? float3(52, 82, 142) : (pick < 0.8 ? float3(62, 122, 66) : float3(202, 152, 52)));
+		}
+		return pow(c / 255.0, 2.2);
+	}
+};
+FBld B;
+int c = (int)floor(A * 255.0 / 16.0 + 0.01);
+float3 base = pow(saturate(VC), 2.2);
+float2 uv = UV;
+float3 n = normalize(N);
+float px = max(length(ddx(uv)), length(ddy(uv)));
+float fine = saturate(1.5 - px * 12.0);
+float h = 0.0;
+float rough = 0.85;
+float metal = 0.0;
+float3 emis = 0.0;
+if (c == 14)
+{
+	// Paint: this building's colour from the palette the face names.
+	int fam = (int)round(VC.r * 255.0);
+	base = B.Pal(fam, frac(R * 7.13 + fam * 0.371));
+	c = VC.g > 0.5 ? 3 : 0;
+}
+if (c == 0)
+{
+	float m = B.Fbm(uv * 3.0);
+	base *= lerp(0.88, 1.05, m);
+	float vert = 1.0 - abs(n.z);
+	base *= lerp(1.0, lerp(0.8, 1.0, saturate(uv.y / 0.8)), vert); // grime at the foot of the walls
+	h = (m - 0.5) * 0.004;
+	rough = 0.9;
+}
+else if (c == 1)
+{
+	float rowH = 0.42;
+	float row = floor(uv.y / rowH);
+	float bw = 0.6 + 0.35 * B.H2(float2(row, 7.7));
+	float bx = (uv.x + B.H2(float2(row, 3.1)) * 0.9) / bw;
+	float fx = frac(bx), fy = frac(uv.y / rowH);
+	float edge = min(min(fx, 1.0 - fx) * bw, min(fy, 1.0 - fy) * rowH);
+	float joint = smoothstep(0.01, 0.028, edge);
+	base *= lerp(0.82, 1.1, B.H2(float2(floor(bx), row))) * lerp(0.55, 1.0, joint) * lerp(0.92, 1.04, B.N2(uv * 7.0));
+	h = (joint - 1.0) * 0.012 + (B.N2(uv * 9.0) - 0.5) * 0.003;
+	rough = 0.88;
+}
+else if (c == 2)
+{
+	float3 v = B.Vor(uv * 3.2);
+	float joint = smoothstep(0.02, 0.1, v.y - v.x);
+	base *= lerp(0.72, 1.15, v.z) * lerp(0.5, 1.0, joint);
+	h = (joint - 1.0) * 0.02 + (1.0 - v.x) * 0.01;
+	rough = 0.92;
+}
+else if (c == 3)
+{
+	float bv = uv.y / 0.2;
+	float b = floor(bv);
+	float fv = frac(bv);
+	float seam = smoothstep(0.0, 0.07, min(fv, 1.0 - fv));
+	float grain = B.N2(float2(uv.x * 1.5 + b * 13.1, fv * 8.0 + b));
+	float butt = smoothstep(0.0, 0.01, abs(frac(uv.x / 2.4 + B.H2(float2(b, 9.0))) - 0.5) - 0.495) ;
+	base *= lerp(0.8, 1.12, B.H2(float2(b, 1.7))) * lerp(0.88, 1.06, grain) * lerp(0.55, 1.0, seam);
+	h = (seam - 1.0) * 0.006;
+	rough = 0.8;
+}
+else if (c == 4)
+{
+	float grain = B.N2(float2(uv.x * 2.0, uv.y * 30.0)) * 0.6 + B.N2(float2(uv.x * 0.7, uv.y * 80.0)) * 0.4;
+	base *= lerp(0.82, 1.12, grain);
+	h = (grain - 0.5) * 0.002;
+	rough = 0.75;
+}
+else if (c == 5)
+{
+	float strands = B.N2(float2(uv.x * 60.0, uv.y * 2.0));
+	float course = frac(uv.y / 0.35);
+	base *= lerp(0.72, 1.1, strands) * lerp(0.8, 1.0, smoothstep(0.0, 0.3, course)) * lerp(0.9, 1.05, B.Fbm(uv * 0.8));
+	h = (strands - 0.5) * 0.01 + course * 0.02;
+	rough = 0.96;
+}
+else if (c == 6)
+{
+	float rows = uv.y / 0.3;
+	float row = floor(rows);
+	float fr = frac(rows);
+	float shift = frac(row * 0.5) * 0.22;
+	float a = (uv.x + shift) / 0.22;
+	float barrel = sin(frac(a) * 3.14159);
+	base *= lerp(0.68, 1.08, barrel) * lerp(0.72, 1.0, smoothstep(0.0, 0.25, fr)) * lerp(0.86, 1.1, B.H2(float2(floor(a), row)));
+	h = barrel * 0.025 + fr * 0.015;
+	rough = 0.7;
+}
+else if (c == 7)
+{
+	float rows = uv.y / 0.22;
+	float row = floor(rows);
+	float fr = frac(rows);
+	float sx = (uv.x + B.H2(float2(row, 5.3)) * 0.2) / 0.18;
+	float gap = smoothstep(0.0, 0.08, min(frac(sx), 1.0 - frac(sx)));
+	base *= lerp(0.76, 1.12, B.H2(float2(floor(sx), row))) * lerp(0.68, 1.0, gap) * lerp(0.8, 1.0, smoothstep(0.0, 0.2, fr));
+	h = fr * 0.012 + (gap - 1.0) * 0.005;
+	rough = 0.75;
+}
+else if (c == 8)
+{
+	// Leaded glass: dark and glossy by day; at night some windows are lit.
+	float2 pane = floor(uv / float2(0.9, 1.3));
+	float lit = step(0.42, B.H2(pane + floor(R * 97.0)));
+	emis = float3(1.0, 0.6, 0.26) * lit * Night * 3.0;
+	base *= 0.6;
+	rough = 0.1;
+}
+else if (c == 9)
+{
+	base *= lerp(0.82, 1.1, B.N2(uv * 20.0));
+	rough = 0.45;
+	metal = 0.75;
+}
+else if (c == 10)
+{
+	base *= lerp(0.9, 1.05, B.N2(uv * 120.0));
+	rough = 0.95;
+}
+else if (c == 11)
+{
+	// Fire, candles and lanterns: a flicker, and much brighter at night.
+	float flick = 0.78 + 0.22 * sin(T * 9.0 + R * 40.0) * sin(T * 5.3 + R * 13.0);
+	emis = base * (0.8 + 9.0 * Night) * flick;
+	base *= 0.3;
+	rough = 1.0;
+}
+else if (c == 12)
+{
+	float3 v = B.Vor(W.xy * 4.0 / 0.19);
+	float stone = smoothstep(0.0, 0.3, v.y - v.x);
+	base *= lerp(0.68, 1.15, v.z) * lerp(0.35, 1.0, stone);
+	h = stone * 0.02;
+	rough = 0.85;
+}
+else if (c == 13)
+{
+	float m = B.Fbm(W.xy * 4.0 * 1.6);
+	float grit = B.N2(W.xy * 4.0 * 14.0);
+	float ruts = B.N2(W.xy * 4.0 * float2(0.3, 3.0));
+	base *= lerp(0.6, 1.25, m) * lerp(0.85, 1.08, ruts) * lerp(0.85, 1.1, grit);
+	h = (m - 0.5) * 0.012;
+	rough = 0.95;
+}
+else if (c == 15)
+{
+	float m = B.Fbm(uv * 6.0);
+	base *= lerp(0.72, 1.2, m);
+	h = (m - 0.5) * 0.02;
+	rough = 0.95;
+}
+// Frost and snow on what faces up, in the cold.
+float up = saturate(n.z * 2.0 - 0.6);
+base = lerp(base, float3(0.74, 0.77, 0.82), saturate(Frost) * up * 0.85);
+// Each building a little different.
+base *= lerp(0.94, 1.06, frac(R * 3.71));
+// The relief, as a bent normal (heights in metres, positions in cm).
+float hc = h * 100.0 * fine;
+float3 dpdx = ddx(WP);
+float3 dpdy = ddy(WP);
+float3 r1 = cross(dpdy, n);
+float3 r2 = cross(n, dpdx);
+float det = dot(dpdx, r1);
+float3 g = sign(det) * (ddx(hc) * r1 + ddy(hc) * r2);
+Normal = normalize(abs(det) * n - g);
+Roughness = rough;
+Metallic = metal;
+Emissive = emis;
+return base;
+)");
+}
+
+UMaterial* BuildBuildingMaterial()
+{
+	UMaterial* M = BeginMaterial(OceanBuildings::MaterialName());
+	FGraph G(M);
+	auto* VC = G.Add<UMaterialExpressionVertexColor>();
+	auto* Frost = (GWeather && GWeather->GetParameterId(TEXT("Frost")).IsValid()) ? G.Weather(TEXT("Frost")) : G.Scalar(TEXT("Frost"), 0.f);
+	UMaterialExpressionCustom* C = G.Custom(TEXT("Buildings"), BuildingHLSL, CMOT_Float3, {
+		{ TEXT("VC"), VC, 0 },
+		{ TEXT("A"), VC, 4 },
+		{ TEXT("UV"), G.Add<UMaterialExpressionTextureCoordinate>(), 0 },
+		{ TEXT("N"), G.Add<UMaterialExpressionVertexNormalWS>(), 0 },
+		{ TEXT("WP"), G.WorldPos(WPT_CameraRelative), 0 },
+		{ TEXT("W"), G.FracWorld(400.0), 0 },
+		{ TEXT("R"), G.Add<UMaterialExpressionPerInstanceRandom>(), 0 },
+		{ TEXT("T"), G.Add<UMaterialExpressionTime>(), 0 },
+		{ TEXT("Night"), G.Scalar(TEXT("Night"), 0.f), 0 },
+		{ TEXT("Frost"), Frost, 0 },
+	}, { { TEXT("Roughness"), CMOT_Float1 }, { TEXT("Metallic"), CMOT_Float1 }, { TEXT("Normal"), CMOT_Float3 }, { TEXT("Emissive"), CMOT_Float3 } });
+	G.Data()->BaseColor.Connect(0, C);
+	G.Data()->Roughness.Connect(1, C);
+	G.Data()->Metallic.Connect(2, C);
+	G.Data()->Normal.Connect(3, C);
+	G.Data()->EmissiveColor.Connect(4, C);
+	M->bTangentSpaceNormal = false;
+	FinishMaterial(M, true);
+	return M;
+}
+
+/** M_OW_FarBuildings: the far stand-ins, coloured by their instances (custom data 0-2), with lit windows at night (3). */
+UMaterial* BuildFarBuildingMaterial()
+{
+	UMaterial* M = BeginMaterial(OceanBuildings::FarMaterialName());
+	FGraph G(M);
+	TArray<UMaterialExpression*> Data;
+	for (int32 i = 0; i < 4; ++i)
+	{
+		auto* D = G.Add<UMaterialExpressionPerInstanceCustomData>();
+		D->DataIndex = i;
+		D->ConstDefaultValue = i < 3 ? 0.6f : 0.f;
+		Data.Add(D);
+	}
+	auto* Frost = (GWeather && GWeather->GetParameterId(TEXT("Frost")).IsValid()) ? G.Weather(TEXT("Frost")) : G.Scalar(TEXT("Frost"), 0.f);
+	UMaterialExpressionCustom* C = G.Custom(TEXT("Far buildings"), TEXT(R"(
+float3 n = normalize(N);
+float3 c = float3(Cr, Cg, Cb);
+float vert = 1.0 - abs(n.z);
+// Walls darker at their foot, roofs a touch lighter on top.
+c *= lerp(1.0, 0.85, vert * 0.3);
+c = lerp(c, float3(0.74, 0.77, 0.82), saturate(Frost) * saturate(n.z * 2.0 - 0.6) * 0.8);
+Emissive = float3(1.0, 0.6, 0.26) * Win * Night * vert * 0.5;
+return c;
+)"), CMOT_Float3, {
+		{ TEXT("Cr"), Data[0], 0 },
+		{ TEXT("Cg"), Data[1], 0 },
+		{ TEXT("Cb"), Data[2], 0 },
+		{ TEXT("Win"), Data[3], 0 },
+		{ TEXT("N"), G.Add<UMaterialExpressionVertexNormalWS>(), 0 },
+		{ TEXT("Night"), G.Scalar(TEXT("Night"), 0.f), 0 },
+		{ TEXT("Frost"), Frost, 0 },
+	}, { { TEXT("Emissive"), CMOT_Float3 } });
+	G.Data()->BaseColor.Connect(0, C);
+	G.Data()->EmissiveColor.Connect(1, C);
+	G.Data()->Roughness.Connect(0, G.Scalar(TEXT("Roughness"), 0.9f));
+	FinishMaterial(M, true);
+	return M;
+}
+
+bool BuildSettlements()
+{
+	if (!GWeather)
+	{
+		GWeather = LoadAsset<UMaterialParameterCollection>(*(FString(MaterialDir) / TEXT("MPC_OW_Weather.MPC_OW_Weather")));
+	}
+	const double T0 = FPlatformTime::Seconds();
+	UMaterial* M = BuildBuildingMaterial();
+	UMaterial* Far = BuildFarBuildingMaterial();
+	const TArray<OceanBuildings::FMeshDef>& Cat = OceanBuildings::Catalogue();
+	FMeshOptions Opt;
+	int32 Tris = 0;
+	for (int32 i = 0; i < Cat.Num(); ++i)
+	{
+		const FProcModel Model = OceanBuildings::Build(i);
+		Tris += Model.NumTriangles();
+		FMeshOptions O = Opt;
+		const OceanBuildings::EKind K = Cat[i].Kind;
+		if (K == OceanBuildings::EKind::LaneCobble || K == OceanBuildings::EKind::LaneDirt || K == OceanBuildings::EKind::Plaza)
+		{
+			O.DistanceFieldScale = 0.f; // (flat paving: nothing for the distance fields)
+		}
+		MakeMesh(Cat[i].Name, Model, { M }, O);
+	}
+	FMeshOptions FarOpt;
+	FarOpt.bNanite = false; // (a dozen triangles each; and the instances' colours are their custom data)
+	FarOpt.DistanceFieldScale = 0.f;
+	for (int32 s = 0; s < OceanBuildings::NumFarShapes; ++s)
+	{
+		MakeMesh(OceanBuildings::FarMeshName(s), OceanBuildings::BuildFar(s), { Far }, FarOpt);
+	}
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	for (UMaterial* Mat : { M, Far })
+	{
+		if (const FMaterialResource* Res = Mat->GetMaterialResource(GMaxRHIShaderPlatform))
+		{
+			for (const FString& Err : Res->GetCompileErrors())
+			{
+				UE_LOG(LogOceanWorldBuild, Error, TEXT("%s: %s"), *Mat->GetName(), *Err);
+			}
+		}
+	}
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Settlements: %d building meshes (%d triangles in all) and %d far shapes built in %.1fs"), Cat.Num(), Tris,
+		OceanBuildings::NumFarShapes, FPlatformTime::Seconds() - T0);
 	return true;
 }
 

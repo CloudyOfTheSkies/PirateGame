@@ -38,7 +38,8 @@ public:
 	static int32 NumZoomLevels();
 
 	/** Paints the corner chart or the big one over Geometry (the chart widgets call this). */
-	int32 PaintChart(bool bBigChart, const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer) const;
+	int32 PaintChart(bool bBigChart, const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer, const FPaintArgs* Args = nullptr,
+		const FSlateRect* Cull = nullptr) const;
 
 protected:
 	virtual TSharedRef<SWidget> RebuildWidget() override;
@@ -46,6 +47,14 @@ protected:
 	virtual void NativeTick(const FGeometry& MyGeometry, float InDeltaTime) override;
 
 private:
+	/** A settlement on a chart: where (cm), its tier, its name, and whether its name is written by it. */
+	struct FChartTown
+	{
+		FVector2D At = FVector2D::ZeroVector;
+		uint8 Tier = 0;
+		bool bLabel = false;
+		FString Name;
+	};
 	/** A chart's pixels, worked out on a worker thread. Row 0 is the north edge. */
 	struct FChartPixels
 	{
@@ -53,6 +62,7 @@ private:
 		int32 W = 0, H = 0;
 		FVector2D Center = FVector2D::ZeroVector; // cm
 		double CmPerPx = 1.0;
+		TArray<FChartTown> Towns;
 	};
 	struct FChart
 	{
@@ -62,12 +72,16 @@ private:
 		double CmPerPx = 1.0;
 		int32 W = 0, H = 0;
 		mutable FSlateBrush Brush;
+		TArray<FChartTown> Towns;
 		// What is being drawn.
 		bool bBusy = false;
 		UE::Tasks::TTask<TSharedPtr<FChartPixels>> Task;
 		double BusyCmPerPx = 0.0;
 	};
-	static TSharedPtr<FChartPixels> DrawPixels(TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> Gen, FVector2D Center, double CmPerPx, int32 W, int32 H);
+	static TSharedPtr<FChartPixels> DrawPixels(TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> Gen, FVector2D Center, double CmPerPx, int32 W, int32 H,
+		bool bBigChart);
+	/** The settlements' names written on the big chart (one text each, kept while it is shown). */
+	mutable TMap<FString, TSharedPtr<SPixelText>> TownLabels;
 	/** Starts drawing a chart again when the player has moved too near its edge, or it is at another zoom. */
 	void KeepChart(int32 Index, const FVector& Player, double ViewWidthCm, int32 ViewW, int32 ViewH, double Spare);
 	/** The big map's width (cm) at the zoom it is at, and where its middle is (the player, or the middle of the world

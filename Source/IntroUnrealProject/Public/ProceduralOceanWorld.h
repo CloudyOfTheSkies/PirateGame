@@ -495,6 +495,12 @@ public:
 	bool IsBigMapShown() const;
 
 	/**
+	 * The settlement the player is in (within its reach), if any: for the map's line of text and the welcome. See
+	 * OceanSettlements.h.
+	 */
+	bool GetSettlementHere(struct FOceanSettlement& Out) const;
+
+	/**
 	 * How far the land, plants, caves and wrecks are drawn (m, MinRenderDistanceM..MaxRenderDistanceM); the sea and the
 	 * sky always reach the horizon, and a short distance thickens the haze so the land fades out instead of ending.
 	 * Kept in the save (the Settings screen of the menu changes it).
@@ -769,6 +775,31 @@ private:
 	TSharedPtr<class FOceanFarTrees> FarTrees;
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UActorComponent>> FarTreeComponents;
+
+	// --- settlements (OceanSettlements.h) ---
+	/** The hamlets, villages, towns and cities round the view: their buildings near, blocks far off (OceanSettlementStream.h). */
+	TSharedPtr<class FOceanSettlementStream> Settlements;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UActorComponent>> SettlementComponents;
+	void UpdateSettlements(const FVector& View);
+	/** Welcomes the player to a settlement, and brings its people out (game worlds only). */
+	void UpdateTownLife(float DeltaSeconds);
+	void ClearTownsfolk();
+	TArray<TWeakObjectPtr<class AOceanTownsfolk>> Townsfolk;
+	uint64 TownsfolkFor = 0;
+	uint64 WelcomedTo = 0;
+	uint64 HereId = 0;
+	double NextTownCheck = 0.0;
+	/** /town [go] [hamlet|village|town|city] */
+	void RunTownCommand(const TArray<FString>& Words, TArray<FString>& Out);
+
+	/**
+	 * After a teleport onto the ground the player is held where they were put until the ground's collision under them is
+	 * there (after a long one it comes a moment later, and they used to drop into the ground and stick there).
+	 */
+	void UpdateLandingHold();
+	double LandingHoldUntil = 0.0;
+	FVector LandingSpot = FVector::ZeroVector;
 
 	// --- ocean / player ---
 	void UpdateOcean(const FVector& CameraLocation);

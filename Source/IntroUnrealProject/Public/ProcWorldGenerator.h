@@ -317,6 +317,9 @@ public:
 
 	const FProcNoise& GetNoise() const { return Noise; }
 
+	/** The hamlets, villages, towns and cities of this world (see OceanSettlements.h). */
+	const class FOceanSettlementMap* GetSettlements() const { return Settlements.Get(); }
+
 	/** Direction (radians) the desert wind blows: the dunes and sand ripples lie across it. */
 	double GetWindAngle() const { return WindAngle; }
 
@@ -410,6 +413,8 @@ private:
 	/** Off while the coast is calibrated on the islands alone. */
 	bool bContinentsReady = false;
 	float PlanetLandFraction = 0.f;
+
+	TSharedPtr<class FOceanSettlementMap, ESPMode::ThreadSafe> Settlements;
 
 	FProcWorldSettings Settings;
 	FVector2D SunDir2D = FVector2D(-0.766, -0.643);

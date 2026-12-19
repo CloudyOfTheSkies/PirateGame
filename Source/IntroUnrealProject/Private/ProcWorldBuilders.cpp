@@ -1,6 +1,7 @@
 #include "ProcWorldBuilders.h"
 #include "ProcForest.h"
 #include "OceanCalendar.h"
+#include "OceanSettlements.h"
 
 #include "Async/ParallelFor.h"
 #include "ProceduralOceanWorld.h"
@@ -772,7 +773,31 @@ namespace ProcWorldBuild
 		}
 	}
 
+	/** Nothing grows in the settlements' buildings, lanes and squares, and trees keep a little way off them. */
+	static void ClearSettlements(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, const FIntPoint& Cell, FProcFoliageCell& OutCell)
+	{
+		const FOceanSettlementMap* Map = Gen.GetSettlements();
+		if (!Map || Type.MaxHeightM < 0.f)
+		{
+			return; // (nothing under the sea is in the way)
+		}
+		const double CellSize = Type.CellSizeM * 100.0;
+		const FVector2D Min(Cell.X * CellSize, Cell.Y * CellSize);
+		const bool bBig = Type.Child == EProcFoliageChild::None && (Type.TreeLife != EProcTreeLife::None || Type.bCollision);
+		Map->FilterFoliage(FBox2D(Min, Min + FVector2D(CellSize, CellSize)), bBig, OutCell.Instances, OutCell.bWantSlopes ? &OutCell.Slopes : nullptr);
+	}
+
+	static void BuildFoliageCellUncleared(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
+		float DensityScale, FProcFoliageCell& OutCell, const FProcFoliageType* Parent, int32 ParentIndex, int32 ParentVariants);
+
 	void BuildFoliageCell(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
+		float DensityScale, FProcFoliageCell& OutCell, const FProcFoliageType* Parent, int32 ParentIndex, int32 ParentVariants)
+	{
+		BuildFoliageCellUncleared(Gen, Type, TypeIndex, NumVariants, Cell, DensityScale, OutCell, Parent, ParentIndex, ParentVariants);
+		ClearSettlements(Gen, Type, Cell, OutCell);
+	}
+
+	static void BuildFoliageCellUncleared(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
 		float DensityScale, FProcFoliageCell& OutCell, const FProcFoliageType* Parent, int32 ParentIndex, int32 ParentVariants)
 	{
 		if (Type.Child != EProcFoliageChild::None)

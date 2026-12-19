@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Tasks/Task.h"
 #include "ProcWorldGenerator.h"
 
@@ -120,7 +121,9 @@ private:
 	float WoodsFill = 0.92f;
 	TSharedRef<const TArray<OceanFarTrees::FTreeKind>, ESPMode::ThreadSafe> Kinds; // (shared with the cells being built)
 	TArray<TObjectPtr<UActorComponent>>& Keep;
-	TArray<UStaticMesh*> Meshes; // NumKinds * NumVariants, or empty when they have not been built (-run=OceanWorld -FarTrees)
+	// NumKinds * NumVariants, or empty when they have not been built (-run=OceanWorld -FarTrees). Held strongly: this is no
+	// UObject, so a plain pointer would not keep a kind no tree nearby uses yet (palms in the north) from being collected.
+	TArray<TStrongObjectPtr<UStaticMesh>> Meshes;
 
 	TMap<FIntPoint, FCell> Cells;
 	TMap<FIntPoint, UE::Tasks::TTask<TSharedPtr<FCellResult>>> Pending;

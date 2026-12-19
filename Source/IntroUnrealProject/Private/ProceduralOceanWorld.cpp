@@ -8,6 +8,9 @@
 
 #include "ProcWorldBuilders.h"
 #include "ProcFarTrees.h"
+#include "OceanSettlements.h"
+#include "OceanSettlementStream.h"
+#include "OceanTownsfolk.h"
 #include "OceanExplorerComponent.h"
 #include "QuicksandComponent.h"
 #include "PirateCreaseComponent.h"
@@ -695,6 +698,7 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 		Out.Add(TEXT("/set season early autumn  (any of the twelve)   /set day 3"));
 		Out.Add(TEXT("/set admin <name>  (lets that player use commands)"));
 		Out.Add(TEXT("/treasure  (where the nearest buried treasure is)   /treasure go  (takes you there)"));
+		Out.Add(TEXT("/town  (the nearest hamlet, village, town and city)   /town go  (takes you to the nearest)   /town go city  (or hamlet, village, town)"));
 		Out.Add(TEXT("/where  (your latitude and longitude)   /continent go  (takes you to the nearest continent)"));
 		Out.Add(TEXT("/ships  (the ships at sea round you)   /ships board  (onto the nearest)   /ships show  (the five side by side ahead)   /ships cutaway   /ships clear"));
 		Out.Add(TEXT("/clear  (empties this box)"));
@@ -879,6 +883,12 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 			}
 		}
 		Out.Add(FString::Printf(TEXT("Sloop, schooner, brigantine, frigate and galleon, %.0f m ahead, left to right. (/ships clear takes them away.)"), Dist / 100.0));
+		return;
+	}
+	// --- /town [go] [kind]
+	if ((Words[0] == TEXT("town") || Words[0] == TEXT("towns") || Words[0] == TEXT("settlement")) && Generator.IsValid())
+	{
+		RunTownCommand(Words, Out);
 		return;
 	}
 	// --- /where, /treasure [go]
@@ -1377,8 +1387,47 @@ void AProceduralOceanWorld::TeleportPlayer(FVector Location, bool bToGround)
 	if (UCharacterMovementComponent* Move = Char->GetCharacterMovement())
 	{
 		Move->Velocity = FVector::ZeroVector;
+		// Held there (not falling) until the ground's collision under them is in (see UpdateLandingHold).
+		if (bToGround && Ground >= 0.0 && W->IsGameWorld() && (Move->IsMovingOnGround() || Move->IsFalling()))
+		{
+			LandingSpot = Location;
+			LandingHoldUntil = W->GetTimeSeconds() + 20.0;
+			Move->SetMovementMode(MOVE_Flying);
+		}
 	}
 	UE_LOG(LogOceanWorldActor, Display, TEXT("Teleported the player to X %.1f m, Y %.1f m, Z %.1f m"), Location.X * 0.01, Location.Y * 0.01, Location.Z * 0.01);
+}
+
+void AProceduralOceanWorld::UpdateLandingHold()
+{
+	if (LandingHoldUntil <= 0.0)
+	{
+		return;
+	}
+	UWorld* W = GetWorld();
+	APlayerController* PC = W ? W->GetFirstPlayerController() : nullptr;
+	ACharacter* Char = PC ? Cast<ACharacter>(PC->GetPawn()) : nullptr;
+	UCharacterMovementComponent* Move = Char ? Char->GetCharacterMovement() : nullptr;
+	const UOceanExplorerComponent* Explorer = Char ? Char->FindComponentByClass<UOceanExplorerComponent>() : nullptr;
+	if (!Move || !Generator.IsValid() || Move->MovementMode != MOVE_Flying || (Explorer && Explorer->IsFlying()))
+	{
+		LandingHoldUntil = 0.0; // (gone, or moved on: swimming, or flying of their own accord)
+		return;
+	}
+	// Solid ground under them where the terrain is (or something standing on it: a building's floor, a quay)?
+	const double Ground = Generator->GetHeight(LandingSpot.X, LandingSpot.Y);
+	FHitResult Hit;
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(OceanLanding), false, Char);
+	const bool bHit = W->LineTraceSingleByChannel(Hit, LandingSpot + FVector(0, 0, 100.0), FVector(LandingSpot.X, LandingSpot.Y, Ground - 300.0), ECC_Visibility, Params);
+	const bool bReady = bHit && Hit.ImpactPoint.Z > Ground - 40.0;
+	if (bReady || W->GetTimeSeconds() > LandingHoldUntil)
+	{
+		LandingHoldUntil = 0.0;
+		Move->SetMovementMode(MOVE_Falling);
+		return;
+	}
+	Char->SetActorLocation(LandingSpot, false, nullptr, ETeleportType::TeleportPhysics);
+	Move->Velocity = FVector::ZeroVector;
 }
 
 void AProceduralOceanWorld::SaveWaypoints()
@@ -1759,6 +1808,14 @@ void AProceduralOceanWorld::DestroyGeneratedComponents()
 	}
 	for (UActorComponent* C : FarTreeComponents) Kill(C);
 	FarTreeComponents.Empty();
+	if (Settlements.IsValid())
+	{
+		Settlements->Release();
+		Settlements.Reset();
+	}
+	for (UActorComponent* C : SettlementComponents) Kill(C);
+	SettlementComponents.Empty();
+	ClearTownsfolk();
 	for (UActorComponent* C : WreckComponents) Kill(C);
 	DestroySeaShips();
 	LiveMeshes.Empty();
@@ -1904,6 +1961,11 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	if (FarTrees.IsValid())
 	{
 		FarTrees->Update(View, RenderDistanceCm());
+	}
+	UpdateSettlements(View);
+	if (W->IsGameWorld())
+	{
+		UpdateTownLife(DeltaSeconds);
 	}
 	static const bool bNoSky = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNoSky"));
 	static const bool bNoWeather = FParse::Param(FCommandLine::Get(), TEXT("OceanWorldNoWeather"));
@@ -2382,7 +2444,7 @@ void AProceduralOceanWorld::UpdatePerfTest(float DeltaSeconds)
 bool AProceduralOceanWorld::IsStreamingSettled() const
 {
 	return PendingChunks.Num() == 0 && ReadyChunks.Num() == 0 && PendingFoliage.Num() == 0 && PendingCaves.Num() == 0 &&
-		(!FarTrees.IsValid() || FarTrees->IsSettled()) &&
+		(!FarTrees.IsValid() || FarTrees->IsSettled()) && (!Settlements.IsValid() || Settlements->IsSettled()) &&
 		LastFoliageView.X < 1e29 && LastCaveView.X < 1e29;
 }
 

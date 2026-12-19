@@ -1,5 +1,6 @@
 #include "ProcFarTrees.h"
 #include "ProcForest.h"
+#include "OceanSettlements.h"
 
 #include "ProcPlantMeshes.h"
 #include "ProcWorldGenerator.h"
@@ -390,7 +391,7 @@ FOceanFarTrees::FOceanFarTrees(AActor& InOwner, TSharedPtr<FProcWorldGenerator, 
 			if (!M && k >= 5)
 			{
 				// (Built before the evergreen broadleaf kinds: the broadleaf ones stand in for them.)
-				M = Meshes.IsValidIndex((k == 5 ? 0 : 2) * NumVariants + v) ? Meshes[(k == 5 ? 0 : 2) * NumVariants + v] : nullptr;
+				M = Meshes.IsValidIndex((k == 5 ? 0 : 2) * NumVariants + v) ? Meshes[(k == 5 ? 0 : 2) * NumVariants + v].Get() : nullptr;
 			}
 			if (!M)
 			{
@@ -398,7 +399,7 @@ FOceanFarTrees::FOceanFarTrees(AActor& InOwner, TSharedPtr<FProcWorldGenerator, 
 				Meshes.Reset();
 				return;
 			}
-			Meshes.Add(M);
+			Meshes.Emplace(M);
 		}
 	}
 	Pool.SetNum(Meshes.Num());
@@ -439,6 +440,12 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 		return R;
 	}
 
+	// (No woods in the middle of a settlement.)
+	TArray<FOceanSettlement> Towns;
+	if (const FOceanSettlementMap* Map = Gen.GetSettlements())
+	{
+		Map->SitesTouching(FBox2D(FVector2D(X0, Y0), FVector2D(X0 + CellCm, Y0 + CellCm)), Towns);
+	}
 	const int32 Grid = FMath::RoundToInt32(CellCm / SpacingCm);
 	const double SquareM2 = (SpacingCm / 100.0) * (SpacingCm / 100.0);
 	FProcRandom Rng(FProcNoise::Hash(uint32(Gen.GetSettings().Seed), uint32(Cell.X), uint32(Cell.Y), 0xFA7u));
@@ -455,6 +462,10 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 			const double X = X0 + (Gx + 0.1 + 0.8 * Rx) * SpacingCm;
 			const double Y = Y0 + (Gy + 0.1 + 0.8 * Ry) * SpacingCm;
 			if (FMath::Abs(X) > Half || FMath::Abs(Y) > Half)
+			{
+				continue;
+			}
+			if (Towns.Num() > 0 && !FOceanSettlementMap::OpenForWoods(Towns, X, Y))
 			{
 				continue;
 			}
@@ -564,7 +575,7 @@ UInstancedStaticMeshComponent* FOceanFarTrees::Acquire(int32 MeshIndex)
 	}
 	AActor* A = Owner.Get();
 	UInstancedStaticMeshComponent* C = NewObject<UInstancedStaticMeshComponent>(A, NAME_None, RF_Transient);
-	C->SetStaticMesh(Meshes[MeshIndex]);
+	C->SetStaticMesh(Meshes[MeshIndex].Get());
 	C->SetMobility(EComponentMobility::Movable);
 	C->SetUsingAbsoluteLocation(true);
 	C->SetUsingAbsoluteRotation(true);

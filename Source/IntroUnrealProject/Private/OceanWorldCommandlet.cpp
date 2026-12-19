@@ -1,4 +1,5 @@
 #include "OceanWorldCommandlet.h"
+#include "OceanSettlements.h"
 #include "ProcNaniteTerrain.h"
 #include "ProcWorldBuilders.h"
 
@@ -417,9 +418,55 @@ namespace OceanWorldCmd
 }
 #endif
 
+#if WITH_EDITOR
+namespace OceanWorldCmd
+{
+	/** -TownStats: the settlements round the start of a world, tier by tier, and why the squares without one have none. */
+	static void TownStats(int32 Seed, double Km)
+	{
+		FProcWorldSettings Settings;
+		if (Seed != INDEX_NONE)
+		{
+			Settings.Seed = Seed;
+		}
+		FProcWorldGenerator Gen;
+		Gen.Initialize(Settings);
+		const FOceanSettlementMap* Map = Gen.GetSettlements();
+		UE_LOG(LogOceanWorld, Display, TEXT("Settlements of world %d, round the start at %s:"), Settings.Seed, *Gen.FormatLatLong(0.0, 0.0));
+		for (int32 t = 0; t < int32(EOceanSettlementTier::Count); ++t)
+		{
+			const double R = (t == 0 ? FMath::Min(Km, 30.0) : (t == 1 ? FMath::Min(Km, 80.0) : Km)) * 100000.0;
+			const double T0 = FPlatformTime::Seconds();
+			TArray<FOceanSettlement> Found;
+			Map->SitesIn(FBox2D(FVector2D(-R, -R), FVector2D(R, R)), 1u << t, Found);
+			Found.Sort([](const FOceanSettlement& A, const FOceanSettlement& B) { return A.Center.Size2D() < B.Center.Size2D(); });
+			UE_LOG(LogOceanWorld, Display, TEXT("  %d %s within %.0f km (looked over in %.1f s)"), Found.Num(), t == 3 ? TEXT("cities") : *(FString(FOceanSettlement::TierName(EOceanSettlementTier(t))) + TEXT("s")),
+				R / 100000.0, FPlatformTime::Seconds() - T0);
+			for (int32 i = 0; i < FMath::Min(6, Found.Num()); ++i)
+			{
+				const FOceanSettlement& S = Found[i];
+				UE_LOG(LogOceanWorld, Display, TEXT("    %s: %.1f km from the start at %s, %s, %s, %.0f m up, %.0f C"), *S.Describe(), S.Center.Size2D() / 100000.0,
+					*Gen.FormatLatLong(S.Center.X, S.Center.Y), S.Style == 0 ? TEXT("colonial") : (S.Style == 1 ? TEXT("timber") : TEXT("northern")),
+					S.bCoastal ? TEXT("on the coast") : TEXT("inland"), S.Center.Z / 100.0, S.TempC);
+			}
+		}
+		UE_LOG(LogOceanWorld, Display, TEXT("How the squares fared:%s"), *OceanSettlements::DebugCounters());
+	}
+}
+#endif
+
 int32 UOceanWorldCommandlet::Main(const FString& Params)
 {
 #if WITH_EDITOR
+	// -TownStats [-Seed=N] [-TownStatsKm=400]: the settlements round the start.
+	if (FParse::Param(*Params, TEXT("TownStats")))
+	{
+		int32 Seed = INDEX_NONE;
+		FParse::Value(*Params, TEXT("Seed="), Seed);
+		double Km = 400.0;
+		FParse::Value(*Params, TEXT("TownStatsKm="), Km);
+		OceanWorldCmd::TownStats(Seed, Km);
+	}
 	FString PreviewFile;
 	if (FParse::Value(*Params, TEXT("Preview="), PreviewFile))
 	{
@@ -645,7 +692,7 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 				UObject* Obj = A.GetAsset();
 				if (UTexture2D* Tex = Cast<UTexture2D>(Obj))
 				{
-					UE_LOG(LogOceanWorld, Display, TEXT("TEX %s %dx%d VT=%d sRGB=%d comp=%d"), *A.GetObjectPathString(), Tex->Source.GetSizeX(), Tex->Source.GetSizeY(),
+					UE_LOG(LogOceanWorld, Display, TEXT("TEX %s %dx%d VT=%d sRGB=%d comp=%d"), *A.GetObjectPathString(), int32(Tex->Source.GetSizeX()), int32(Tex->Source.GetSizeY()),
 						Tex->VirtualTextureStreaming ? 1 : 0, Tex->SRGB ? 1 : 0, (int32)Tex->CompressionSettings.GetValue());
 				}
 				else if (UStaticMesh* SM = Cast<UStaticMesh>(Obj))
@@ -732,6 +779,10 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	if (FParse::Param(*Params, TEXT("FarTrees")))
 	{
 		bOk &= OceanWorldAssets::BuildFarTrees();
+	}
+	if (FParse::Param(*Params, TEXT("Settlements")))
+	{
+		bOk &= OceanWorldAssets::BuildSettlements();
 	}
 	if (FParse::Param(*Params, TEXT("Pirate")) || bPiratePreview)
 	{

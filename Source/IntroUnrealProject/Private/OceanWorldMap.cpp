@@ -2,6 +2,7 @@
 
 #include "OceanPixelUI.h"
 #include "OceanTreasure.h"
+#include "OceanSettlements.h"
 #include "OceanWorldDebugOverlay.h"
 #include "OceanWorldMenu.h"
 #include "ProcForest.h"
@@ -98,7 +99,7 @@ namespace OceanMap
 			const FWidgetStyle& Style, bool bParentEnabled) const override
 		{
 			const UOceanWorldMap* M = Map.Get();
-			return M ? M->PaintChart(bBig, Geo, Out, Layer) : Layer;
+			return M ? M->PaintChart(bBig, Geo, Out, Layer, &Args, &Cull) : Layer;
 		}
 
 	private:
@@ -180,7 +181,7 @@ TSharedRef<SWidget> UOceanWorldMap::RebuildWidget()
 					+ SVerticalBox::Slot().AutoHeight().Padding(4.f, 6.f, 4.f, 0.f)
 					[
 						SNew(SPixelText)
-						.Text(TEXT("Wheel or + and - to zoom    M or Esc to put it away\nRed: the equator.   Gold: the treasure islands lie between the gold lines.   X: treasure dug up"))
+						.Text(TEXT("Wheel or + and - to zoom    M or Esc to put it away\nRed: the equator.   Gold: the treasure islands lie between the gold lines.   X: treasure dug up\nPlaces: dot a hamlet, square a village, framed square a town, red fort a city"))
 						.Scale(2.f).Color(Color::FadedInk())
 					]
 				]
@@ -193,6 +194,7 @@ void UOceanWorldMap::ReleaseSlateResources(bool bReleaseChildren)
 	Super::ReleaseSlateResources(bReleaseChildren);
 	MiniText.Reset();
 	BigInfo.Reset();
+	TownLabels.Reset();
 }
 
 bool UOceanWorldMap::IsMiniShown() const
@@ -269,7 +271,8 @@ FVector2D UOceanWorldMap::BigCenter() const
 // Drawing the charts
 // ----------------------------------------------------------------------------------------------------
 
-TSharedPtr<UOceanWorldMap::FChartPixels> UOceanWorldMap::DrawPixels(TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> GenPtr, FVector2D Center, double CmPerPx, int32 W, int32 H)
+TSharedPtr<UOceanWorldMap::FChartPixels> UOceanWorldMap::DrawPixels(TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> GenPtr, FVector2D Center, double CmPerPx, int32 W, int32 H,
+	bool bBigChart)
 {
 	using namespace OceanMap;
 	TSharedPtr<FChartPixels> R = MakeShared<FChartPixels>();
@@ -337,6 +340,53 @@ TSharedPtr<UOceanWorldMap::FChartPixels> UOceanWorldMap::DrawPixels(TSharedPtr<F
 			R->Pixels[Y * W + X] = C;
 		}
 	});
+	// The settlements on it: all of them close up, only the bigger ones as it zooms out (and their names by them).
+	if (const FOceanSettlementMap* Towns = Gen.GetSettlements())
+	{
+		const double Km = CmPerPx * (bBigChart ? OceanMap::BigPx : OceanMap::MiniPx) / 100000.0;
+		uint32 Mask = 0, Labels = 0;
+		if (Km <= 30.0)
+		{
+			Mask = 0xF;
+			Labels = 0xF;
+		}
+		else if (Km <= 120.0)
+		{
+			Mask = 0xE;
+			Labels = Km <= 60.0 ? 0xE : 0xC;
+		}
+		else if (Km <= 700.0)
+		{
+			Mask = 0xC;
+			Labels = Km <= 300.0 ? 0xC : 0x8;
+		}
+		else if (Km <= 2000.0)
+		{
+			Mask = 0x8;
+			Labels = 0x8;
+		}
+		if (!bBigChart)
+		{
+			Labels = 0;
+		}
+		if (Mask)
+		{
+			const FVector2D Half(W * CmPerPx * 0.5, H * CmPerPx * 0.5);
+			TArray<FOceanSettlement> Found;
+			Towns->SitesIn(FBox2D(Center - Half, Center + Half), Mask, Found);
+			for (const FOceanSettlement& S : Found)
+			{
+				FChartTown T;
+				T.At = FVector2D(S.Center);
+				T.Tier = uint8(S.Tier);
+				T.bLabel = (Labels & (1u << uint32(S.Tier))) != 0;
+				T.Name = S.Name;
+				R->Towns.Add(MoveTemp(T));
+			}
+			// (Bigger ones drawn last, on top.)
+			R->Towns.Sort([](const FChartTown& A, const FChartTown& B) { return A.Tier < B.Tier; });
+		}
+	}
 	// Hill shading (light from the north-west) and an inked coastline (not on charts of whole oceans).
 	if (!bDetailed)
 	{
@@ -398,7 +448,8 @@ void UOceanWorldMap::KeepChart(int32 Index, const FVector& Player, double ViewWi
 	const FVector2D Center(Player.X, Player.Y);
 	C.bBusy = true;
 	C.BusyCmPerPx = CmPerPx;
-	C.Task = UE::Tasks::Launch(UE_SOURCE_LOCATION, [Gen, Center, CmPerPx, W, H]() { return DrawPixels(Gen, Center, CmPerPx, W, H); },
+	const bool bBigChart = Index == 1;
+	C.Task = UE::Tasks::Launch(UE_SOURCE_LOCATION, [Gen, Center, CmPerPx, W, H, bBigChart]() { return DrawPixels(Gen, Center, CmPerPx, W, H, bBigChart); },
 		UE::Tasks::ETaskPriority::BackgroundNormal);
 }
 
@@ -419,6 +470,10 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 	}
 	// Charts that have finished drawing go up.
 	Textures.SetNum(2);
+	if (TownLabels.Num() > 300)
+	{
+		TownLabels.Reset(); // (names from far behind)
+	}
 	for (int32 i = 0; i < 2; ++i)
 	{
 		FChart& C = Charts[i];
@@ -450,6 +505,7 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 		C.Brush.DrawAs = ESlateBrushDrawType::Image;
 		C.Center = P->Center;
 		C.CmPerPx = P->CmPerPx;
+		C.Towns = MoveTemp(P->Towns);
 		C.W = P->W;
 		C.H = P->H;
 		C.bValid = true;
@@ -468,10 +524,12 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 	// The lines of text.
 	const FProcWorldGenerator& Gen = *O->GetGenerator();
 	const FString Where = Gen.FormatLatLong(PlayerLoc.X, PlayerLoc.Y);
-	if (MiniText.IsValid() && Where != LastMiniText)
+	FOceanSettlement Here;
+	const FString MiniLine = O->GetSettlementHere(Here) ? Where + TEXT("\n") + Here.Name + TEXT(" (") + FOceanSettlement::TierName(Here.Tier) + TEXT(")") : Where;
+	if (MiniText.IsValid() && MiniLine != LastMiniText)
 	{
-		LastMiniText = Where;
-		MiniText->SetText(Where);
+		LastMiniText = MiniLine;
+		MiniText->SetText(MiniLine);
 	}
 	if (BigInfo.IsValid())
 	{
@@ -482,6 +540,10 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 		const int32 Chests = Hunt ? Hunt->GetFound().Num() : 0;
 		FString Info = FString::Printf(TEXT("%s   %s\nGold: %d doubloons (%d %s found)"), *Where, *KmText, Hunt ? Hunt->GetGold() : 0, Chests,
 			Chests == 1 ? TEXT("chest") : TEXT("chests"));
+		if (O->GetSettlementHere(Here))
+		{
+			Info = TEXT("In ") + Here.Describe() + TEXT("   ") + Info;
+		}
 		if (Charts[1].bBusy)
 		{
 			Info = TEXT("Drawing the chart...   ") + Info;
@@ -494,7 +556,7 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 	}
 }
 
-int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWindowElementList& Out, int32 Layer) const
+int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWindowElementList& Out, int32 Layer, const FPaintArgs* Args, const FSlateRect* Cull) const
 {
 	using namespace OceanPixelUI;
 	const FChart& C = Charts[bBigChart ? 1 : 0];
@@ -588,6 +650,71 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 		}
 	}
 
+	// The settlements: a mark for each (bigger for bigger places) and the names of those big enough at this zoom.
+	{
+		auto Square = [&](int32 L, const FVector2f& Mid, float Size, const FLinearColor& Col)
+		{
+			FSlateDrawElement::MakeBox(Out, L, Geo.ToPaintGeometry(FVector2f(Size, Size), FSlateLayoutTransform(Mid - FVector2f(Size * 0.5f, Size * 0.5f))), White,
+				ESlateDrawEffect::None, Col);
+		};
+		const float K = bBigChart ? 1.f : 0.8f;
+		TSet<FString> Used;
+		for (const FChartTown& T : C.Towns)
+		{
+			const FVector2f L = ToLocal(T.At.X, T.At.Y);
+			if (L.X < -60.f || L.Y < -20.f || L.X > Size.X + 20.f || L.Y > Size.Y + 20.f)
+			{
+				continue;
+			}
+			float Mark = 6.f * K;
+			switch (T.Tier)
+			{
+			case 0:
+				Square(Top + 1, L, 6.f * K, Color::DarkOutline());
+				Square(Top + 2, L, 2.f * K, Color::Bone());
+				break;
+			case 1:
+				Square(Top + 1, L, 9.f * K, Color::DarkOutline());
+				Square(Top + 2, L, 5.f * K, Color::Bone());
+				Mark = 9.f * K;
+				break;
+			case 2:
+				Square(Top + 1, L, 12.f * K, Color::DarkOutline());
+				Square(Top + 2, L, 8.f * K, Color::Bone());
+				Square(Top + 3, L, 4.f * K, Color::DarkOutline());
+				Mark = 12.f * K;
+				break;
+			default:
+				// A little fort: a red square with a tower at each corner.
+				Square(Top + 1, L, 14.f * K, Color::DarkOutline());
+				Square(Top + 2, L, 10.f * K, Color::RedInk());
+				for (int32 c = 0; c < 4; ++c)
+				{
+					const FVector2f Corner = L + FVector2f((c & 1) ? 7.f : -7.f, (c & 2) ? 7.f : -7.f) * K;
+					Square(Top + 3, Corner, 6.f * K, Color::DarkOutline());
+					Square(Top + 4, Corner, 3.f * K, Color::Gold());
+				}
+				Mark = 16.f * K;
+				break;
+			}
+			if (!T.bLabel || !Args || !Cull || Used.Contains(T.Name))
+			{
+				continue;
+			}
+			Used.Add(T.Name);
+			TSharedPtr<SPixelText>& Label = TownLabels.FindOrAdd(T.Name);
+			if (!Label.IsValid())
+			{
+				Label = SNew(SPixelText).Text(T.Name).Scale(2.f).Color(Color::Ink());
+			}
+			const FVector2f LabelSize = FVector2f(Label->ComputeDesiredSize(1.f));
+			const FVector2f At = L + FVector2f(Mark * 0.5f + 4.f, -LabelSize.Y * 0.5f);
+			FSlateDrawElement::MakeBox(Out, Top + 5, Geo.ToPaintGeometry(LabelSize + FVector2f(6.f, 2.f), FSlateLayoutTransform(At - FVector2f(3.f, 1.f))), White,
+				ESlateDrawEffect::None, FLinearColor(Color::Bone().R, Color::Bone().G, Color::Bone().B, 0.72f));
+			Label->OnPaint(*Args, Geo.MakeChild(LabelSize, FSlateLayoutTransform(At)), *Cull, Out, Top + 6, FWidgetStyle(), true);
+		}
+	}
+
 	// The player: an arrow in the middle, pointing the way they look (yaw 0 is north, up).
 	{
 		const float Yaw = FMath::DegreesToRadians(PlayerYaw);
@@ -597,13 +724,13 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 		const float L = bBigChart ? 13.f : 10.f;
 		const FVector2f Tip = Mid + Dir * L, Left = Mid - Dir * (L * 0.6f) - Side * (L * 0.65f), Notch = Mid - Dir * (L * 0.2f), Right = Mid - Dir * (L * 0.6f) + Side * (L * 0.65f);
 		TArray<FVector2f> Arrow = { Tip, Left, Notch, Right, Tip };
-		FSlateDrawElement::MakeLines(Out, Top + 3, Geo.ToPaintGeometry(), Arrow, ESlateDrawEffect::None, Color::DarkOutline(), false, 5.f);
+		FSlateDrawElement::MakeLines(Out, Top + 8, Geo.ToPaintGeometry(), Arrow, ESlateDrawEffect::None, Color::DarkOutline(), false, 5.f);
 		// (Filled in with lines from the tip.)
 		for (float T = 0.f; T <= 1.f; T += 0.125f)
 		{
 			const FVector2f Back = T < 0.5f ? FMath::Lerp(Left, Notch, T * 2.f) : FMath::Lerp(Notch, Right, T * 2.f - 1.f);
 			TArray<FVector2f> Fill = { Tip, Back };
-			FSlateDrawElement::MakeLines(Out, Top + 4, Geo.ToPaintGeometry(), Fill, ESlateDrawEffect::None, Color::RedInk(), false, 2.f);
+			FSlateDrawElement::MakeLines(Out, Top + 9, Geo.ToPaintGeometry(), Fill, ESlateDrawEffect::None, Color::RedInk(), false, 2.f);
 		}
 	}
 
@@ -614,5 +741,5 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 		TArray<FVector2f> Tick = { N, N + FVector2f(0.f, 10.f) };
 		FSlateDrawElement::MakeLines(Out, Top + 3, Geo.ToPaintGeometry(), Tick, ESlateDrawEffect::None, Color::Gold(), false, 3.f);
 	}
-	return Top + 5;
+	return Top + 10;
 }

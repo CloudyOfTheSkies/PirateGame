@@ -1,5 +1,6 @@
 #include "ProcWorldGenerator.h"
 #include "EarthMap.h"
+#include "OceanSettlements.h"
 #include "Misc/ScopeRWLock.h"
 
 #include "Async/ParallelFor.h"
@@ -315,6 +316,8 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 		}
 		PlanetLandFraction = float(Count) / float(PG * PGY);
 	}
+	// The hamlets, villages, towns and cities (worked out as they are asked for: see OceanSettlements.h).
+	Settlements = MakeShared<FOceanSettlementMap, ESPMode::ThreadSafe>(*this);
 	bInitialized = true;
 }
 

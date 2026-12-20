@@ -62,6 +62,59 @@ struct INTROUNREALPROJECT_API FOceanNature
 };
 
 /**
+ * The moon and the tide at a moment. Every world has its own lunar cycle (17 to 22 days, from its seed): it starts at
+ * new moon, the moon is full on the middle day of it, and on that day the sea runs highest (the biggest waves, the
+ * biggest tides). The tide comes in and goes out once every 5 to 12 hours of game time (also from the seed).
+ */
+struct INTROUNREALPROJECT_API FOceanMoon
+{
+	/** How many days the lunar cycle lasts in this world, which day of it this is (1-based) and its middle day. */
+	int32 CycleDays = 19;
+	int32 CycleDay = 1;
+	int32 CentreDay = 10;
+	/** Days since this cycle began (0 .. CycleDays). */
+	double CycleT = 0.0;
+	/** 0 new moon .. 0.5 full moon .. 1 new again. */
+	double Phase = 0.0;
+	/** How much of the moon's disc is lit (0 .. 1). */
+	float Lit = 0.f;
+	/** The waves are this many times higher than the wind alone makes them (1, up to 1.8 on the middle day). */
+	float WaveBoost = 1.f;
+	/** Game hours from one high water to the next, and the difference between high and low water today (m). */
+	double TideHours = 8.0;
+	float TideRangeM = 1.f;
+	/** The sea's height now above its mean level (m; negative below it). */
+	float TideM = 0.f;
+	/** 0 at low water .. 1 at high water. */
+	float TideLevel = 0.5f;
+	bool bRising = true;
+	/** Game hours to the next high water (when rising) or low water (when falling). */
+	double HoursToTurn = 0.0;
+
+	/** "New moon", "Waxing crescent", ..., "Full moon", ... */
+	const TCHAR* PhaseName() const;
+	bool IsCentreDay() const { return CycleDay == CentreDay; }
+};
+
+namespace OceanMoon
+{
+	/** The world's lunar cycle in days (17 .. 22). */
+	INTROUNREALPROJECT_API int32 CycleDays(int32 Seed);
+	/** Game hours from one high water to the next (5 .. 12). */
+	INTROUNREALPROJECT_API double TideHours(int32 Seed);
+	/** High water minus low water at full moon (m); about half of it at new moon. */
+	INTROUNREALPROJECT_API float SpringRangeM(int32 Seed);
+	/** The moon and the tide WorldDay days after the world began. */
+	INTROUNREALPROJECT_API FOceanMoon At(int32 Seed, double WorldDay);
+	/** The world day on which day CycleDay (1-based) of the cycle WorldDay is in begins. */
+	INTROUNREALPROJECT_API double CycleDayStart(int32 Seed, double WorldDay, int32 CycleDay);
+	/** The first high water (or low water) after WorldDay, as a world day. */
+	INTROUNREALPROJECT_API double NextTide(int32 Seed, double WorldDay, bool bHigh);
+	/** "high water in 2 h 10 min" style text for the tide (falling or rising, and when it turns). */
+	INTROUNREALPROJECT_API FString TideText(const FOceanMoon& Moon);
+}
+
+/**
  * The calendar of an ocean world: twelve seasons of a week or so each (how long each one lasts this year is drawn from
  * its range with the world's seed), the length of the day through the year, and what nature does in each season:
  * leaves come out in spring and fall in autumn, flowers, blossom and fruit, grass dying back, frost and ice in winter.

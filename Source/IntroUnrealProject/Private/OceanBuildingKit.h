@@ -63,8 +63,13 @@ namespace OceanBuildings
 		Haystack,
 		Steps,       // stone steps up to a doorway: 1 m up (scaled to the height needed), climbing towards -X
 		Plaza,       // a square's paving (variant 0 cobbles, 1 earth): a 4 m slab, solid, scaled to the square
+		Hovel,       // the poor's one room: wattle and daub, rough boards, adobe or logs under thatch or turf
+		Mansion,     // the rich's: two tall storeys of dressed stone, brick or stucco, a hipped roof, a door in the middle
 		Count
 	};
+
+	/** How well off the people living in a building are: what it is built of follows from it. */
+	enum class EWealth : uint8 { Poor, Middling, WellOff, Rich };
 
 	/** What a face is made of: the building material draws each one (the code is in the vertex colour's alpha). */
 	enum class ESurf : uint8
@@ -118,6 +123,8 @@ namespace OceanBuildings
 		bool bDoor = false;
 		/** A building (true), or a piece of the streets, the harbour or the fort. */
 		bool bBuilding = false;
+		/** For the houses: how well off the people who live in it are (its walls and roof follow from it). */
+		EWealth Wealth = EWealth::Middling;
 		TArray<FFarPart> Far;
 	};
 
@@ -127,6 +134,11 @@ namespace OceanBuildings
 	INTROUNREALPROJECT_API int32 Find(EKind Kind, EStyle Style, int32 Variant);
 	INTROUNREALPROJECT_API int32 NumVariants(EKind Kind);
 	INTROUNREALPROJECT_API bool IsStyled(EKind Kind);
+	/**
+	 * The mesh of that kind and style built for people as well off as Wealth (or the nearest to it), Pick choosing among
+	 * the ones that are; INDEX_NONE if the kind has none.
+	 */
+	INTROUNREALPROJECT_API int32 FindForWealth(EKind Kind, EStyle Style, EWealth Wealth, uint32 Pick);
 
 	/** The model of a mesh of the catalogue (slot 0, M_OW_Buildings; collision boxes and hulls). */
 	INTROUNREALPROJECT_API FProcModel Build(int32 Index);
@@ -151,7 +163,7 @@ namespace OceanBuildings
 	 */
 	namespace SurfaceTextures
 	{
-		enum ESlice : int32 { Plaster, Ashlar, Rubble, Planks, Timber, Thatch, Tiles, Shingles, Cobbles, Dirt, Turf, NumSlices };
+		enum ESlice : int32 { Plaster, Ashlar, Rubble, Planks, Timber, Thatch, Tiles, Shingles, Cobbles, Dirt, Turf, Brick, NumSlices };
 		constexpr int32 Size = 1024;
 		INTROUNREALPROJECT_API double TileMetres(int32 Slice);
 		/** One slice: Size x Size pixels of each, rows from V = 0 (BGRA). */

@@ -41,8 +41,9 @@ struct INTROUNREALPROJECT_API FProcWorldSettings
 	 * northern hemisphere (the equator along its southern rim). A bigger world is a whole planet: the equator runs
 	 * across its middle, the poles are its northern and southern rims, and the origin, where the player starts, is in
 	 * the middle of the northern hemisphere (45 degrees north). Its land is built round the player as they go, as an
-	 * endless world's is. Either way the coastline, the biomes and the river erosion are worked out on the
-	 * RegionSizeKm square round the origin, and the islands go on past it the same way.
+	 * endless world's is. Either way the coastline and the biomes are calibrated on the RegionSizeKm square round the
+	 * origin, and the islands go on past it the same way; the rivers, lakes and valleys are worked out everywhere, tile by
+	 * tile (ProcLandTiles.h).
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "2", ClampMax = "20000"))
 	float WorldSizeKm = 12742.f;
@@ -111,8 +112,24 @@ struct INTROUNREALPROJECT_API FProcDetailScope
 {
 	explicit FProcDetailScope(double MinFeatureM);
 	~FProcDetailScope();
+	/** The smallest feature (m) worth working out on this thread now (0: everything). */
+	static double Current();
 private:
 	double Previous;
+};
+
+/**
+ * While one of these is alive on a thread, land samples on that thread are the land's broad shape: without the valleys,
+ * the rivers and the lakes, whose tiles (FProcLandTiles) take a second or two to work out the first time. For looking
+ * over wide stretches of country (where the settlements go), not for putting anything on the ground.
+ */
+struct INTROUNREALPROJECT_API FProcBroadScope
+{
+	FProcBroadScope();
+	~FProcBroadScope();
+	static bool IsActive();
+private:
+	bool bPrevious;
 };
 
 /** A place on the sea floor where an underwater cave is built. */
@@ -169,6 +186,10 @@ struct FProcWorldSample
 	float IslandCore = 0.f; // 0..1, the grassy middle of a desert island
 	float Ice = 0.f;        // 0..1, polar sea ice (over the sea, a little above the waves)
 	float HillCountry = 0.f; // 0..1, among rolling hills
+	float Water = 0.f;      // 0..1, under a river's or a lake's water (WaterZcm is its surface)
+	float WaterBed = 0.f;   // 0..1, in a river's bed or on its banks, or on a lake's bed or shore (no plants grow there)
+	float Lake = 0.f;       // 0..1, in a lake
+	double WaterZcm = -1e9; // the river's or lake's surface here (cm), where Water > 0
 	EProcBiome Biome = EProcBiome::Ocean;
 
 	float Weight(EProcBiome B) const { return W[int32(B)]; }
@@ -182,6 +203,10 @@ struct FProcGroundCover
 	float Snow = 0.f;
 	float Grass = 0.f;
 };
+
+struct FProcLandTile;
+struct FProcWaterAt;
+class FProcLandTiles;
 
 /**
  * The deterministic world function: height, biomes, ground cover, cave and wreck sites and a spawn point for any XY.
@@ -338,7 +363,21 @@ public:
 	/** For hunting steps in the ground: what the height at a point is made of, as text. */
 	FString DebugHeightParts(double Xcm, double Ycm) const;
 
+	/** For measuring: what a land sample's time goes on, over Count land points round the start (log lines). */
+	void ProfileParts(int32 Count) const;
+
+	/**
+	 * The land worked out tile by tile: its valleys, rivers and lakes (see ProcLandTiles.h). Null before Initialize.
+	 * Rivers start in the high ground and run downhill to a lake or the sea, wider and deeper downstream.
+	 */
+	const FProcLandTiles* GetLandTiles() const { return LandTiles.Get(); }
+
+	/** A river's or a lake's surface at a point (cm), if the point is under one. */
+	bool GetWaterSurface(double Xcm, double Ycm, double& OutZcm) const;
+
 private:
+	friend class FProcLandTiles;
+
 	/** Everything about one land point that the height and the biomes both need. */
 	struct FLandEval
 	{
@@ -355,12 +394,14 @@ private:
 		double Arid = 0.0;       // raw climate value
 		double Moist = 0.0;
 		double MacroM = 0.0;     // height without small detail and erosion
+		double Uplift = 0.0;     // how strongly the mountains are pushed up here (about 1 in a high range, 0 outside them)
 		FVector2D RangeAway = FVector2D(1.0, 0.0); // downhill on a range: away from its crest
 		double RangeSide = 1.0; // which side of the crest (RangeAway flips there)
 		double RangeSure = 1.0; // 0..1: how steady RangeAway is (it swings round where ranges meet)
 		FVector2D PeakAway = FVector2D(1.0, 0.0);  // downhill on a lone peak: away from its summit
 		double PeakRadius = 2000.0;
 		double PeakShape = 0.0;  // 0..1 the lone peak's height profile (ridges, faces and its shoulder summit)
+		double PeakCrest = 0.0;  // 0..1 how near it is to the lone peak's crest (a short ridge, not a point)
 		double PeakDistM = 1e9;  // from the lone peak's summit
 		double Central = 0.0;    // 0..1 on the island in the middle of the world (no mountains or desert there)
 		double Meadow = 0.0;     // 0..1 the open meadow right round the start
@@ -370,23 +411,35 @@ private:
 	};
 
 	float RawLandness(double Xm, double Ym) const;
+	/** Grooves running down a slope (see GullyNoise): -1..1, 1 on a rib between them, and its gradient. */
+	double Gully(double Px, double Py, const FVector2D& Down, uint32 Salt, FVector2D& OutGrad) const;
 	/** Raw climate noise: aridity, moisture, hill country and the mountain range field (and the way off its crest). */
 	void ClimateRaw(double Xm, double Ym, double& Arid, double& Moist, double& Hill, double& RangeDist, FVector2D* OutRangeAway = nullptr, double* OutRangeSide = nullptr, double* OutRangeGrad = nullptr) const;
+	/** The fields ClimateRaw works from: the range field itself (0 on a crest) and its slope (per m). */
+	void ClimateFields(double Xm, double Ym, double& Arid, double& Moist, double& Hill, double& R0, double& R0x, double& R0y) const;
+	/** The range distance and its direction from the range field and its slope (as ClimateRaw has them). */
+	void RangeFromField(double R0, double R0x, double R0y, double& RangeDist, FVector2D* OutRangeAway, double* OutRangeSide, double* OutRangeGrad) const;
 	double EdgeDistance(double Xm, double Ym) const; // 0 at the centre, 1 at the rim
 	/** Distance (m) from the middle of the world, stretched the way the central island is (its outline sits near CentralIslandRadiusM * Scale). */
 	double CentralDistM(double Xm, double Ym) const;
 	/** Works out the start point and view (once, at the end of Initialize). */
 	void ChooseSpawn();
 	double HeightM(double Xm, double Ym) const;
-	void EvalLand(double Xm, double Ym, double S, FLandEval& E) const;
-	double LandHeightM(double Xm, double Ym, const FLandEval& E) const;
-	double SeaFloorM(double Xm, double Ym, double S) const;
+	/** Tile: the land tile the point is in (its cached climate and peaks are used), or null to work everything out. */
+	void EvalLand(double Xm, double Ym, double S, FLandEval& E, const FProcLandTile* Tile = nullptr) const;
+	/** Tile (if any) adds the valleys, the lakes and the rivers; OutWater says what water is there. */
+	double LandHeightM(double Xm, double Ym, const FLandEval& E, const FProcLandTile* Tile = nullptr, FProcWaterAt* OutWater = nullptr) const;
+	/** Height and sample of a land point (D: its land field over the sea line). */
+	double LandPointM(double Xm, double Ym, double D, FLandEval& E, FProcWaterAt* OutWater) const;
+	/** The sea floor (m): deeper the further from the coast. S is how far below the sea line the land field is (scaled),
+	 *  L the land field itself. */
+	double SeaFloorM(double Xm, double Ym, double S, double L) const;
+	/** About how far (m) a point at sea is from the nearest coast, from the land field L there and its slope. */
+	double CoastDistanceM(double Xm, double Ym, double L) const;
 	/** Height of a desert island (or the sandy slope around it) if one is near, else false. */
 	bool DesertIslandHeightM(double Xm, double Ym, double SeaFloor, double& OutH, float& OutCore) const;
 	float QuicksandAtM(double Xm, double Ym, const FLandEval& E) const;
 	bool QuicksandPit(int32 Cx, int32 Cy, bool bCheckClimate, double& OutX, double& OutY, double& OutR, double& OutPhase) const;
-	double ErosionAtM(double Xm, double Ym) const;
-	void BuildErosion();
 	void FillLandSample(double Xm, double Ym, double D, FProcWorldSample& Out) const;
 	/** The snow line (m) at a point: varies from range to range, with the way the slope faces and with the shape of the ground. */
 	double SnowLineAtM(double Xm, double Ym, double Hm, const FVector& Normal) const;
@@ -474,8 +527,6 @@ private:
 	mutable TMap<uint64, TOptional<FProcPeak>> FarPeaks;
 	mutable TMap<uint64, TOptional<FProcDesertIsland>> FarIslands;
 
-	// River erosion, stored as a height change (metres) on a coarse grid over the world.
-	TArray<float> Erosion;
-	int32 ErosionRes = 0;
-	double ErosionCellM = 100.0;
+	// The valleys, rivers and lakes, tile by tile.
+	TSharedPtr<FProcLandTiles, ESPMode::ThreadSafe> LandTiles;
 };

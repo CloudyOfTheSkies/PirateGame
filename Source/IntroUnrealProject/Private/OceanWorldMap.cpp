@@ -10,6 +10,8 @@
 #include "ProceduralOceanWorld.h"
 #include "Async/ParallelFor.h"
 #include "Engine/Texture2D.h"
+#include "Framework/Application/SlateApplication.h"
+#include "GameFramework/PlayerController.h"
 #include "Rendering/DrawElements.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/Layout/SBox.h"
@@ -101,6 +103,48 @@ namespace OceanMap
 			const UOceanWorldMap* M = Map.Get();
 			return M ? M->PaintChart(bBig, Geo, Out, Layer, &Args, &Cull) : Layer;
 		}
+		// The mouse: a click marks a spot or teleports there (UOceanWorldMap::OnChartClicked), the wheel zooms the big chart.
+		virtual FReply OnMouseButtonDown(const FGeometry& Geo, const FPointerEvent& E) override
+		{
+			UOceanWorldMap* M = Map.Get();
+			const bool bRight = E.GetEffectingButton() == EKeys::RightMouseButton;
+			if (!M || (!bRight && E.GetEffectingButton() != EKeys::LeftMouseButton))
+			{
+				return FReply::Unhandled();
+			}
+			const FVector2f Local = FVector2f(Geo.AbsoluteToLocal(E.GetScreenSpacePosition()));
+			return M->OnChartClicked(bBig, Local, FVector2f(Geo.GetLocalSize()), bRight) ? FReply::Handled() : FReply::Unhandled();
+		}
+		virtual FReply OnMouseMove(const FGeometry& Geo, const FPointerEvent& E) override
+		{
+			if (UOceanWorldMap* M = Map.Get())
+			{
+				M->OnChartHover(bBig, FVector2f(Geo.AbsoluteToLocal(E.GetScreenSpacePosition())), FVector2f(Geo.GetLocalSize()), true);
+			}
+			return FReply::Unhandled();
+		}
+		virtual void OnMouseLeave(const FPointerEvent& E) override
+		{
+			SLeafWidget::OnMouseLeave(E);
+			if (UOceanWorldMap* M = Map.Get())
+			{
+				M->OnChartHover(bBig, FVector2f::ZeroVector, FVector2f(1.f, 1.f), false);
+			}
+		}
+		virtual FReply OnMouseWheel(const FGeometry& Geo, const FPointerEvent& E) override
+		{
+			UOceanWorldMap* M = Map.Get();
+			if (!M || !bBig)
+			{
+				return FReply::Unhandled();
+			}
+			M->Zoom(E.GetWheelDelta() > 0.f ? -1 : 1);
+			return FReply::Handled();
+		}
+		virtual FCursorReply OnCursorQuery(const FGeometry&, const FPointerEvent&) const override
+		{
+			return FCursorReply::Cursor(EMouseCursor::Crosshairs);
+		}
 
 	private:
 		TWeakObjectPtr<UOceanWorldMap> Map;
@@ -126,7 +170,11 @@ TSharedRef<SWidget> UOceanWorldMap::RebuildWidget()
 		.AutoSize(true)
 		[
 			SNew(SBox)
-			.Visibility_Lambda([Weak]() { const UOceanWorldMap* M = Weak.Get(); return M && M->IsMiniShown() ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+			.Visibility_Lambda([Weak]()
+			{
+				const UOceanWorldMap* M = Weak.Get();
+				return !M || !M->IsMiniShown() ? EVisibility::Collapsed : (M->WantsPointer() ? EVisibility::SelfHitTestInvisible : EVisibility::HitTestInvisible);
+			})
 			[
 				SNew(SPixelFrame)
 				.Frame(EFrame::Panel)
@@ -143,7 +191,7 @@ TSharedRef<SWidget> UOceanWorldMap::RebuildWidget()
 					]
 					+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.f, 4.f, 0.f, 0.f)
 					[
-						SAssignNew(MiniText, SPixelText).Text(TEXT(" ")).Scale(2.f).Color(Color::Ink())
+						SAssignNew(MiniText, SPixelText).Text(TEXT(" ")).Scale(2.4f).Color(Color::Ink()).Justification(ETextJustify::Center)
 					]
 				]
 			]
@@ -154,7 +202,11 @@ TSharedRef<SWidget> UOceanWorldMap::RebuildWidget()
 		.Offset(FMargin(0.f))
 		[
 			SNew(SBox)
-			.Visibility_Lambda([Weak]() { const UOceanWorldMap* M = Weak.Get(); return M && M->IsBigShown() ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+			.Visibility_Lambda([Weak]()
+			{
+				const UOceanWorldMap* M = Weak.Get();
+				return !M || !M->IsBigShown() ? EVisibility::Collapsed : (M->WantsPointer() ? EVisibility::SelfHitTestInvisible : EVisibility::HitTestInvisible);
+			})
 			[
 				SNew(SPixelFrame)
 				.Frame(EFrame::Panel)
@@ -171,7 +223,7 @@ TSharedRef<SWidget> UOceanWorldMap::RebuildWidget()
 						]
 						+ SHorizontalBox::Slot().FillWidth(1.f).HAlign(HAlign_Right).VAlign(VAlign_Center)
 						[
-							SAssignNew(BigInfo, SPixelText).Text(TEXT(" ")).Scale(2.f).Color(Color::Ink()).Justification(ETextJustify::Right)
+							SAssignNew(BigInfo, SPixelText).Text(TEXT(" ")).Scale(2.6f).Color(Color::Ink()).Justification(ETextJustify::Right)
 						]
 					]
 					+ SVerticalBox::Slot().FillHeight(1.f)
@@ -181,8 +233,8 @@ TSharedRef<SWidget> UOceanWorldMap::RebuildWidget()
 					+ SVerticalBox::Slot().AutoHeight().Padding(4.f, 6.f, 4.f, 0.f)
 					[
 						SNew(SPixelText)
-						.Text(TEXT("Wheel or + and - to zoom    M or Esc to put it away\nRed: the equator.   Gold: the treasure islands lie between the gold lines.   X: treasure dug up\nPlaces: dot a hamlet, square a village, framed square a town, red fort a city"))
-						.Scale(2.f).Color(Color::FadedInk())
+						.Text(TEXT("Wheel or + and - to zoom.   M or Esc puts the chart away.\nAdmins: click a spot to mark it, then click the mark (or press Enter) to teleport there. Right click clears it. On the corner chart, hold Alt and click.\nRed: the equator.   Gold: the treasure islands lie between the gold lines.   X: treasure dug up.   Places: dot a hamlet, square a village, framed square a town, red fort a city."))
+						.Scale(2.5f).Color(Color::FadedInk()).WrapWidth(1500.f)
 					]
 				]
 			]
@@ -468,6 +520,15 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 	{
 		return;
 	}
+	// The mouse, free over the big chart (or the corner one while Alt is held); Enter teleports to the mark.
+	UpdatePointer();
+	if (bMarked && IsBigShown())
+	{
+		if (APlayerController* PC = GetOwningPlayer(); PC && PC->WasInputKeyJustPressed(EKeys::Enter))
+		{
+			TeleportTo(MarkAt);
+		}
+	}
 	// Charts that have finished drawing go up.
 	Textures.SetNum(2);
 	if (TownLabels.Num() > 300)
@@ -525,7 +586,11 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 	const FProcWorldGenerator& Gen = *O->GetGenerator();
 	const FString Where = Gen.FormatLatLong(PlayerLoc.X, PlayerLoc.Y);
 	FOceanSettlement Here;
-	const FString MiniLine = O->GetSettlementHere(Here) ? Where + TEXT("\n") + Here.Name + TEXT(" (") + FOceanSettlement::TierName(Here.Tier) + TEXT(")") : Where;
+	FString MiniLine = O->GetSettlementHere(Here) ? Where + TEXT("\n") + Here.Name + TEXT(" (") + FOceanSettlement::TierName(Here.Tier) + TEXT(")") : Where;
+	if (bPointer && !bBig)
+	{
+		MiniLine += O->IsAdmin() ? TEXT("\nClick to teleport there") : TEXT("\nTeleporting is for admins");
+	}
 	if (MiniText.IsValid() && MiniLine != LastMiniText)
 	{
 		LastMiniText = MiniLine;
@@ -547,6 +612,16 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 		if (Charts[1].bBusy)
 		{
 			Info = TEXT("Drawing the chart...   ") + Info;
+		}
+		// Where the mouse points, and the spot marked.
+		if (bMarked)
+		{
+			Info = FString::Printf(TEXT("Marked: %s (%s)\n"), *Gen.FormatLatLong(MarkAt.X, MarkAt.Y),
+				O->IsAdmin() ? TEXT("click the mark or press Enter to teleport") : TEXT("teleporting is for admins")) + Info;
+		}
+		else if (bHover && bHoverBig)
+		{
+			Info = FString::Printf(TEXT("Pointing at %s\n"), *Gen.FormatLatLong(HoverAt.X, HoverAt.Y)) + Info;
 		}
 		if (Info != LastBigInfo)
 		{
@@ -650,6 +725,32 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 		}
 	}
 
+	// The spot marked for teleporting (a red X, with a dotted line to it), and a ring where the mouse points.
+	if (bBigChart && bMarked)
+	{
+		const FVector2f M = ToLocal(MarkAt.X, MarkAt.Y);
+		const FVector2f From = ToLocal(PlayerLoc.X, PlayerLoc.Y);
+		const float Len = (M - From).Size();
+		const FVector2f Dir = Len > 1.f ? (M - From) / Len : FVector2f(1.f, 0.f);
+		for (float D = 8.f; D < Len - 10.f; D += 14.f)
+		{
+			TArray<FVector2f> Seg = { From + Dir * D, From + Dir * FMath::Min(D + 7.f, Len - 10.f) };
+			FSlateDrawElement::MakeLines(Out, Top + 1, Geo.ToPaintGeometry(), Seg, ESlateDrawEffect::None, Color::Gold(), true, 2.f);
+		}
+		const FVector2f Half = FVector2f(IconSize(EIcon::XMark)) * Unit(2.6f) * 0.5f;
+		PaintIcon(EIcon::XMark, Geo, Out, Top + 7, 2.6f, M - Half);
+	}
+	if (bHover && bHoverBig == bBigChart && bPointer)
+	{
+		TArray<FVector2f> Ring;
+		for (int32 k = 0; k <= 24; ++k)
+		{
+			const float A = 2.f * PI * k / 24.f;
+			Ring.Add(HoverLocal + FVector2f(FMath::Cos(A), FMath::Sin(A)) * 9.f);
+		}
+		FSlateDrawElement::MakeLines(Out, Top + 7, Geo.ToPaintGeometry(), Ring, ESlateDrawEffect::None, Color::Bone(), true, 2.f);
+	}
+
 	// The settlements: a mark for each (bigger for bigger places) and the names of those big enough at this zoom.
 	{
 		auto Square = [&](int32 L, const FVector2f& Mid, float Size, const FLinearColor& Col)
@@ -710,7 +811,7 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 			const FVector2f LabelSize = FVector2f(Label->ComputeDesiredSize(1.f));
 			const FVector2f At = L + FVector2f(Mark * 0.5f + 4.f, -LabelSize.Y * 0.5f);
 			FSlateDrawElement::MakeBox(Out, Top + 5, Geo.ToPaintGeometry(LabelSize + FVector2f(6.f, 2.f), FSlateLayoutTransform(At - FVector2f(3.f, 1.f))), White,
-				ESlateDrawEffect::None, FLinearColor(Color::Bone().R, Color::Bone().G, Color::Bone().B, 0.72f));
+				ESlateDrawEffect::None, FLinearColor(0.03f, 0.018f, 0.008f, 0.62f));
 			Label->OnPaint(*Args, Geo.MakeChild(LabelSize, FSlateLayoutTransform(At)), *Cull, Out, Top + 6, FWidgetStyle(), true);
 		}
 	}
@@ -742,4 +843,134 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 		FSlateDrawElement::MakeLines(Out, Top + 3, Geo.ToPaintGeometry(), Tick, ESlateDrawEffect::None, Color::Gold(), false, 3.f);
 	}
 	return Top + 10;
+}
+
+// ----------------------------------------------------------------------------------------------------
+// Teleporting from the charts (admins)
+// ----------------------------------------------------------------------------------------------------
+
+FVector2D UOceanWorldMap::ChartToWorld(bool bBigChart, const FVector2f& Local, const FVector2f& Size) const
+{
+	const double ViewW = bBigChart ? BigWidthCm() : OceanMap::MiniKm * 100000.0;
+	const double CmPerUnit = ViewW / FMath::Max(double(Size.X), 1.0);
+	const FVector2D P = bBigChart ? BigCenter() : FVector2D(PlayerLoc.X, PlayerLoc.Y);
+	return FVector2D(P.X - (Local.Y - Size.Y * 0.5) * CmPerUnit, P.Y + (Local.X - Size.X * 0.5) * CmPerUnit);
+}
+
+FVector2f UOceanWorldMap::WorldToChart(bool bBigChart, const FVector2D& At, const FVector2f& Size) const
+{
+	const double ViewW = bBigChart ? BigWidthCm() : OceanMap::MiniKm * 100000.0;
+	const double CmPerUnit = ViewW / FMath::Max(double(Size.X), 1.0);
+	const FVector2D P = bBigChart ? BigCenter() : FVector2D(PlayerLoc.X, PlayerLoc.Y);
+	return FVector2f(float(Size.X * 0.5 + (At.Y - P.Y) / CmPerUnit), float(Size.Y * 0.5 - (At.X - P.X) / CmPerUnit));
+}
+
+void UOceanWorldMap::OnChartHover(bool bBigChart, const FVector2f& Local, const FVector2f& Size, bool bOver)
+{
+	bHover = bOver && bPointer;
+	bHoverBig = bBigChart;
+	HoverLocal = Local;
+	if (bHover)
+	{
+		HoverAt = ChartToWorld(bBigChart, Local, Size);
+	}
+}
+
+bool UOceanWorldMap::OnChartClicked(bool bBigChart, const FVector2f& Local, const FVector2f& Size, bool bRightButton)
+{
+	AProceduralOceanWorld* O = OceanWorld.Get();
+	if (!O || !O->GetGenerator() || !bPointer)
+	{
+		return false;
+	}
+	if (bRightButton)
+	{
+		bMarked = false;
+		return true;
+	}
+	const FVector2D At = ChartToWorld(bBigChart, Local, Size);
+	// The corner chart (Alt held): straight there.
+	if (!bBigChart)
+	{
+		TeleportTo(At);
+		return true;
+	}
+	// The big chart: a click on the mark goes there; anywhere else marks the spot.
+	if (bMarked && (WorldToChart(true, MarkAt, Size) - Local).Size() < 16.f)
+	{
+		TeleportTo(MarkAt);
+		return true;
+	}
+	bMarked = true;
+	MarkAt = At;
+	if (!O->IsAdmin())
+	{
+		TeleportTo(At); // (says why it can't)
+	}
+	return true;
+}
+
+void UOceanWorldMap::TeleportTo(const FVector2D& At)
+{
+	AProceduralOceanWorld* O = OceanWorld.Get();
+	if (!O || !O->GetGenerator())
+	{
+		return;
+	}
+	if (!O->IsAdmin())
+	{
+		O->ShowMessage(O->IsAdminWorld() ? FString::Printf(TEXT("Only this voyage's admins can teleport, and %s isn't one of them."), *O->GetPlayerName())
+			: FString(TEXT("Teleporting is for admins: turn on Admin Rights in Captain's Orders (The Ship).")), EOceanMessage::Warning, 5.f);
+		return;
+	}
+	const FString Where = O->GetGenerator()->FormatLatLong(At.X, At.Y);
+	O->TeleportPlayer(FVector(At.X, At.Y, 0.0), true);
+	O->ShowMessage(TEXT("Teleported to ") + Where, EOceanMessage::Good, 4.f);
+	bMarked = false;
+	bHover = false;
+	SetBig(false);
+}
+
+void UOceanWorldMap::UpdatePointer()
+{
+	AProceduralOceanWorld* O = OceanWorld.Get();
+	APlayerController* PC = GetOwningPlayer();
+	if (!O || !PC)
+	{
+		return;
+	}
+	// The menu has the mouse while it is up (and gives it back to the game when it closes).
+	const UOceanWorldMenu* Menu = O->GetMenu();
+	if (Menu && Menu->IsOpen())
+	{
+		bPointer = false;
+		bHover = false;
+		return;
+	}
+	// Typing (the command box): the keyboard and the mouse are left to it.
+	if (FSlateApplication::IsInitialized())
+	{
+		const TSharedPtr<SWidget> Focus = FSlateApplication::Get().GetKeyboardFocusedWidget();
+		if (Focus.IsValid() && Focus->GetType().ToString().Contains(TEXT("EditableText")))
+		{
+			return;
+		}
+	}
+	bAltHeld = PC->IsInputKeyDown(EKeys::LeftAlt) || PC->IsInputKeyDown(EKeys::RightAlt);
+	const bool bWant = IsBigShown() || (IsMiniShown() && bAltHeld);
+	if (bWant && (!bPointer || !PC->ShouldShowMouseCursor()))
+	{
+		FInputModeGameAndUI Mode;
+		Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+		Mode.SetHideCursorDuringCapture(false);
+		PC->SetInputMode(Mode);
+		PC->SetShowMouseCursor(true);
+	}
+	else if (!bWant && bPointer)
+	{
+		PC->SetInputMode(FInputModeGameOnly());
+		PC->SetShowMouseCursor(false);
+		bHover = false;
+	}
+	bPointer = bWant;
 }

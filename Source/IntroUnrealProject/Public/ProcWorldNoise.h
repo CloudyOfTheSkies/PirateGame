@@ -26,6 +26,16 @@ public:
 	/** Ridged multifractal (sharp crests, like mountain ridges), 0..1. */
 	float Ridged2(double X, double Y, int32 Octaves, float Lacunarity = 2.1f, float Gain = 0.5f) const;
 
+	/** Noise2 with its slope (per unit of X and Y). */
+	float Noise2D(double X, double Y, double& OutDx, double& OutDy) const;
+
+	/**
+	 * Worn-down fractal noise, roughly -1..1: each finer octave is damped where the coarser ones are steep, so slopes come
+	 * out smooth and the detail gathers on the tops and in the hollows, like eroded ground. Erosion 0 is plain fBm; 1 to 3
+	 * is typical. Optionally its slope (per unit of X and Y, roughly).
+	 */
+	float ErodedFbm2(double X, double Y, int32 Octaves, double Erosion, double* OutDx = nullptr, double* OutDy = nullptr) const;
+
 	/** Integer hash helpers for deterministic random placement. */
 	static uint32 Hash(uint32 A, uint32 B = 0, uint32 C = 0, uint32 D = 0);
 	static float HashToUnit(uint32 H) { return (H & 0x00FFFFFF) / float(0x01000000); }

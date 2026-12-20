@@ -117,14 +117,27 @@ namespace ProcForest
 
 	float WoodsPer100m2(float TablePer100m2, float TreeCover, float SpacingM, float Fill)
 	{
-		// The thick of the woods gets up to twice and a bit what the table says, as far as the spots allow.
-		const float Boost = 1.f + 1.2f * FMath::SmoothStep(0.35f, 0.85f, TreeCover);
-		return FMath::Min(TablePer100m2 * Boost, Fill * SpotsPer100m2(SpacingM));
+		// The thick of the woods gets up to nearly three times what the table says, as far as the spots allow (the spots
+		// are closer than the spacing asked for: see SpotSpacing).
+		const float Boost = 1.f + 1.8f * FMath::SmoothStep(0.3f, 0.8f, TreeCover);
+		return FMath::Min(TablePer100m2 * Boost, Fill * SpotsPer100m2(SpotSpacing(SpacingM)));
+	}
+
+	float SpotSpacing(float SpacingM)
+	{
+		return FMath::Max(SpacingM * 0.85f, 1.f);
+	}
+
+	float OpenCountry(const FProcWorldSample& Smp)
+	{
+		// Open grassland keeps only a fifth of the trees the table gives it (the odd copse and lone tree), and nothing grows
+		// in a river's bed or a lake.
+		return (1.f - 0.8f * Smp.Weight(EProcBiome::Grassland)) * (1.f - FMath::Clamp(Smp.WaterBed * 2.f, 0.f, 1.f));
 	}
 }
 
 FProcForest::FProcForest(const TArray<FProcFoliageType>& Foliage, float InDensityScale, float InSpacingM, float InFill, float InTreeLineM)
-	: NumTypes(Foliage.Num()), DensityScale(InDensityScale), SpacingM(FMath::Max(InSpacingM, 1.f)), Fill(FMath::Clamp(InFill, 0.f, 1.f)), TreeLineM(InTreeLineM)
+	: NumTypes(Foliage.Num()), DensityScale(InDensityScale), AskedSpacingM(InSpacingM), SpacingM(ProcForest::SpotSpacing(InSpacingM)), Fill(FMath::Clamp(InFill, 0.f, 1.f)), TreeLineM(InTreeLineM)
 {
 	CandidateCm = SpacingM * 100.0 / 1.4142135623730951;
 	CandidatesPerTile = FMath::Max(8, FMath::RoundToInt32(10000.0 / CandidateCm)); // tiles of about 100 m
@@ -315,9 +328,9 @@ int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, FSite& Site) const
 	const FProcWorldSample Smp = Gen.Sample(Site.X, Site.Y);
 	const double Hc = Smp.HeightCm;
 	const float Hm = float(Hc * 0.01);
-	if (Hm < 0.3f)
+	if (Hm < 0.3f || Smp.WaterBed > 0.3f)
 	{
-		return INDEX_NONE; // (the sea, and the wet sand at its edge)
+		return INDEX_NONE; // (the sea, and the wet sand at its edge; rivers, lakes and their banks)
 	}
 	const double Step = 150.0;
 	const FVector Nrm = FVector(Hc - Gen.GetHeight(Site.X + Step, Site.Y), Hc - Gen.GetHeight(Site.X, Site.Y + Step), Step).GetSafeNormal();
@@ -410,7 +423,7 @@ int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, FSite& Site) const
 	}
 
 	// A tree here, or not: as thick as the woods are here, as a share of the spots.
-	const float Per100 = WoodsPer100m2(Total * DensityScale, Smp.TreeCover, SpacingM, Fill);
+	const float Per100 = WoodsPer100m2(Total * DensityScale, Smp.TreeCover, AskedSpacingM, Fill) * OpenCountry(Smp);
 	if (HashUnit(Site.Hash, 2u) >= Per100 / SpotsPer100m2(SpacingM))
 	{
 		return INDEX_NONE;

@@ -249,6 +249,13 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Ocean World")
 	bool bGenerateInEditor = true;
 
+	/**
+	 * The main menu level's backdrop: no land and no player, only the sea, the sky and a ship or two under a slow camera,
+	 * with the menu over them (OceanMainMenu.cpp). Starting or loading a voyage opens the ocean world level.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Ocean World")
+	bool bMainMenu = false;
+
 	// --- Terrain ---
 
 	UPROPERTY(EditAnywhere, Category = "Ocean World|Terrain")
@@ -429,8 +436,11 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Ocean World")
 	void TeleportPlayer(FVector Location, bool bToGround);
 
-	/** Remember this world, where the player is and their waypoints (for Play Another Game). */
-	void SaveProgress();
+	/**
+	 * Remember this world, where the player is and their waypoints (the Ship's Log). bInBackground: the file is written
+	 * on a worker thread (autosaves, the menu opening); leaving the game writes it at once.
+	 */
+	void SaveProgress(bool bInBackground = false);
 
 	/**
 	 * A message for the player on a strip of parchment at the top of the screen, for Seconds. One with the same Key (not
@@ -460,6 +470,8 @@ public:
 	/** Commands are on in this world and the player is one of its admins. */
 	bool IsAdmin() const;
 	bool IsAdminWorld() const { return bAdminWorld; }
+	/** Turns commands (and teleporting from the chart) on or off in this world, with the player as its admin (Captain's Orders). */
+	void SetAdminWorld(bool bOn);
 	const FString& GetPlayerName() const { return PlayerName; }
 
 	/** Where the player is and which way they look. */
@@ -776,6 +788,12 @@ private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UActorComponent>> FarTreeComponents;
 
+	// --- rivers and lakes ---
+	/** The water of the rivers and lakes round the view (see ProcRiverWater.h; where they run: ProcLandTiles.h). */
+	TSharedPtr<class FProcRiverWater> RiverWater;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UActorComponent>> RiverWaterComponents;
+
 	// --- settlements (OceanSettlements.h) ---
 	/** The hamlets, villages, towns and cities round the view: their buildings near, blocks far off (OceanSettlementStream.h). */
 	TSharedPtr<class FOceanSettlementStream> Settlements;
@@ -792,6 +810,32 @@ private:
 	double NextTownCheck = 0.0;
 	/** /town [go] [hamlet|village|town|city] */
 	void RunTownCommand(const TArray<FString>& Words, TArray<FString>& Out);
+
+	/**
+	 * The settlements' boats and ships (their layouts' berths): put out when the player comes within reach of the place,
+	 * floated on the tide and the waves (settling on the sand at low water where it is shallow), taken in again behind.
+	 */
+	struct FMooredShip
+	{
+		TWeakObjectPtr<class AOceanShip> Ship;
+		uint64 Town = 0;
+		FVector2D Pos = FVector2D::ZeroVector;
+		double Yaw = 0.0;
+		double FloorCm = -1000.0;
+		uint8 Type = 0;
+		bool bAnchored = false;
+	};
+	TArray<FMooredShip> MooredShips;
+	/** Which settlements' boats are out (or being put out: the next berth to fill). */
+	TMap<uint64, int32> MooredTowns;
+	void UpdateMooredShips(const FVector& View);
+	void DestroyMooredShips();
+	/** A moored ship the player, on a pier or a quay beside her, can climb aboard. */
+	class AOceanShip* FindMooredShipFromPier(const FVector& Feet) const;
+	/** Floats a settlement's boat at her berth: on the tide and (near the view) the waves, or sitting on the sea floor. */
+	void FloatMoored(const FMooredShip& M, bool bWaves) const;
+	/** Where a new voyage starts: the square of the village on the start's island (false if the world has none). */
+	bool FindStartSettlement(FVector& OutAt, float& OutYaw) const;
 
 	/**
 	 * After a teleport onto the ground the player is held where they were put until the ground's collision under them is
@@ -817,6 +861,33 @@ private:
 	FVector SkyAtmosphereAt = FVector(1e30);
 	/** Makes the round sea meshes (in place of the flat planes, which are too coarse to carry waves). */
 	void CreateSeaMeshes();
+	/** Our own copies of the sea's materials (so their painted sky can dim at night), then the sea meshes. */
+	void SetupSeaMaterials();
+
+	// --- The main menu level (bMainMenu; OceanMainMenu.cpp) ---
+	void BeginMainMenu();
+	void TickMainMenu(float DeltaSeconds);
+	/** -OceanMenuShots: steps through the title screen's pages, a screenshot of each, then quits. */
+	void UpdateMenuShots();
+	UPROPERTY(Transient)
+	TObjectPtr<class ACameraActor> MenuCamera;
+	struct FMenuShip
+	{
+		TWeakObjectPtr<class AOceanShip> Ship;
+		FVector Location = FVector::ZeroVector;
+		double Yaw = 0.0;
+		double Speed = 0.0; // cm/s
+	};
+	TArray<FMenuShip> MenuShips;
+	FVector MenuSpot = FVector::ZeroVector;
+	double MenuYaw = 0.0;
+	double MenuClock = 0.0;
+	int32 MenuShot = -1;
+	double MenuShotAt = 0.0;
+
+	/** Closing the game's window: the voyage is saved first (as it is by quitting from the menu). */
+	void OnViewportCloseRequested(class FViewport* Viewport);
+	FDelegateHandle CloseRequestedHandle;
 	void SetupPlayer();
 	/** Puts PlayerMesh on the player's character (again after a respawn). */
 	void ApplyPlayerMesh();
@@ -958,6 +1029,7 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<class UProceduralMeshComponent> SeaUnderMesh;
 	TWeakObjectPtr<class UTexture2D> SeaShoreTexSet;
+	TWeakObjectPtr<class UTexture2D> SeaBedTexSet;
 	FLinearColor WaterSkyReflection = FLinearColor(0.25f, 0.38f, 0.6f);
 	float UndersideBrightness = 1.2f;
 	UPROPERTY(Transient)
@@ -985,6 +1057,7 @@ private:
 		int32 Weather = -1; // the weather for this shot (an EOceanWeather; -1: leave it)
 		bool bLog = false;  // with the captain's log (F12) up
 		float RenderM = -1.f; // the render distance for this shot (m; -1: 10 km)
+		double WorldDay = -1.0; // the day and time for this shot (world days, for the moon and the tide; -1: leave it)
 	};
 	void ProbeTourPixels(class APlayerController* PC, const FString& StopName);
 	void UpdateTour();

@@ -1,5 +1,6 @@
 #include "OceanWeather.h"
 
+#include "OceanRainField.h"
 #include "OceanSkyCycle.h"
 #include "OceanWorldHud.h"
 #include "ProcWorldGenerator.h"
@@ -63,14 +64,14 @@ namespace OceanWeatherImpl
 	const FName CloudCover(TEXT("CloudCover")), CloudOffset(TEXT("CloudOffset")), CloudDark(TEXT("CloudDark")), CloudStorm(TEXT("CloudStorm"));
 	const FName PrecipOrigin(TEXT("PrecipOrigin")), PrecipVel(TEXT("PrecipVel")), PrecipBox(TEXT("PrecipBox")), PrecipAmount(TEXT("PrecipAmount")), PrecipLight(TEXT("PrecipLight"));
 	const FName Puddles(TEXT("Puddles")), RainRipples(TEXT("RainRipples")), SandDrift(TEXT("SandDrift")), SandBlow(TEXT("SandBlow"));
-	const FName WaveOrigin(TEXT("WaveOrigin")), ShoreOrigin(TEXT("ShoreOrigin"));
+	const FName WaveOrigin(TEXT("WaveOrigin")), ShoreOrigin(TEXT("ShoreOrigin")), SeabedOrigin(TEXT("SeabedOrigin")), Tide(TEXT("Tide"));
 	const FName CloudOffset2(TEXT("CloudOffset2")), CloudFlash(TEXT("Flash"));
-	/** The waves' parameters: Wave0..5 = (direction x, y, wave number, height), WaveP0..5 = (phase, sharpness, reach, 0). */
+	/** The waves' parameters: Wave0..7 = (direction x, y, wave number, height), WaveP0..7 = (phase, sharpness, reach, 0). */
 	const FName& WaveName(int32 i, bool bPhase)
 	{
 		static const FName Names[2][OceanWaves::Num] = {
-			{ TEXT("Wave0"), TEXT("Wave1"), TEXT("Wave2"), TEXT("Wave3"), TEXT("Wave4"), TEXT("Wave5") },
-			{ TEXT("WaveP0"), TEXT("WaveP1"), TEXT("WaveP2"), TEXT("WaveP3"), TEXT("WaveP4"), TEXT("WaveP5") } };
+			{ TEXT("Wave0"), TEXT("Wave1"), TEXT("Wave2"), TEXT("Wave3"), TEXT("Wave4"), TEXT("Wave5"), TEXT("Wave6"), TEXT("Wave7") },
+			{ TEXT("WaveP0"), TEXT("WaveP1"), TEXT("WaveP2"), TEXT("WaveP3"), TEXT("WaveP4"), TEXT("WaveP5"), TEXT("WaveP6"), TEXT("WaveP7") } };
 		return Names[bPhase ? 1 : 0][i];
 	}
 
@@ -82,8 +83,59 @@ namespace OceanWeatherImpl
 	constexpr double ShoreSizeCm = 2400000.0;
 	constexpr double ShoreRebuildCm = 400000.0;
 
+	/** The sea floor map round the camera: this many texels across this many cm (16 m each), rebuilt a kilometre on. */
+	constexpr int32 SeabedRes = 256;
+	constexpr double SeabedSizeCm = 409600.0;
+	constexpr double SeabedRebuildCm = 100000.0;
+
+	/**
+	 * A square map of bytes as a texture the materials can read (linear, bilinear, clamped at its edges). Every map gets a
+	 * name of its own: a new one made with the old one's name took the old object's place, its GPU copy was released
+	 * under the materials still reading it, and they read nothing but zeros (the waves lost the shore map that way after
+	 * the first few kilometres).
+	 */
+	UTexture2D* MakeByteTexture(int32 Res, const TArray<uint8>& Values, const TCHAR* Name)
+	{
+		UTexture2D* Tex = UTexture2D::CreateTransient(Res, Res, PF_G8, MakeUniqueObjectName(GetTransientPackage(), UTexture2D::StaticClass(), FName(Name)));
+		if (!Tex)
+		{
+			return nullptr;
+		}
+		Tex->SRGB = false;
+		Tex->Filter = TF_Bilinear;
+		Tex->AddressX = TA_Clamp;
+		Tex->AddressY = TA_Clamp;
+		Tex->NeverStream = true;
+		FTexture2DMipMap& Mip = Tex->GetPlatformData()->Mips[0];
+		void* Data = Mip.BulkData.Lock(LOCK_READ_WRITE);
+		FMemory::Memcpy(Data, Values.GetData(), Values.Num());
+		Mip.BulkData.Unlock();
+		Tex->UpdateResource();
+		uint8* Copy = static_cast<uint8*>(FMemory::Malloc(Values.Num()));
+		FMemory::Memcpy(Copy, Values.GetData(), Values.Num());
+		FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(0, 0, 0, 0, uint32(Res), uint32(Res));
+		Tex->UpdateTextureRegions(0, 1, Region, uint32(Res), 1, Copy, [](uint8* SrcData, const FUpdateTextureRegion2D* Regions)
+		{
+			FMemory::Free(SrcData);
+			delete Regions;
+		});
+		return Tex;
+	}
+
 	/** Drops round the camera (12,000 of them; how many show depends on how hard it rains). */
 	constexpr int32 NumDrops = 12000;
+
+	/**
+	 * The rain shafts: a grid of ShaftGrid x ShaftGrid upright quads ShaftSpacingCm apart round the camera (54 km across),
+	 * each ShaftWidthCm wide and reaching up to ShaftTopCm, under the clouds' bases.
+	 */
+	constexpr int32 ShaftGrid = 37; // (odd: the middle quad stands on the camera's own cell)
+	constexpr double ShaftSpacingCm = 150000.0;
+	constexpr double ShaftWidthCm = 290000.0;
+	constexpr double ShaftTopCm = 190000.0;
+
+	// The rain cells' parameters on the drops', the shafts' and the clouds' own instances.
+	const FName RainCell(TEXT("RainCell")), RainShare(TEXT("RainShare")), ShaftLook(TEXT("ShaftLook")), ShaftLight(TEXT("ShaftLight")), ShaftSlant(TEXT("ShaftSlant"));
 }
 
 UOceanWeather::UOceanWeather()
@@ -106,6 +158,11 @@ void UOceanWeather::SetWorld(int32 Seed, double PrevailingWindAngle)
 	PrevailingAngle = PrevailingWindAngle;
 	Clock = Rng.FRandRange(0.f, 20000.f);
 	SpellVeer = Rng.FRandRange(-0.5f, 0.5f);
+	// Every world's ocean has its own swell, from storms far away (the same world always has the same one).
+	{
+		FRandomStream SwellRng(Seed * 31 + 5);
+		SwellBaseM = SwellRng.FRandRange(0.4f, 0.8f);
+	}
 	NextVeer = SpellVeer;
 	StartSpell();
 }
@@ -119,12 +176,14 @@ UOceanWeather::FLook UOceanWeather::LookOf(EOceanWeather Kind)
 	case EOceanWeather::Fair:     L.Cover = 0.35f; L.Wind = 4.5f; break;
 	case EOceanWeather::Cloudy:   L.Cover = 0.6f; L.Wind = 6.5f; L.Fog = 1.3f; L.Dark = 0.2f; L.Storm = 0.1f; break;
 	case EOceanWeather::Overcast: L.Cover = 0.93f; L.Wind = 7.5f; L.Fog = 1.8f; L.Dark = 0.5f; L.Storm = 0.1f; break;
-	case EOceanWeather::Rain:     L.Cover = 0.97f; L.Precip = 0.65f; L.Wind = 8.5f; L.Fog = 2.8f; L.Dark = 0.65f; L.Storm = 0.3f; break;
+	// (RainShare: the rain falls from the cores of the clouds, this share of the sky; showers between dry spells.)
+	case EOceanWeather::Rain:     L.Cover = 0.97f; L.Precip = 0.65f; L.Wind = 8.5f; L.Fog = 2.8f; L.Dark = 0.65f; L.Storm = 0.3f; L.RainShare = 0.35f; break;
 	// A gale: low racing cloud, driving rain and a huge sea, the odd flash of lightning.
-	case EOceanWeather::Storm:    L.Cover = 1.f; L.Precip = 0.85f; L.Wind = 15.f; L.Fog = 3.2f; L.Dark = 0.8f; L.Storm = 0.75f; L.Lightning = 0.25f; break;
+	case EOceanWeather::Storm:    L.Cover = 1.f; L.Precip = 0.85f; L.Wind = 15.f; L.Fog = 3.2f; L.Dark = 0.8f; L.Storm = 0.75f; L.Lightning = 0.25f; L.RainShare = 0.55f; break;
 	case EOceanWeather::Fog:      L.Cover = 0.45f; L.Wind = 1.5f; L.Fog = 14.f; L.Dark = 0.25f; break;
-	// Towering black thunderheads, a downpour, lightning every few seconds; squally winds but less than a gale.
-	case EOceanWeather::Thunderstorm: L.Cover = 1.f; L.Precip = 1.f; L.Wind = 10.5f; L.Fog = 3.4f; L.Dark = 0.95f; L.Storm = 1.f; L.Lightning = 1.f; break;
+	// Towering black thunderheads, a downpour, lightning every few seconds; squally winds but less than a gale. The
+	// downpours come from separate storm cells.
+	case EOceanWeather::Thunderstorm: L.Cover = 1.f; L.Precip = 1.f; L.Wind = 10.5f; L.Fog = 3.4f; L.Dark = 0.95f; L.Storm = 1.f; L.Lightning = 1.f; L.RainShare = 0.3f; break;
 	default: break;
 	}
 	return L;
@@ -148,6 +207,7 @@ UOceanWeather::FLook UOceanWeather::CurrentLook() const
 	L.Dark = FMath::Lerp(A.Dark, B.Dark, T);
 	L.Storm = FMath::Lerp(A.Storm, B.Storm, T);
 	L.Lightning = FMath::Lerp(A.Lightning, B.Lightning, T);
+	L.RainShare = FMath::Lerp(A.RainShare, B.RainShare, T);
 	return L;
 }
 
@@ -356,7 +416,9 @@ void UOceanWeather::CreatePrecipMesh()
 	PrecipMesh->RegisterComponent();
 	PrecipMesh->CreateMeshSection_LinearColor(0, Verts, Tris, Normals, UV0, UV1, TArray<FVector2D>(), TArray<FVector2D>(), TArray<FLinearColor>(),
 		TArray<FProcMeshTangent>(), false);
-	PrecipMesh->SetMaterial(0, Mat);
+	// (Its own instance: it is told where the raining clouds are, which the parameter collection doesn't carry.)
+	PrecipMID = UMaterialInstanceDynamic::Create(Mat, this);
+	PrecipMesh->SetMaterial(0, PrecipMID);
 	PrecipMesh->SetVisibility(false);
 }
 
@@ -413,6 +475,12 @@ void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, co
 	{
 		FindLevelPieces();
 	}
+	if (!RainField)
+	{
+		// Where the rain falls: the cores of the clouds, worked out from the clouds' own maps (made in the background).
+		RainField = MakeShared<FOceanRainField>();
+		RainField->Start();
+	}
 	const float Dt = FMath::Clamp(DeltaSeconds, 0.f, 0.25f);
 	Clock += Dt;
 	if (FirstClock < 0.0)
@@ -460,6 +528,13 @@ void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, co
 		const double Veer = FMath::Lerp(double(SpellVeer), double(NextVeer), bChanging ? double(SmoothStep(0.f, 1.f, Blend)) : 0.0);
 		const double Angle = PrevailingAngle + Veer + 0.45 * Wander(Clock, 1.7);
 		const float Base = L.Wind * float(1.0 + 0.25 * Wander(Clock * 1.7, 5.3));
+		// The moon: the waves are biggest on the middle day of its cycle, and the tide comes in and goes out.
+		if (Sky)
+		{
+			const FOceanMoon& Moon = Sky->GetMoon();
+			MoonBoost = Moon.WaveBoost;
+			TideCm = Moon.TideM * 100.f;
+		}
 		UpdateSea(CameraLocation, Dt, Base * 1.25f, L.Storm, Angle, Generator, Collection ? GetCollectionInstance() : nullptr);
 	}
 	if (Sky)
@@ -519,10 +594,10 @@ void UOceanWeather::Update(const FVector& CameraLocation, float DeltaSeconds, co
 	if (Now - LastLog > 10.0)
 	{
 		LastLog = Now;
-		UE_LOG(LogTemp, Log, TEXT("Weather: %s (%s%s, %.0f s) cover %.2f precip %d %.2f wind %.1f m/s to %.0f deg temp %.1f C wet %.2f puddles %.2f fog %.2f sand %.2f sea %.2f m (here %.2f m, shore %.0f m, surface %.0f cm) strikes %d clouds %s mpc %s"),
+		UE_LOG(LogTemp, Log, TEXT("Weather: %s (%s%s, %.0f s) cover %.2f precip %d %.2f (under a cloud %.2f, here %.2f of it, %.2f of the sky raining, shafts %s) wind %.1f m/s to %.0f deg temp %.1f C wet %.2f puddles %.2f fog %.2f sand %.2f sea %.2f m swell %.2f m moon x%.2f (here %.2f m, shore %.0f m, depth %.0f cm, surface %.0f cm, tide %.0f cm) strikes %d clouds %s mpc %s"),
 			*GetWeatherName(), KindName(Current), bChanging ? *FString::Printf(TEXT(" -> %s %.2f"), KindName(Next), Blend) : TEXT(""), SpellLeft, Cover, int32(PrecipType),
-			PrecipAmount, WindNow, WindToYaw, TemperatureC, Wetness, Puddles, Fogginess, SandBlow, SeaHsM, GetLocalWaveHeightM(), ShoreDistM, SurfaceZ, Strikes,
-			Clouds.IsValid() ? TEXT("ours") : TEXT("level's"), Collection ? TEXT("yes") : TEXT("no"));
+			PrecipAmount, PrecipStrength, RainHere, RainShareNow, (ShaftMesh && ShaftMesh->IsVisible()) ? TEXT("on") : TEXT("off"), WindNow, WindToYaw, TemperatureC, Wetness, Puddles, Fogginess, SandBlow, SeaHsM, SwellHsM, MoonBoost, GetLocalWaveHeightM(), ShoreDistM,
+			DepthAt(CameraLocation.X, CameraLocation.Y), SurfaceZ, TideCm, Strikes, Clouds.IsValid() ? TEXT("ours") : TEXT("level's"), Collection ? TEXT("yes") : TEXT("no"));
 	}
 }
 
@@ -556,9 +631,34 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 	TemperatureC = BiomeTempC - 6.5f * AltitudeM / 1000.f + DayRange * Diurnal * (1.f - 0.55f * L.Cover) - 2.5f * L.Cover - 3.f * L.Precip - 1.5f * Fogginess
 		+ Season.TempOffsetC; // (summer warmer, winter colder: a winter storm can bring snow down to the coast)
 
+	// --- Where the rain falls ---
+	// Only under the raining clouds: the cores of the clouds, a share of the sky that grows with the weather (always
+	// inside the clouds). RainHere is how much of their rain comes down where the player is (0 in a dry patch between
+	// showers); RainNear the most round the drops' box, so rain at its edge shows before it reaches the camera.
+	RainShareNow = FMath::Min(L.RainShare, L.Cover * 0.9f);
+	const bool bCells = RainField.IsValid() && RainField->Poll();
+	if (bCells)
+	{
+		const FVector2D Off(FMath::Fmod(CloudOffsetKm.X, 1000.0), FMath::Fmod(CloudOffsetKm.Y, 1000.0));
+		const FVector2D Off2(FMath::Fmod(CloudOffset2Km.X, 1000.0), FMath::Fmod(CloudOffset2Km.Y, 1000.0));
+		RainHere = RainField->RainAt(Camera.X, Camera.Y, Off, Off2, L.Cover, RainShareNow);
+		RainNear = RainHere;
+		for (int32 k = 0; k < 4; ++k)
+		{
+			const double A = k * UE_HALF_PI + 0.4;
+			RainNear = FMath::Max(RainNear, RainField->RainAt(Camera.X + 1800.0 * FMath::Cos(A), Camera.Y + 1800.0 * FMath::Sin(A), Off, Off2, L.Cover, RainShareNow));
+		}
+	}
+	else
+	{
+		// (The first moment, before the clouds' maps are made: as it was, everywhere.)
+		RainHere = RainNear = 1.f;
+	}
+
 	// --- What falls from the sky here ---
+	// WantStrength is how hard it falls under a raining cloud; rain and snow come down here RainHere of that.
 	EOceanPrecip Want = EOceanPrecip::None;
-	float WantAmount = 0.f;
+	float WantStrength = 0.f;
 	bRainDriesUp = false;
 	if (!bUnderwater && !bInCave)
 	{
@@ -567,28 +667,28 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 			if (TemperatureC < 0.5f || AltitudeM > SnowLineM - 150.f)
 			{
 				Want = EOceanPrecip::Snow;
-				WantAmount = L.Precip;
+				WantStrength = L.Precip;
 			}
 			else
 			{
 				Want = EOceanPrecip::Rain;
-				WantAmount = L.Precip * (1.f - 0.92f * DesertShare);
+				WantStrength = L.Precip * (1.f - 0.92f * DesertShare);
 				bRainDriesUp = DesertShare > 0.5f;
 			}
 		}
-		// A desert gale picks up the sand.
+		// A desert gale picks up the sand (it needs no cloud).
 		const float Sand = DesertShare * SmoothStep(9.f, 15.f, WindMean);
-		if (Sand > 0.05f && Sand > WantAmount)
+		if (Sand > 0.05f && Sand > WantStrength * RainHere)
 		{
 			Want = EOceanPrecip::Sand;
-			WantAmount = Sand;
+			WantStrength = Sand;
 		}
 	}
 	if (Want != PrecipType && !bSnap)
 	{
 		// Let the old kind die away before the new one starts.
-		PrecipAmount = FMath::Max(PrecipAmount - Dt / 1.5f, 0.f);
-		if (PrecipAmount <= 0.f)
+		PrecipStrength = FMath::Max(PrecipStrength - Dt / 1.5f, 0.f);
+		if (PrecipStrength <= 0.f)
 		{
 			PrecipType = Want;
 		}
@@ -596,10 +696,12 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 	else
 	{
 		PrecipType = Want;
-		PrecipAmount = Approach(PrecipAmount, WantAmount, 3.f);
+		PrecipStrength = Approach(PrecipStrength, WantStrength, 3.f);
 	}
+	const bool bFromClouds = PrecipType == EOceanPrecip::Rain || PrecipType == EOceanPrecip::Snow;
+	PrecipAmount = PrecipStrength * (bFromClouds ? RainHere : 1.f);
 	// The ground gets wet in a couple of minutes of rain and dries out over several (faster in the sun and the desert).
-	if (PrecipType == EOceanPrecip::Rain && PrecipAmount > 0.f)
+	if (PrecipType == EOceanPrecip::Rain && PrecipAmount > 0.02f) // (not at the very edge of a shower)
 	{
 		Wetness = FMath::Min(Wetness + Dt * PrecipAmount / 100.f, 1.f);
 	}
@@ -613,7 +715,7 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 		Wetness = 0.f;
 	}
 	// Puddles fill after a few minutes of steady rain and take a long while to dry up again.
-	if (PrecipType == EOceanPrecip::Rain && PrecipAmount > 0.f)
+	if (PrecipType == EOceanPrecip::Rain && PrecipAmount > 0.02f) // (not at the very edge of a shower)
 	{
 		Puddles = FMath::Min(Puddles + Dt * PrecipAmount / 200.f, 1.f);
 	}
@@ -639,7 +741,12 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 	{
 		const float SandFog = PrecipType == EOceanPrecip::Sand ? PrecipAmount : 0.f;
 		// Falling snow hides the slopes it lands on if the haze is as thick as in the rain down below.
-		const float FogMul = PrecipType == EOceanPrecip::Snow ? FMath::Min(L.Fog, 1.6f) : L.Fog;
+		float FogMul = PrecipType == EOceanPrecip::Snow ? FMath::Min(L.Fog, 1.6f) : L.Fog;
+		// Out from under the rain the air clears to an overcast day's (and the rain shafts stand out in it).
+		if (L.Precip > 0.02f && bCells)
+		{
+			FogMul = FMath::Lerp(FMath::Min(FogMul, 1.8f), FogMul, FMath::Clamp(RainHere * 1.5f, 0.f, 1.f));
+		}
 		// A short render distance: haze thick enough that the land has faded out by then (about 5% of it left).
 		// It starts part of the way out, so close by it is clear.
 		const float WeatherFog = BaseFogDensity * FogMul * (1.f + 9.f * SandFog);
@@ -674,7 +781,8 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 		Box = FVector(2800.0, 2800.0, 1200.0);
 		Vel = FVector(Dir.X, Dir.Y, 0.0) * FMath::Max(WindNow, 6.f) * 110.0 + FVector(0.0, 0.0, -25.0);
 	}
-	const bool bShowDrops = PrecipType != EOceanPrecip::None && PrecipAmount > 0.005f && !bUnderwater && !bInCave;
+	// (The drops' material leaves out those outside the raining clouds, drop by drop.)
+	const bool bShowDrops = PrecipType != EOceanPrecip::None && PrecipStrength > 0.005f && (!bFromClouds || RainNear > 0.002f) && !bUnderwater && !bInCave;
 	if (bShowDrops && !PrecipMesh)
 	{
 		CreatePrecipMesh();
@@ -719,13 +827,16 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 			P->SetScalarParameterValue(OceanWeatherImpl::WindPhase, float(FMath::Fmod(WindPhase, 100000.0)));
 			P->SetScalarParameterValue(Gust, G);
 			P->SetScalarParameterValue(OceanWeatherImpl::Wetness, Wetness);
-			P->SetScalarParameterValue(Waves, FMath::Lerp(0.55f, 1.3f, SmoothStep(1.f, 18.f, SeaWind)));
-			P->SetScalarParameterValue(Whitecaps, SmoothStep(7.f, 16.f, SeaWind));
+			// (Never glassy: even on a still day the swell and a breath of air ruffle the surface.)
+			P->SetScalarParameterValue(Waves, FMath::Lerp(0.8f, 1.3f, SmoothStep(1.f, 18.f, SeaWind)));
+			// A few white horses from a moderate breeze on, many in a gale, more round the full moon.
+			P->SetScalarParameterValue(Whitecaps, FMath::Min(SmoothStep(4.5f, 15.f, SeaWind) * MoonBoost, 1.f));
 
 			P->SetVectorParameterValue(PrecipOrigin, FLinearColor(float(Origin.X), float(Origin.Y), float(Origin.Z), float(Camera.Z)));
 			P->SetVectorParameterValue(PrecipVel, FLinearColor(float(Vel.X), float(Vel.Y), float(Vel.Z), Kind));
 			P->SetVectorParameterValue(PrecipBox, FLinearColor(float(Box.X), float(Box.Y), float(Box.Z), 0.f));
-			P->SetScalarParameterValue(OceanWeatherImpl::PrecipAmount, bShowDrops ? PrecipAmount : 0.f);
+			// (Under a raining cloud: the drops' material thins them out by where they are.)
+			P->SetScalarParameterValue(OceanWeatherImpl::PrecipAmount, bShowDrops ? PrecipStrength : 0.f);
 			P->SetScalarParameterValue(PrecipLight, FMath::Lerp(0.04f, 0.55f, Daylight) * (1.f - 0.3f * L.Dark) + 0.4f * LightningFlash);
 			P->SetScalarParameterValue(OceanWeatherImpl::Puddles, Puddles);
 			P->SetScalarParameterValue(RainRipples, PrecipType == EOceanPrecip::Rain ? PrecipAmount : 0.f);
@@ -763,6 +874,140 @@ void UOceanWeather::ApplyLook(const FLook& L, const FVector& Camera, float Dt, f
 		CloudMID->SetVectorParameterValue(CloudFlash, FLinearColor(float(BoltAt.X * 1e-5), float(BoltAt.Y * 1e-5), 3.5f, 0.f));
 		CloudMID->SetScalarParameterValue(FName(TEXT("FlashGlow")), CloudGlow * 6.f);
 	}
+	ApplyRainCells(L, Camera, FVector(Dir.X, Dir.Y, 0.0) * WindNow * 100.0, Daylight);
+}
+
+void UOceanWeather::ApplyRainCells(const FLook& L, const FVector& Camera, const FVector& WindCm, float Daylight)
+{
+	using namespace OceanWeatherImpl;
+	// The drift of the two families of clouds, as the clouds' instance has it (the rain falls from the same clouds).
+	const FLinearColor Off(float(FMath::Fmod(CloudOffsetKm.X, 1000.0)), float(FMath::Fmod(CloudOffsetKm.Y, 1000.0)), 0.f, 0.f);
+	const FLinearColor Off2(float(FMath::Fmod(CloudOffset2Km.X, 1000.0)), float(FMath::Fmod(CloudOffset2Km.Y, 1000.0)), 0.f, 0.f);
+	const bool bFromClouds = PrecipType == EOceanPrecip::Rain || PrecipType == EOceanPrecip::Snow;
+	// (cover, share of the sky raining, the height the clouds' bend is read at, whether the drops keep to the clouds)
+	const FLinearColor Cell(L.Cover, RainShareNow, float(FOceanRainField::BendAltKm), bFromClouds ? 1.f : 0.f);
+	if (CloudMID)
+	{
+		// The raining clouds are darker, denser and lower.
+		CloudMID->SetScalarParameterValue(RainShare, RainShareNow);
+	}
+	if (PrecipMID)
+	{
+		PrecipMID->SetVectorParameterValue(CloudOffset, Off);
+		PrecipMID->SetVectorParameterValue(CloudOffset2, Off2);
+		PrecipMID->SetVectorParameterValue(RainCell, Cell);
+	}
+
+	// --- The rain shafts, under the raining clouds round about (none where the rain is snow up a mountain: they would
+	// stand grey on the white slopes; none under the sea or in a cave) ---
+	const bool bShafts = L.Precip > 0.02f && RainShareNow > 0.01f && PrecipType != EOceanPrecip::Snow && !bUnderwater && !bInCave
+		&& RainField.IsValid() && RainField->IsReady();
+	if (bShafts && !ShaftMesh)
+	{
+		CreateShaftMesh();
+	}
+	if (!ShaftMesh)
+	{
+		return;
+	}
+	if (ShaftMesh->IsVisible() != bShafts)
+	{
+		ShaftMesh->SetVisibility(bShafts);
+	}
+	if (!bShafts || !ShaftMID)
+	{
+		return;
+	}
+	// The grid keeps to whole cells of the world (the material jitters each by its cell), so nothing jumps as it follows.
+	ShaftMesh->SetWorldLocation(FVector(FMath::RoundToDouble(Camera.X / ShaftSpacingCm) * ShaftSpacingCm, FMath::RoundToDouble(Camera.Y / ShaftSpacingCm) * ShaftSpacingCm, 0.0));
+	ShaftMID->SetVectorParameterValue(CloudOffset, Off);
+	ShaftMID->SetVectorParameterValue(CloudOffset2, Off2);
+	ShaftMID->SetVectorParameterValue(RainCell, FLinearColor(Cell.R, Cell.G, Cell.B, 1.f));
+	// How thick (heavier rain, thicker curtains), how much of the bottom has dried up before it lands (over a desert the
+	// rain hangs from the clouds and never reaches the ground), the grid's spacing and how far it reaches.
+	const float Virga = 0.55f * FMath::Clamp((DesertShare - 0.2f) / 0.6f, 0.f, 1.f);
+	ShaftMID->SetVectorParameterValue(ShaftLook, FLinearColor(0.25f + 0.3f * L.Precip, Virga, float(ShaftSpacingCm), float(ShaftSpacingCm * (ShaftGrid - 1) * 0.5)));
+	// Grey-blue, as bright on screen whatever the eye has got used to (dim at night, lit by the lightning).
+	const float Light = (FMath::Lerp(0.03f, 0.5f, Daylight) * (1.f - 0.3f * L.Dark) + 0.35f * LightningFlash);
+	ShaftMID->SetVectorParameterValue(ShaftLight, FLinearColor(0.66f * Light, 0.7f * Light, 0.78f * Light, 0.f));
+	// The rain falls at about 9.5 m/s and the wind carries it: the shafts lean downwind (half of it: they start where the
+	// rain leaves the cloud, which drifts too).
+	ShaftMID->SetVectorParameterValue(ShaftSlant, FLinearColor(float(WindCm.X / 950.0 * 0.5), float(WindCm.Y / 950.0 * 0.5), float(ShaftWidthCm), float(ShaftTopCm)));
+}
+
+void UOceanWeather::CreateShaftMesh()
+{
+	using namespace OceanWeatherImpl;
+	UMaterialInterface* Mat = ShaftMaterial.LoadSynchronous();
+	AActor* Owner = GetOwner();
+	if (!Mat || !Owner)
+	{
+		static bool bWarned = false;
+		if (!Mat && !bWarned)
+		{
+			bWarned = true;
+			UE_LOG(LogTemp, Warning, TEXT("Weather: no %s (run the OceanWorld commandlet with -RainWet); no rain shafts"), *ShaftMaterial.ToSoftObjectPath().ToString());
+		}
+		return;
+	}
+	// Every shaft is a quad whose corners all sit at its cell's foot (the top two raised to the cloud base, so the bounds
+	// reach up there); the material opens it out to face the camera. UV0 is the corner.
+	TArray<FVector> Verts;
+	TArray<int32> Tris;
+	TArray<FVector> Normals;
+	TArray<FVector2D> UV0;
+	const int32 N = ShaftGrid;
+	Verts.Reserve(N * N * 4);
+	Tris.Reserve(N * N * 6);
+	Normals.Init(FVector::UpVector, N * N * 4);
+	UV0.Reserve(N * N * 4);
+	for (int32 j = 0; j < N; ++j)
+	{
+		for (int32 i = 0; i < N; ++i)
+		{
+			const FVector Foot((i - (N - 1) * 0.5) * ShaftSpacingCm, (j - (N - 1) * 0.5) * ShaftSpacingCm, 0.0);
+			const int32 Base = Verts.Num();
+			const FVector2D Corners[4] = { FVector2D(0, 0), FVector2D(1, 0), FVector2D(1, 1), FVector2D(0, 1) };
+			for (int32 c = 0; c < 4; ++c)
+			{
+				Verts.Add(Foot + FVector(0.0, 0.0, Corners[c].Y * ShaftTopCm));
+				UV0.Add(Corners[c]);
+			}
+			Tris.Append({ Base, Base + 1, Base + 2, Base, Base + 2, Base + 3 });
+		}
+	}
+	ShaftMesh = NewObject<UProceduralMeshComponent>(Owner, TEXT("RainShafts"));
+	ShaftMesh->SetUsingAbsoluteLocation(true);
+	ShaftMesh->SetUsingAbsoluteRotation(true);
+	ShaftMesh->SetUsingAbsoluteScale(true);
+	ShaftMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	ShaftMesh->SetCastShadow(false);
+	ShaftMesh->SetCanEverAffectNavigation(false);
+	ShaftMesh->bAffectDistanceFieldLighting = false;
+	ShaftMesh->bAffectDynamicIndirectLighting = false;
+	ShaftMesh->bVisibleInRayTracing = false;
+	ShaftMesh->bVisibleInReflectionCaptures = false;
+	ShaftMesh->bVisibleInRealTimeSkyCaptures = false;
+	ShaftMesh->SetTranslucentSortPriority(-1); // (behind the drops round the camera)
+	ShaftMesh->SetupAttachment(Owner->GetRootComponent());
+	ShaftMesh->RegisterComponent();
+	ShaftMesh->CreateMeshSection_LinearColor(0, Verts, Tris, Normals, UV0, TArray<FLinearColor>(), TArray<FProcMeshTangent>(), false);
+	// (The quads are opened out sideways by up to half a shaft's width past the grid.)
+	ShaftMesh->SetBoundsScale(1.1f);
+	ShaftMID = UMaterialInstanceDynamic::Create(Mat, this);
+	ShaftMesh->SetMaterial(0, ShaftMID);
+	ShaftMesh->SetVisibility(false);
+}
+
+float UOceanWeather::GetRainAt(double Xcm, double Ycm) const
+{
+	if (!RainField.IsValid() || !RainField->IsReady() || RainShareNow <= 0.001f)
+	{
+		return 0.f;
+	}
+	const FVector2D Off(FMath::Fmod(CloudOffsetKm.X, 1000.0), FMath::Fmod(CloudOffsetKm.Y, 1000.0));
+	const FVector2D Off2(FMath::Fmod(CloudOffset2Km.X, 1000.0), FMath::Fmod(CloudOffset2Km.Y, 1000.0));
+	return RainField->RainAt(Xcm, Ycm, Off, Off2, Cover, RainShareNow);
 }
 
 UMaterialParameterCollectionInstance* UOceanWeather::GetCollectionInstance() const
@@ -1191,8 +1436,17 @@ void UOceanWeather::UpdateSea(const FVector& Camera, float Dt, float SeaWind, fl
 	using namespace OceanWeatherImpl;
 	// --- How big the sea is ---
 	// A sea that has had time to build up under this wind (about the open-ocean rule of thumb, kept a bit smaller),
-	// bigger still in a storm's squalls. It builds up over a minute or two and dies down slower.
-	const float Target = FMath::Clamp(0.25f + 0.018f * SeaWind * SeaWind, 0.25f, 7.f) * (1.f + 0.2f * StormAmt);
+	// bigger still in a storm's squalls, and bigger again round the full moon. It builds up over a minute or two and
+	// dies down slower.
+	// (Never more than about 9 m: a full gale under a full moon is as big as the sea gets here.)
+	const float Target = FMath::Min(FMath::Clamp(0.25f + 0.018f * SeaWind * SeaWind, 0.25f, 7.f) * (1.f + 0.2f * StormAmt) * MoonBoost, 9.f);
+	// The swell: the world's own, bigger in winter (Daylight is 0 at mid winter) and when a storm is about, bigger round
+	// the full moon, and wandering slowly up and down. It runs in from its own side, not with the wind.
+	static const float ForcedSwell = []() { float V = -1.f; FParse::Value(FCommandLine::Get(), TEXT("OceanWorldSwell="), V); return V; }();
+	const float SwellTarget = ForcedSwell >= 0.f ? ForcedSwell
+		: SwellBaseM * FMath::Lerp(1.35f, 0.8f, Season.Daylight) * (1.f + 0.35f * StormAmt) * float(1.0 + 0.2 * Wander(Clock * 0.3, 9.1)) * MoonBoost;
+	SwellHsM = (bSnapNext || WaveClock == 0.0 || ForcedSwell >= 0.f) ? SwellTarget : FMath::Lerp(SwellHsM, SwellTarget, FMath::Clamp(Dt / 200.f, 0.f, 1.f));
+	SwellAngle = PrevailingAngle + 0.6 + 0.25 * Wander(Clock * 0.2, 3.3);
 	static const float ForcedHs = []() { float V = -1.f; FParse::Value(FCommandLine::Get(), TEXT("OceanWorldWaves="), V); return V; }();
 	if (ForcedHs >= 0.f)
 	{
@@ -1226,7 +1480,7 @@ void UOceanWeather::UpdateSea(const FVector& Camera, float Dt, float SeaWind, fl
 			WaveSet[i].Phase = OceanWaves::StartPhase[i];
 		}
 	}
-	OceanWaves::Make(SeaHsM * 100.0, WaveAngle, WaveSet);
+	OceanWaves::Make(SeaHsM * 100.0, SwellHsM * 100.0, WaveAngle, SwellAngle, WaveSet);
 	WaveClock += Dt;
 	// The origin follows the camera on a coarse grid; when it moves, each wave's phase there moves with it.
 	FVector2D& Origin = WaveOriginCm;
@@ -1261,19 +1515,9 @@ void UOceanWeather::UpdateSea(const FVector& Camera, float Dt, float SeaWind, fl
 		FShoreMap Map = ShoreJob.Get();
 		if (Map.Res > 0 && Map.Values.Num() == Map.Res * Map.Res)
 		{
-			UTexture2D* Tex = UTexture2D::CreateTransient(Map.Res, Map.Res, PF_G8, TEXT("ShoreDistance"));
+			UTexture2D* Tex = MakeByteTexture(Map.Res, Map.Values, TEXT("ShoreDistance"));
 			if (Tex)
 			{
-				Tex->SRGB = false;
-				Tex->Filter = TF_Bilinear;
-				Tex->AddressX = TA_Clamp;
-				Tex->AddressY = TA_Clamp;
-				Tex->NeverStream = true;
-				FTexture2DMipMap& Mip = Tex->GetPlatformData()->Mips[0];
-				void* Data = Mip.BulkData.Lock(LOCK_READ_WRITE);
-				FMemory::Memcpy(Data, Map.Values.GetData(), Map.Values.Num());
-				Mip.BulkData.Unlock();
-				Tex->UpdateResource();
 				ShoreTex = Tex;
 				Shore = MoveTemp(Map);
 				UE_LOG(LogTemp, Log, TEXT("Weather: shore map ready round %.0f, %.0f km"), Shore.Center.X * 1e-5, Shore.Center.Y * 1e-5);
@@ -1347,9 +1591,14 @@ void UOceanWeather::UpdateSea(const FVector& Camera, float Dt, float SeaWind, fl
 		});
 	}
 
+	// --- The sea floor round the camera (the waves can be no higher than the water is deep) ---
+	UpdateSeabedMap(Camera, Gen);
+
 	// --- Here ---
 	ShoreHere = ShoreAt(Camera.X, Camera.Y, &ShoreDistM);
-	SurfaceZ = float(OceanWaves::HeightAt(WaveSet, Camera.X - Origin.X, Camera.Y - Origin.Y, ShoreHere));
+	const double DepthCm = DepthAt(Camera.X, Camera.Y);
+	DepthHere = float(OceanWaves::DepthScale(DepthCm, OceanWaves::CrestSum(WaveSet, ShoreHere)));
+	SurfaceZ = TideCm + float(OceanWaves::HeightAt(WaveSet, Camera.X - Origin.X, Camera.Y - Origin.Y, ShoreHere, DepthCm));
 
 	// --- Into the materials ---
 	if (P)
@@ -1362,12 +1611,95 @@ void UOceanWeather::UpdateSea(const FVector& Camera, float Dt, float SeaWind, fl
 		}
 		P->SetVectorParameterValue(WaveOrigin, FLinearColor(float(Origin.X), float(Origin.Y), 0.f, 0.f));
 		P->SetVectorParameterValue(ShoreOrigin, FLinearColor(float(Shore.Center.X), float(Shore.Center.Y), float(FMath::Max(Shore.SizeCm, 1.0)), (ShoreTex && Shore.Res > 0) ? 1.f : 0.f));
+		P->SetVectorParameterValue(SeabedOrigin, FLinearColor(float(Seabed.Center.X), float(Seabed.Center.Y), float(FMath::Max(Seabed.SizeCm, 1.0)),
+			(SeabedTex && Seabed.Res > 0) ? 1.f : 0.f));
+		P->SetScalarParameterValue(Tide, TideCm);
 	}
+}
+
+void UOceanWeather::UpdateSeabedMap(const FVector& Camera, const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe>& Gen)
+{
+	using namespace OceanWeatherImpl;
+	if (bSeabedJobRunning && SeabedJob.IsReady())
+	{
+		bSeabedJobRunning = false;
+		FSeabedMap Map = SeabedJob.Get();
+		if (Map.Res > 0 && Map.Heights.Num() == Map.Res * Map.Res)
+		{
+			UTexture2D* Tex = MakeByteTexture(Map.Res, Map.Heights, TEXT("SeaFloor"));
+			if (Tex)
+			{
+				SeabedTex = Tex;
+				Seabed = MoveTemp(Map);
+				UE_LOG(LogTemp, Log, TEXT("Weather: sea floor map ready round %.2f, %.2f km"), Seabed.Center.X * 1e-5, Seabed.Center.Y * 1e-5);
+			}
+		}
+	}
+	const bool bNeed = Seabed.Res == 0 || FVector2D::Distance(FVector2D(Camera.X, Camera.Y), Seabed.Center) > SeabedRebuildCm;
+	if (!bNeed || bSeabedJobRunning || !Gen.IsValid())
+	{
+		return;
+	}
+	// High in the air (flying, the tour's aerial shots) the near sea floor hardly matters: only when it has none at all.
+	if (Seabed.Res > 0 && Camera.Z > 300000.0)
+	{
+		return;
+	}
+	bSeabedJobRunning = true;
+	const FVector2D Center(FMath::RoundToDouble(Camera.X / OceanWaves::OriginGrid) * OceanWaves::OriginGrid,
+		FMath::RoundToDouble(Camera.Y / OceanWaves::OriginGrid) * OceanWaves::OriginGrid);
+	TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> G = Gen;
+	SeabedJob = Async(EAsyncExecution::ThreadPool, [G, Center]()
+	{
+		FSeabedMap Map;
+		Map.Center = Center;
+		Map.SizeCm = SeabedSizeCm;
+		Map.Res = SeabedRes;
+		const int32 R = SeabedRes;
+		Map.Heights.SetNumUninitialized(R * R);
+		// (Texel centres, so the bilinear look-ups here and in the materials agree.)
+		ParallelFor(R, [&](int32 y)
+		{
+			const double Wy = Center.Y + ((y + 0.5) / R - 0.5) * SeabedSizeCm;
+			for (int32 x = 0; x < R; ++x)
+			{
+				const double Wx = Center.X + ((x + 0.5) / R - 0.5) * SeabedSizeCm;
+				Map.Heights[y * R + x] = OceanWaves::EncodeSeabed(G->GetHeight(Wx, Wy) * 0.01);
+			}
+		}, EParallelForFlags::BackgroundPriority);
+		return Map;
+	});
+}
+
+bool UOceanWeather::GetSeabedAt(double X, double Y, double& OutZ) const
+{
+	if (Seabed.Res <= 0 || Seabed.Heights.Num() != Seabed.Res * Seabed.Res)
+	{
+		return false;
+	}
+	// The same bilinear look-up the materials make.
+	const double U = ((X - Seabed.Center.X) / Seabed.SizeCm + 0.5) * Seabed.Res - 0.5;
+	const double V = ((Y - Seabed.Center.Y) / Seabed.SizeCm + 0.5) * Seabed.Res - 0.5;
+	if (U < 0.0 || V < 0.0 || U > Seabed.Res - 1.0 || V > Seabed.Res - 1.0)
+	{
+		return false;
+	}
+	const int32 X0 = FMath::Min(int32(U), Seabed.Res - 2), Y0 = FMath::Min(int32(V), Seabed.Res - 2);
+	const double Fx = U - X0, Fy = V - Y0;
+	auto At = [this](int32 Ix, int32 Iy) { return double(Seabed.Heights[Iy * Seabed.Res + Ix]) / 255.0; };
+	OutZ = OceanWaves::DecodeSeabed(FMath::Lerp(FMath::Lerp(At(X0, Y0), At(X0 + 1, Y0), Fx), FMath::Lerp(At(X0, Y0 + 1), At(X0 + 1, Y0 + 1), Fx), Fy)) * 100.0;
+	return true;
+}
+
+double UOceanWeather::DepthAt(double X, double Y) const
+{
+	double Floor = 0.0;
+	return GetSeabedAt(X, Y, Floor) ? double(TideCm) - Floor : 1e7;
 }
 
 float UOceanWeather::GetSurfaceAt(double X, double Y) const
 {
-	return WaveOriginCm.X < 1e29 ? float(OceanWaves::HeightAt(WaveSet, X - WaveOriginCm.X, Y - WaveOriginCm.Y, ShoreAt(X, Y))) : 0.f;
+	return WaveOriginCm.X < 1e29 ? TideCm + float(OceanWaves::HeightAt(WaveSet, X - WaveOriginCm.X, Y - WaveOriginCm.Y, ShoreAt(X, Y), DepthAt(X, Y))) : TideCm;
 }
 
 const TCHAR* UOceanWeather::SeaStateName(float HsM)

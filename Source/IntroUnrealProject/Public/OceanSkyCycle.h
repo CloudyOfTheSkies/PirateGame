@@ -42,9 +42,17 @@ public:
 	/** The clock reads in 24 hours (14:30) or in 12 (2:30 pm): a Player setting. */
 	bool b24HourClock = true;
 
-	/** How bright the moonlight is next to the sun's. */
+	/** How bright the moonlight is next to the sun's (at full moon: less of the moon is lit the rest of the cycle). */
 	UPROPERTY(EditAnywhere, Category = "Day and Night", meta = (ClampMin = "0"))
 	float MoonBrightness = 0.06f;
+
+	/** The moon's disc (drawn with its phase: the lit part faces the sun). Without it the sky draws a plain disc. */
+	UPROPERTY(EditAnywhere, Category = "Day and Night")
+	TSoftObjectPtr<UMaterialInterface> MoonMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/OceanWorld/Materials/M_OW_Moon.M_OW_Moon")));
+
+	/** How wide the moon looks (degrees: the real one is about half a degree). */
+	UPROPERTY(EditAnywhere, Category = "Day and Night", meta = (ClampMin = "0.1"))
+	float MoonSizeDeg = 1.4f;
 
 	/** Exposure lowered by this many stops at night (the eye adaptation would otherwise make night as bright as day). */
 	UPROPERTY(EditAnywhere, Category = "Day and Night")
@@ -71,6 +79,13 @@ public:
 	/** Jumps to that day and time. */
 	void SetWorldDay(double WorldDay);
 	const FOceanDate& GetDate() const { return Date; }
+	/** The moon and the tide now (see FOceanMoon). */
+	const FOceanMoon& GetMoon() const { return MoonNow; }
+	/** "Waxing gibbous, day 8 of 19 (full moon on day 10)" */
+	FString GetMoonText() const;
+	/** Unit vector to the moon now. */
+	FVector GetToMoon() const;
+	int32 GetCalendarSeed() const { return CalendarSeed; }
 	const FOceanNature& GetNature() const { return Nature; }
 	/** "Mid autumn, day 3 of 9" */
 	FString GetSeasonText() const;
@@ -109,6 +124,10 @@ private:
 	void FitSunPath();
 	/** Unit vector to the sun at an hour of the day. */
 	FVector ToSunAt(double InHour) const;
+	/** Unit vector to something going round the sky like the sun, at that hour angle and declination (radians). */
+	FVector ToBodyAt(double InHour, double Decl) const;
+	/** Places the moon's disc in the sky round the camera, lit on the sun's side. */
+	void UpdateMoonDisc(const FVector& CameraLocation, const FVector& ToMoon, const FVector& ToSun, float Glow);
 	void CreateNightPieces();
 
 	/** Works the date, the season's look and the sun's height through the year out again. */
@@ -119,6 +138,7 @@ private:
 	int32 CalendarSeed = 0;
 	FOceanDate Date;
 	FOceanNature Nature;
+	FOceanMoon MoonNow;
 	/** The sun's declination today (radians): high in summer, low in winter. */
 	double Declination = 0.0;
 	float Daylight = 1.f;
@@ -147,4 +167,8 @@ private:
 	TObjectPtr<UMaterialInstanceDynamic> StarMID;
 	UPROPERTY(Transient)
 	TObjectPtr<UPostProcessComponent> NightPost;
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMeshComponent> MoonDisc;
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> MoonMID;
 };

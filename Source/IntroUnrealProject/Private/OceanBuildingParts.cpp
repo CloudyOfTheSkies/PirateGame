@@ -95,7 +95,8 @@ namespace
 		{
 			for (double Y : { -Hy + 15.0, Hy - 15.0 })
 			{
-				K.Cyl(FVector(X, Y, -1000), FQuat::Identity, 15, 15, bHead && X > 0 ? 1080.0 : 1000.0, 10, Pile, true, false);
+				// (Long enough to reach the floor where the big ships lie alongside: in the shallows they go on into the sand.)
+				K.Cyl(FVector(X, Y, -1500), FQuat::Identity, 15, 15, bHead && X > 0 ? 1580.0 : 1500.0, 10, Pile, true, false);
 			}
 			K.Box(FVector(X - 10, -Hy, -60), FVector(X + 10, Hy, -40), Pile);
 		}

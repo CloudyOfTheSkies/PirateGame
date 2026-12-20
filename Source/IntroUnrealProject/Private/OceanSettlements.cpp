@@ -1,9 +1,11 @@
 #include "OceanSettlements.h"
 
 #include "OceanBuildingKit.h"
+#include "OceanShips.h"
 #include "ProcWorldGenerator.h"
 #include "ProcWorldNoise.h"
 #include "Async/ParallelFor.h"
+#include "Misc/ScopeExit.h"
 #include <atomic>
 
 DEFINE_LOG_CATEGORY_STATIC(LogOceanSettlements, Log, All);
@@ -51,7 +53,12 @@ namespace
 		double MaxRangeCm;    // how much the ground may rise and fall over that
 		double CoastCm;       // how far from a candidate spot the sea is looked for
 		bool bNeedCoast;
-		float InlandChance;   // with no sea near: the chance it settles there anyway
+		/**
+		 * With no sea near: the chance it settles there anyway, falling away the further inland it is (by e every
+		 * InlandKmScale km): the bigger the place, the more it wants a harbour.
+		 */
+		float InlandChance;
+		double InlandKmScale;
 		double MaxHeightCm;
 		double KeepFromBiggerCm;
 		int32 Tries;
@@ -60,13 +67,16 @@ namespace
 	const FTierRules& Rules(EOceanSettlementTier T)
 	{
 		static const FTierRules R[] = {
-			{ 450000.0, 0.55f, 9500.0, 3500.0, 450.0, 40000.0, false, 0.4f, 4500.0, 180000.0, 18, 250000.0 },
-			{ 1100000.0, 0.6f, 17000.0, 6000.0, 650.0, 55000.0, false, 0.3f, 4500.0, 400000.0, 22, 600000.0 },
-			{ 3200000.0, 0.6f, 29000.0, 9000.0, 1100.0, 70000.0, true, 0.f, 3500.0, 1200000.0, 26, 1500000.0 },
-			{ 9000000.0, 0.65f, 46000.0, 14000.0, 1500.0, 90000.0, true, 0.f, 3000.0, 0.0, 30, 4000000.0 },
+			{ 450000.0, 0.55f, 9500.0, 3500.0, 450.0, 40000.0, false, 0.85f, 45.0, 120000.0, 180000.0, 18, 250000.0 },
+			{ 1100000.0, 0.6f, 17000.0, 6000.0, 650.0, 55000.0, false, 0.75f, 28.0, 60000.0, 400000.0, 22, 600000.0 },
+			{ 3200000.0, 0.6f, 29000.0, 9000.0, 1100.0, 70000.0, false, 0.55f, 14.0, 25000.0, 1200000.0, 26, 1500000.0 },
+			{ 9000000.0, 0.65f, 46000.0, 14000.0, 1500.0, 90000.0, false, 0.4f, 7.0, 12000.0, 0.0, 30, 4000000.0 },
 		};
 		return R[FMath::Clamp(int32(T), 0, 3)];
 	}
+
+	/** How far from its site a settlement may be laid out (cm), to find dry, level ground. */
+	constexpr double MaxShiftCm = 17000.0;
 
 	FIntPoint CellAt(EOceanSettlementTier T, double X, double Y)
 	{
@@ -391,6 +401,26 @@ bool FOceanSettlementMap::CoastOf(const FVector2D& P, double SearchCm, FVector2D
 	return Wet >= 3;
 }
 
+double FOceanSettlementMap::InlandKm(const FVector2D& P) const
+{
+	// Rings further and further out, twelve looks round each: the first with sea on it.
+	static const double Rings[] = { 1.5, 3.0, 5.0, 8.0, 12.0, 18.0, 27.0, 40.0, 60.0, 90.0, 130.0 };
+	double Last = 0.0;
+	for (double Km : Rings)
+	{
+		for (int32 d = 0; d < 12; ++d)
+		{
+			const double A = 2.0 * PI * (d + (Km > 10.0 ? 0.5 : 0.0)) / 12.0;
+			if (Gen.MapHeightM(P.X + FMath::Cos(A) * Km * 100000.0, P.Y + FMath::Sin(A) * Km * 100000.0) < 0.f)
+			{
+				return (Last + Km) * 0.5;
+			}
+		}
+		Last = Km;
+	}
+	return 160.0;
+}
+
 bool FOceanSettlementMap::FlatEnough(const FVector2D& C, double RadiusCm, double MaxRangeCm, double& OutGround) const
 {
 	double Lo = 1e30, Hi = -1e30;
@@ -408,7 +438,8 @@ bool FOceanSettlementMap::FlatEnough(const FVector2D& C, double RadiusCm, double
 		Test(C + Dir * RadiusCm * 0.5);
 	}
 	OutGround = Gen.GetHeight(C.X, C.Y);
-	return Lo > 80.0 && Hi - Lo <= MaxRangeCm;
+	// (Well above the highest spring tide and the waves on it: houses stand no lower than 1.1 m.)
+	return Lo > 160.0 && Hi - Lo <= MaxRangeCm;
 }
 
 void FOceanSettlementMap::Finish(EOceanSettlementTier T, const FIntPoint& Cell, uint32 Seed, FOceanSettlement& S) const
@@ -422,50 +453,81 @@ void FOceanSettlementMap::Finish(EOceanSettlementTier T, const FIntPoint& Cell, 
 	S.Name = OceanSettlements::MakeName(Seed, S.Style, T);
 }
 
-bool FOceanSettlementMap::HomeSpot(FOceanSettlement& Out) const
+bool FOceanSettlementMap::HomeSpot(uint32 Seed, FOceanSettlement& Out) const
 {
+	// (On the true ground, its valleys and streams and all: it is close to the start, where that is worked out anyway. Of
+	// the places it could be, the first where the whole village fits, or else the one where the most of it does.)
+	double BestFit = -1.0;
+	int32 Tried = 0, NoLand = 0, NoCoast = 0, TooNear = 0, NotFlat = 0;
 	// The start's island always has a village on its shore, a little way off the meadow the player starts in.
 	float Yaw = 0.f;
 	const FVector Spawn3 = Gen.FindSpawnPoint(Yaw);
 	const FVector2D Spawn(Spawn3);
 	const FTierRules& R = Rules(EOceanSettlementTier::Village);
-	for (double Ring : { 90000.0, 130000.0, 180000.0, 240000.0, 300000.0 })
+	const double T0 = FPlatformTime::Seconds();
+	ON_SCOPE_EXIT
 	{
-		for (int32 d = 0; d < 24; ++d)
+		UE_LOG(LogOceanSettlements, Log, TEXT("The start's village: %d spots tried, fit %.2f, in %.0f ms (passed over: %d at sea, %d with no coast, %d too near the start, %d not fit to live on)"), Tried, BestFit, (FPlatformTime::Seconds() - T0) * 1000.0,
+			NoLand, NoCoast, TooNear, NotFlat);
+	};
+	for (double Ring : { 90000.0, 120000.0, 150000.0, 180000.0, 220000.0, 270000.0, 330000.0, 400000.0, 500000.0 })
+	{
+		for (int32 d = 0; d < 36; ++d)
 		{
-			const double A = 2.0 * PI * (d + 0.37) / 24.0;
+			const double A = 2.0 * PI * (d + 0.37) / 36.0;
 			const FVector2D P = Spawn + FVector2D(FMath::Cos(A), FMath::Sin(A)) * Ring;
 			if (Gen.GetHeight(P.X, P.Y) < 150.0)
 			{
+				++NoLand;
 				continue;
 			}
 			FVector2D Shore, SeaDir;
 			if (!CoastOf(P, 50000.0, Shore, SeaDir))
 			{
+				++NoCoast;
 				continue;
 			}
-			const FVector2D C = Shore - SeaDir * (R.CoreCm + 2500.0);
+			const FVector2D C = Shore - SeaDir * (R.CoreCm + 4000.0);
 			if (FVector2D::Distance(C, Spawn) < R.RadiusCm + 45000.0)
 			{
+				++TooNear;
 				continue;
 			}
-			double Ground;
-			if (!FlatEnough(C, R.CoreCm * 0.8, R.MaxRangeCm * 1.3, Ground) || !Habitable(C.X, C.Y, Ground))
+			// (Whether the ground is level enough, laying it out will tell.)
+			const double Ground = Gen.GetHeight(C.X, C.Y);
+			if (Ground < 110.0 || Ground > R.MaxHeightCm || !Habitable(C.X, C.Y, Ground))
 			{
+				++NotFlat;
 				continue;
 			}
-			Out.Center = FVector(C, Ground);
-			Out.Shore = Shore;
-			Out.SeaDir = SeaDir;
-			Out.bCoastal = true;
-			return true;
+			FOceanSettlement S;
+			S.Center = FVector(C, Ground);
+			S.Shore = Shore;
+			S.SeaDir = SeaDir;
+			S.bCoastal = true;
+			S.bHome = true;
+			Finish(EOceanSettlementTier::Village, CellAt(EOceanSettlementTier::Village, 0.0, 0.0), Seed, S);
+			FOceanSettlementLayout Try;
+			const double Fit = LayOut(S, Try);
+			if (Fit > BestFit)
+			{
+				BestFit = Fit;
+				Out = S;
+			}
+			++Tried;
+			if (BestFit >= 0.95 || Tried >= 80)
+			{
+				return true;
+			}
 		}
 	}
-	return false;
+	return BestFit >= 0.0;
 }
 
 bool FOceanSettlementMap::FindSpot(EOceanSettlementTier T, const FIntPoint& Cell, uint32 Seed, FOceanSettlement& Out) const
 {
+	// (The land's broad shape only: the search crosses hundreds of kilometres of it. LayOut sees to the streams and hollows.)
+	const FProcBroadScope Broad;
 	const FTierRules& R = Rules(T);
 	FProcRandom Rng(Seed ^ 0xA5A5F00Du);
 	const double X0 = Cell.X * R.CellCm, Y0 = Cell.Y * R.CellCm;
@@ -655,6 +717,11 @@ bool FOceanSettlementMap::FindSpot(EOceanSettlementTier T, const FIntPoint& Cell
 			Count(T, WhyHabitat);
 			continue;
 		}
+		if (!bCoastal && Inland > R.InlandChance * FMath::Exp(-InlandKm(C) / R.InlandKmScale))
+		{
+			Count(T, WhyInland); // (rarer the further inland)
+			continue;
+		}
 		Count(T, WhyFound);
 		Out.Center = FVector(C, Ground);
 		Out.bCoastal = bCoastal;
@@ -718,7 +785,7 @@ bool FOceanSettlementMap::RawSite(EOceanSettlementTier T, const FIntPoint& Cell,
 	{
 		// The village on the start's island, or one by the chances of its square.
 		const bool bHomeCell = T == EOceanSettlementTier::Village && Cell == CellAt(T, 0.0, 0.0);
-		if (bHomeCell && HomeSpot(S))
+		if (bHomeCell && HomeSpot(Seed, S))
 		{
 			S.bHome = true;
 		}
@@ -853,14 +920,15 @@ void FOceanSettlementMap::SitesTouching(const FBox2D& Box, TArray<FOceanSettleme
 	for (int32 t = 0; t < int32(EOceanSettlementTier::Count); ++t)
 	{
 		const EOceanSettlementTier T = EOceanSettlementTier(t);
-		const double Reach = Rules(T).RadiusCm;
+		// (Laid out, it may stand a little to one side of its site: see LayOut.)
+		const double Reach = Rules(T).RadiusCm + MaxShiftCm;
 		const FIntPoint C0 = CellAt(T, Box.Min.X - Reach, Box.Min.Y - Reach), C1 = CellAt(T, Box.Max.X + Reach, Box.Max.Y + Reach);
 		for (int32 y = C0.Y; y <= C1.Y; ++y)
 		{
 			for (int32 x = C0.X; x <= C1.X; ++x)
 			{
 				FOceanSettlement S;
-				if (SiteInCell(T, FIntPoint(x, y), S) && Box.ComputeSquaredDistanceToPoint(FVector2D(S.Center)) <= S.RadiusCm * S.RadiusCm)
+				if (SiteInCell(T, FIntPoint(x, y), S) && Box.ComputeSquaredDistanceToPoint(FVector2D(S.Center)) <= Reach * Reach)
 				{
 					Out.Add(MoveTemp(S));
 				}
@@ -893,6 +961,21 @@ bool FOceanSettlementMap::FindNearest(const FVector2D& From, uint32 TierMask, do
 		}
 	}
 	return bAny;
+}
+
+bool FOceanSettlementMap::FindStart(FOceanSettlement& Out) const
+{
+	// The village on the start's island first (its square is a short walk from the meadow the world was laid out round).
+	const FIntPoint HomeCell = CellAt(EOceanSettlementTier::Village, 0.0, 0.0);
+	FOceanSettlement Home;
+	if (SiteInCell(EOceanSettlementTier::Village, HomeCell, Home) && Home.bHome)
+	{
+		Out = Home;
+		return true;
+	}
+	float Yaw = 0.f;
+	const FVector Spawn = Gen.FindSpawnPoint(Yaw);
+	return FindNearest(FVector2D(Spawn), 0xF, 6000000.0, Out);
 }
 
 bool FOceanSettlementMap::OpenForWoods(const TArray<FOceanSettlement>& Near, double Xcm, double Ycm)
@@ -945,6 +1028,15 @@ namespace
 		int32 Cap = 10;
 		FVector2D WMin, WMax;
 		bool bBounded = false;
+		/** Which way round its middle the well-to-do live (radians), and the mansions laid out so far. */
+		double RichWay = 0.0;
+		int32 Mansions = 0;
+		/** The ends of its piers (world), for its ships at anchor to keep beyond. */
+		TArray<FVector2D> PierTips;
+		/** Why buildings would not go where they were wanted (for the log). */
+		int32 FailInTheWay = 0, FailLow = 0, FailUneven = 0, FailWet = 0;
+		/** Its square or its well did not fit where it wanted them. */
+		bool bPoorMiddle = false;
 
 		FPlanner(const FProcWorldGenerator& InGen, const FOceanSettlement& InS, FOceanSettlementLayout& InL)
 			: Gen(InGen), S(InS), L(InL), Rng(InS.Seed * 747796405u + 2891336453u), Style(EStyle(InS.Style))
@@ -956,6 +1048,93 @@ namespace
 			const double Core = Rules(S.Tier).CoreCm;
 			O = S.bCoastal ? S.Shore : Center2 - F * (Core + 2500.0);
 			bBounded = Gen.GetWorldBoundsCm(WMin, WMax);
+			RichWay = Rng.Range(0.f, 6.2831853f);
+		}
+
+		/**
+		 * Moves the plan before it is drawn: Along the shore (or across, inland) and Back from it (cm), and turned (inland
+		 * only). False if the shore there is too far from where it was.
+		 */
+		bool Shift(double Along, double Back, double TurnDeg)
+		{
+			if (!S.bCoastal)
+			{
+				F = Turn(F, TurnDeg);
+				R = Perp(F);
+				Center2 += R * Along + F * Back;
+				O = Center2 - F * (Rules(S.Tier).CoreCm + 2500.0);
+				return true;
+			}
+			const FVector2D O0 = O;
+			if (Along != 0.0)
+			{
+				double Edge = 0.0;
+				if (!WaterEdge(Along, Edge) || FMath::Abs(Edge) > 5000.0)
+				{
+					return false;
+				}
+				O = W(Edge, Along);
+			}
+			// Up off the low beach: its waterfront street (25 m or so in) where the ground is above the highest tides.
+			const double Wide = FMath::Min(Rules(S.Tier).RadiusCm * 0.35, 9000.0);
+			double Up = 0.0;
+			int32 BestDry = -1;
+			for (double b = 0.0; b <= 9000.0 - Back; b += 250.0)
+			{
+				int32 Dry = 0;
+				for (double a : { -1.0, -0.5, 0.0, 0.5, 1.0 })
+				{
+					Dry += H(W(b + 2000.0, a * Wide)) >= 130.0 ? 1 : 0;
+				}
+				if (Dry > BestDry)
+				{
+					BestDry = Dry;
+					Up = b;
+				}
+				if (Dry >= 5)
+				{
+					break;
+				}
+			}
+			O += F * (Back + Up);
+			Center2 += O - O0;
+			return true;
+		}
+
+		/** Stone steps down from a height (a floor, a pier's deck) at P towards Dir: as many flights as it takes to be climbed. */
+		void StepsDown(const FVector2D& P, const FVector2D& Dir, double TopZ, double Down, double Wide)
+		{
+			const int32 M = Find(EKind::Steps, Style, 0);
+			const int32 Flights = FMath::Clamp(FMath::CeilToInt32(Down / 130.0), 1, 4);
+			const double Each = FMath::Max(Down / Flights, 30.0);
+			for (int32 i = 0; i < Flights; ++i)
+			{
+				// (Each flight on a copy of itself, down to the ground, so none of it hangs in the air.)
+				for (int32 j = i; j < Flights; ++j)
+				{
+					L.Placed.Add({ M, FTransform(YawQ(Dir), FVector(P + Dir * (125.0 * i), TopZ - Each * (j + 1)), FVector(1.0, Wide, Each / 100.0)) });
+				}
+			}
+		}
+
+		/** Whether a spot is in a river or a lake, or on its banks. */
+		bool WetAt(const FVector2D& P) const { return Gen.Sample(P.X, P.Y).WaterBed > 0.5f; }
+		/** The same for a turned rectangle (looked at every 2.5 m or so: the smallest streams' banks are 3.5 m across). */
+		bool WetIn(const FVector2D& C, const FVector2D& Ax, const FVector2D& Half) const
+		{
+			const int32 Nx = FMath::Max(1, FMath::CeilToInt32(2.0 * Half.X / 250.0)), Ny = FMath::Max(1, FMath::CeilToInt32(2.0 * Half.Y / 250.0));
+			const FVector2D Ay = Perp(Ax);
+			for (int32 i = 0; i <= Nx; ++i)
+			{
+				for (int32 j = 0; j <= Ny; ++j)
+				{
+					if (WetAt(C + Ax * (Half.X * (2.0 * i / Nx - 1.0)) + Ay * (Half.Y * (2.0 * j / Ny - 1.0))))
+					{
+						return true;
+					}
+				}
+			}
+			return false;
 		}
 
 		FVector2D W(double f, double r) const { return O + F * f + R * r; }
@@ -1013,7 +1192,9 @@ namespace
 					Hi = FMath::Max(Hi, G);
 				}
 			}
-			if (Hi - Lo <= 40.0)
+			const bool bWet = WetIn(C, F, FVector2D(Half, Half));
+			bPoorMiddle |= bWet || Hi - Lo > 250.0 || Lo < 110.0;
+			if (Hi - Lo <= 40.0 && !bWet)
 			{
 				// Level ground: one solid slab, at most a step above it.
 				const double Z = FMath::Max(Hi, 40.0) + 4.0;
@@ -1048,6 +1229,11 @@ namespace
 			{
 				return;
 			}
+			const FProcWorldSample Gs = Gen.Sample(P.X, P.Y);
+			if (Gs.WaterBed > 0.5f || (Catalogue()[Tile].Kind == EKind::LaneDirt && Gs.Sand > 0.45f))
+			{
+				return; // (not in a stream; and on a beach the sand is the track: no strip of earth laid over it)
+			}
 			const FVector N = Gen.GetNormal(P.X, P.Y, 150.0);
 			const FQuat Q = FQuat::FindBetweenNormals(FVector::UpVector, N) * YawQ(Dir);
 			L.Placed.Add({ Tile, FTransform(Q, FVector(P, G + 4.0), FVector(Along / 400.0, Across / 400.0, 1.0)) });
@@ -1072,6 +1258,7 @@ namespace
 			{
 				if (Box.Overlaps(T))
 				{
+					FailInTheWay += D.bBuilding ? 1 : 0;
 					return false;
 				}
 			}
@@ -1081,6 +1268,7 @@ namespace
 				{
 					if (Box.Overlaps(T))
 					{
+						FailInTheWay += D.bBuilding ? 1 : 0;
 						return false;
 					}
 				}
@@ -1102,6 +1290,12 @@ namespace
 			}
 			if (FloorOverride <= -1e29 && (Lo < 110.0 || Hi - Lo > MaxRange))
 			{
+				(Lo < 110.0 ? FailLow : FailUneven) += D.bBuilding ? 1 : 0;
+				return false;
+			}
+			if (WetIn(Box.C, Facing, LH + FVector2D(80.0, 80.0)))
+			{
+				FailWet += D.bBuilding ? 1 : 0;
 				return false;
 			}
 			const double Floor = FloorOverride > -1e29 ? FloorOverride : Hi + 8.0;
@@ -1125,9 +1319,7 @@ namespace
 				const double Foot = H(Front + Facing * 110.0);
 				if (Floor - Foot > 38.0)
 				{
-					const double Z = Foot - 4.0;
-					const double Sc = FMath::Clamp((Floor - Z) / 100.0, 0.3, 3.0);
-					L.Placed.Add({ Find(EKind::Steps, Style, 0), FTransform(Q, FVector(Front, Floor - 100.0 * Sc), FVector(1.0, 1.0, Sc)) });
+					StepsDown(Front, Facing, Floor, Floor - Foot + 4.0, 1.0);
 				}
 			}
 			if (OutFloor)
@@ -1137,8 +1329,8 @@ namespace
 			return true;
 		}
 
-		/** Lots along one side of a lane (Side +1: to its left as it runs from A to B). */
-		void LotsAlong(const FLane& Ln, double Side, TFunctionRef<EKind(const FVector2D&)> PickKind, double PrioBias = 0.0)
+		/** Lots along one side of a lane (Side +1: to its left as it runs from A to B). PickMesh: the house for a spot. */
+		void LotsAlong(const FLane& Ln, double Side, TFunctionRef<int32(const FVector2D&)> PickMesh, double PrioBias = 0.0)
 		{
 			const FVector2D D = (Ln.B - Ln.A).GetSafeNormal();
 			const double Len = (Ln.B - Ln.A).Size();
@@ -1147,25 +1339,26 @@ namespace
 			while (t < Len - 300.0)
 			{
 				const FVector2D Here = Ln.A + D * t;
-				const EKind K = PickKind(Here);
-				const int32 M = Mesh(K);
+				const int32 M = PickMesh(Here);
 				if (M == INDEX_NONE)
 				{
 					break;
 				}
 				const FMeshDef& Def = Catalogue()[M];
+				const EKind K = Def.Kind;
 				const double Wd = Def.Foot.Max.Y - Def.Foot.Min.Y;
 				const bool bTerrace = K == EKind::Townhouse;
-				const double Setback = bTerrace ? 60.0 : (K == EKind::House ? Rng.Range(180.f, 360.f) : Rng.Range(250.f, 550.f));
-				const double Gap = bTerrace ? 30.0 : (K == EKind::House ? Rng.Range(250.f, 550.f) : Rng.Range(400.f, 900.f));
+				const bool bSmall = K == EKind::Cottage || K == EKind::Hovel;
+				const double Setback = bTerrace ? 60.0 : (K == EKind::House ? Rng.Range(180.f, 360.f) : (K == EKind::Mansion ? Rng.Range(500.f, 800.f) : Rng.Range(250.f, 550.f)));
+				const double Gap = bTerrace ? 30.0 : (K == EKind::House ? Rng.Range(250.f, 550.f) : (K == EKind::Mansion ? Rng.Range(700.f, 1100.f) : Rng.Range(400.f, 900.f)));
 				FLot Lot;
 				Lot.Mesh = M;
-				const double Jitter = (K == EKind::Cottage && S.Tier <= EOceanSettlementTier::Village) ? Rng.Range(-7.f, 7.f) : 0.0;
+				const double Jitter = (bSmall && S.Tier <= EOceanSettlementTier::Village) ? Rng.Range(-7.f, 7.f) : 0.0;
 				Lot.Facing = Turn(-N, Jitter);
 				Lot.P = Ln.A + D * (t + Wd * 0.5) + N * (Ln.Width * 0.5 + Setback + Def.Foot.Max.X);
 				Lot.Prio = FVector2D::Distance(Lot.P, Center2) * Rng.Range(0.85f, 1.15f) + PrioBias;
 				Lot.Gap = FMath::Min(Gap, 200.0);
-				Lot.bGarden = K == EKind::Cottage && S.Tier <= EOceanSettlementTier::Village;
+				Lot.bGarden = bSmall && S.Tier <= EOceanSettlementTier::Village;
 				Lots.Add(Lot);
 				t += Wd + Gap;
 			}
@@ -1181,9 +1374,19 @@ namespace
 				{
 					break;
 				}
-				const FMeshDef& Def = Catalogue()[Lot.Mesh];
-				const double Range = Def.Kind == EKind::Cottage ? 170.0 : 220.0;
-				if (Place(Lot.Mesh, Lot.P, Lot.Facing, Lot.Gap * 0.45, Range, true) && Lot.bGarden)
+				// So many mansions and no more: past that, the rich make do with a stone house.
+				static const int32 MaxMansions[] = { 0, 1, 3, 8 };
+				int32 M = Lot.Mesh;
+				if (Catalogue()[M].Kind == EKind::Mansion && Mansions >= MaxMansions[FMath::Clamp(int32(S.Tier), 0, 3)])
+				{
+					M = FindForWealth(EKind::House, Style, EWealth::Rich, 0);
+				}
+				const FMeshDef& Def = Catalogue()[M];
+				// (How much the ground may fall under it: the plinth goes down 3 m, with steps up to the door.)
+				const double Range = (Def.Kind == EKind::Cottage || Def.Kind == EKind::Hovel) ? 220.0 : 260.0;
+				const bool bBuilt = Place(M, Lot.P, Lot.Facing, Lot.Gap * 0.45, Range, true);
+				Mansions += bBuilt && Def.Kind == EKind::Mansion ? 1 : 0;
+				if (bBuilt && Lot.bGarden)
 				{
 					Garden(Lot.P, Lot.Facing, Def);
 				}
@@ -1300,54 +1503,182 @@ namespace
 			return false;
 		}
 
-		/** A pier out from the shore at plan r: its root where the ground falls to the waves. */
-		void Pier(double r, int32 MaxSegments)
+		static double YawDeg(const FVector2D& Dir) { return FMath::RadiansToDegrees(FMath::Atan2(Dir.Y, Dir.X)); }
+
+		/** Whether a vessel floats at P with her bow along Dir: the sea floor under all of her (Room times her size) at
+		 *  least her draft and Spare (cm) under the mean sea. */
+		bool Floats(EOceanShipType Type, const FVector2D& P, const FVector2D& Dir, double SpareCm, double Room = 1.0) const
 		{
-			if (!S.bCoastal)
+			const FOceanShipSpec& Sp = OceanShips::Spec(Type);
+			const double Need = -(Sp.DraftM * 100.0 + SpareCm);
+			const FVector2D Across = Perp(Dir);
+			const double HL = Sp.LengthM * 50.0 * Room, HB = Sp.BeamM * 50.0 * Room;
+			for (int32 i = -2; i <= 2; ++i)
 			{
-				return;
+				for (int32 j = -1; j <= 1; ++j)
+				{
+					const FVector2D Q = P + Dir * (HL * i * 0.5) + Across * (HB * j);
+					if (!InWorld(Q) || H(Q) > Need)
+					{
+						return false;
+					}
+				}
 			}
-			// From out at sea, walk inland to where the shore is.
-			double Root = -1e30;
-			for (double f = -6000.0; f < 15000.0; f += 150.0)
+			return true;
+		}
+
+		/** The room a vessel lying at P takes (Margin cm round her). */
+		static FObb2 BerthBox(EOceanShipType Type, const FVector2D& P, const FVector2D& Dir, double Margin)
+		{
+			const FOceanShipSpec& Sp = OceanShips::Spec(Type);
+			FObb2 B;
+			B.C = P;
+			B.Ax = Dir.GetSafeNormal();
+			B.H = FVector2D(Sp.LengthM * 50.0 + Margin, Sp.BeamM * 50.0 + Margin);
+			return B;
+		}
+		TArray<FObb2> BerthBoxes;
+		bool BerthFree(EOceanShipType Type, const FVector2D& P, const FVector2D& Dir, double Margin = 30.0) const
+		{
+			const FObb2 B = BerthBox(Type, P, Dir, Margin);
+			for (const FObb2& T : BerthBoxes)
+			{
+				if (B.Overlaps(T))
+				{
+					return false;
+				}
+			}
+			for (const FObb2& T : Taken)
+			{
+				if (B.Overlaps(T))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+		void AddBerth(EOceanShipType Type, const FVector2D& P, const FVector2D& Dir, bool bAnchored)
+		{
+			FOceanBerth B;
+			B.Pos = P;
+			B.Yaw = YawDeg(Dir);
+			B.Ship = uint8(Type);
+			B.FloorCm = H(P);
+			B.bAnchored = bAnchored;
+			L.Berths.Add(B);
+			BerthBoxes.Add(BerthBox(Type, P, Dir, 0.0));
+		}
+
+		/** The water's edge along plan r, walking in from out at sea (false where it is not sea out there). */
+		bool WaterEdge(double r, double& OutF) const
+		{
+			for (double f = -20000.0; f < 15000.0; f += 100.0)
 			{
 				const double G = H(W(f, r));
-				if (f <= -6000.0 && G > -40.0)
+				if (f <= -20000.0 && G > -40.0)
 				{
-					return; // (not sea out there)
+					return false;
 				}
-				if (G > 120.0)
+				if (G > 0.0)
 				{
-					Root = f;
-					break;
+					OutF = f;
+					return true;
 				}
 			}
-			if (Root < -1e29)
+			return false;
+		}
+
+		/**
+		 * A pier out from the shore at plan r: its root where the ground has risen to its deck, then out on piles over the
+		 * beach and the shallows until the water at its end is deep enough for the biggest of Ships (MaxSegments of 6 m at
+		 * most). Boats tied up along it; alongside its end, NumShips ships (one a side): the biggest of Ships that floats.
+		 */
+		void Pier(double r, int32 MaxSegments, int32 Boats, const TArray<EOceanShipType>& Ships, int32 NumShips)
+		{
+			double Edge = 0.0;
+			if (!S.bCoastal || !WaterEdge(r, Edge))
 			{
 				return;
 			}
+			// The deck stands clear of the highest spring tide and the waves on it.
+			constexpr double Deck = 280.0;
+			double Root = Edge;
+			while (Root < Edge + 4000.0 && H(W(Root, r)) < Deck - 30.0)
+			{
+				Root += 100.0;
+			}
+			// Out until it is deep enough (at low water) for the biggest it serves, and always well past the water's edge.
+			NumShips = Ships.Num() > 0 ? NumShips : 0;
+			const EOceanShipType Biggest = NumShips > 0 ? Ships[0] : EOceanShipType::Rowboat;
+			const double Need = OceanShips::Spec(Biggest).DraftM * 100.0 + (NumShips > 0 ? 130.0 : 100.0);
+			const int32 MinSegments = FMath::Max(2, FMath::CeilToInt32((Root - Edge) / 600.0) + 1);
 			const int32 PierM = Find(EKind::Pier, Style, 0), HeadM = Find(EKind::PierHead, Style, 0);
-			const double Deck = FMath::Clamp(H(W(Root, r)) + 10.0, 150.0, 260.0);
 			const FVector2D Out = -F;
+			auto SegF = [Root](int32 n) { return Root - 250.0 - n * 600.0; }; // a length's middle
 			int32 n = 0;
 			for (; n < MaxSegments; ++n)
 			{
-				const FVector2D C = W(Root - 200.0 - n * 600.0, r);
-				const double Depth = -H(W(Root - 200.0 - n * 600.0 - 300.0, r));
-				const bool bLast = n == MaxSegments - 1 || (n >= 1 && Depth > 300.0);
-				L.Placed.Add({ bLast ? HeadM : PierM, FTransform(YawQ(Out), FVector(C, Deck)) });
+				const double Depth = -H(W(SegF(n) - 300.0, r));
+				const bool bLast = n == MaxSegments - 1 || (n + 1 >= MinSegments && Depth >= Need);
+				L.Placed.Add({ bLast ? HeadM : PierM, FTransform(YawQ(Out), FVector(W(SegF(n), r), Deck)) });
 				if (bLast)
 				{
 					break;
 				}
 			}
+			const double Tip = SegF(n) - 300.0;
+			PierTips.Add(W(Tip, r));
+			// Steps down to the ground at the land end, where it is lower than the deck.
+			const double G0 = H(W(Root + 60.0, r));
+			if (Deck - G0 > 40.0)
+			{
+				StepsDown(W(Root + 50.0, r), F, Deck, Deck - G0 + 4.0, 2.4);
+			}
 			// The land end: barrels and crates waiting for the boats.
 			FObb2 B;
-			B.C = W(Root - 200.0 - n * 300.0, r);
+			B.C = W((Root + 50.0 + Tip) * 0.5, r);
 			B.Ax = Out;
-			B.H = FVector2D(300.0 * (n + 1), 220.0);
+			B.H = FVector2D((Root + 50.0 - Tip) * 0.5, 205.0);
 			Taken.Add(B);
 			L.Clearings.Add({ W(Root + 200.0, r), F, FVector2D(400.0, 260.0), 1 });
+			// Ships alongside its end, bow out to sea past it (into the deeper water), one each side.
+			const double FirstSide = Rng.Unit() < 0.5f ? 1.0 : -1.0;
+			for (int32 k = 0; k < NumShips; ++k)
+			{
+				const double Side = k % 2 == 0 ? FirstSide : -FirstSide;
+				for (const EOceanShipType T : Ships)
+				{
+					const FOceanShipSpec& Sp = OceanShips::Spec(T);
+					const FVector2D P = W(Tip + Sp.LengthM * 25.0, r + Side * (200.0 + Sp.BeamM * 50.0 + 70.0));
+					if (Floats(T, P, Out, 100.0) && BerthFree(T, P, Out))
+					{
+						AddBerth(T, P, Out, false);
+						break;
+					}
+				}
+			}
+			// Boats tied up along it, where there is water under them at half tide (at low water they settle on the sand).
+			for (int32 b = 0; b < Boats; ++b)
+			{
+				const EOceanShipType T = S.Tier >= EOceanSettlementTier::Village && Rng.Unit() < 0.4f ? EOceanShipType::Longboat : EOceanShipType::Rowboat;
+				const FOceanShipSpec& Sp = OceanShips::Spec(T);
+				const double Lo = Tip + Sp.LengthM * 55.0, Hi = Edge - Sp.LengthM * 50.0 - 200.0;
+				if (Hi <= Lo)
+				{
+					break;
+				}
+				for (int32 Try = 0; Try < 8; ++Try)
+				{
+					const double Side = Rng.Unit() < 0.5f ? 1.0 : -1.0;
+					const FVector2D Dir = Rng.Unit() < 0.5f ? Out : -Out;
+					const FVector2D P = W(FMath::Lerp(Lo, Hi, double(Rng.Unit())), r + Side * (200.0 + Sp.BeamM * 50.0 + 45.0));
+					if (H(P) < -(Sp.DraftM * 100.0 + 20.0) && BerthFree(T, P, Dir))
+					{
+						AddBerth(T, P, Dir, false);
+						break;
+					}
+				}
+			}
 			Place(Find(Rng.Unit() < 0.5f ? EKind::Barrels : EKind::Crates, Style, 0), W(Root + 350.0, r + 420.0), F, 20.0, 200.0, false);
 			// A track up from it, where nothing stands in the way.
 			FObb2 Track;
@@ -1361,7 +1692,64 @@ namespace
 			}
 			if (bClear)
 			{
-				AddLane(Root + 200.0, r, Root + 2600.0, r, 400.0, false);
+				AddLane(Root + 200.0, r, FMath::Max(Root + 2600.0, 2500.0), r, 400.0, false); // (up to the waterfront)
+			}
+		}
+
+		/** Rowing boats drawn up on the sand above the water's edge, near plan r (the tide floats them off again). */
+		void BeachBoats(double r, int32 Count)
+		{
+			if (!S.bCoastal)
+			{
+				return;
+			}
+			for (int32 b = 0; b < Count; ++b)
+			{
+				for (int32 Try = 0; Try < 8; ++Try)
+				{
+					const double Rr = r + Rng.Range(-2500.f, 2500.f);
+					double Edge = 0.0;
+					if (!WaterEdge(Rr, Edge))
+					{
+						continue;
+					}
+					const FVector2D P = W(Edge + Rng.Range(150.f, 450.f), Rr);
+					const FVector2D Dir = Turn(F, Rng.Range(-25.f, 25.f));
+					const double G = H(P);
+					if (G > 10.0 && G < 150.0 && BerthFree(EOceanShipType::Rowboat, P, Dir, 60.0))
+					{
+						AddBerth(EOceanShipType::Rowboat, P, Dir, false);
+						break;
+					}
+				}
+			}
+		}
+
+		/** Ships at anchor off the harbour, beyond its piers, all lying the same way to the wind and the tide. */
+		void Anchorage(int32 Count, const TArray<EOceanShipType>& Ships)
+		{
+			if (!S.bCoastal || Count <= 0 || Ships.Num() == 0)
+			{
+				return;
+			}
+			double Beyond = -2000.0;
+			for (const FVector2D& T : PierTips)
+			{
+				Beyond = FMath::Min(Beyond, FVector2D::DotProduct(T - O, F));
+			}
+			const FVector2D Dir = Turn(-F, Rng.Range(40.f, 100.f) * (Rng.Unit() < 0.5f ? 1.f : -1.f));
+			for (int32 k = 0; k < Count; ++k)
+			{
+				const EOceanShipType T = Ships[k % Ships.Num()];
+				for (int32 Try = 0; Try < 24; ++Try)
+				{
+					const FVector2D P = W(Beyond - Rng.Range(3000.f, 30000.f), Rng.Range(-18000.f, 18000.f));
+					if (Floats(T, P, Dir, 250.0, 1.6) && BerthFree(T, P, Dir, 1500.0))
+					{
+						AddBerth(T, P, Dir, true);
+						break;
+					}
+				}
 			}
 		}
 
@@ -1376,7 +1764,7 @@ namespace
 			for (double r = r0; r <= r1; r += 1000.0)
 			{
 				double Edge = -1e30;
-				for (double f = -4000.0; f < 8000.0; f += 100.0)
+				for (double f = -16000.0; f < 8000.0; f += 100.0)
 				{
 					if (H(W(f, r)) > 30.0)
 					{
@@ -1384,9 +1772,9 @@ namespace
 						break;
 					}
 				}
-				if (Edge < -1e29 || H(W(Edge - 2500.0, r)) > -100.0)
+				if (Edge < -1e29 || H(W(Edge - 1500.0, r)) > -250.0)
 				{
-					continue;
+					continue; // (a quay wants deep water at its foot: on a beach, the piers do instead)
 				}
 				const FVector2D C = W(Edge + 50.0, r);
 				const double Top = FMath::Clamp(H(W(Edge + 400.0, r)), 160.0, 320.0);
@@ -1420,7 +1808,7 @@ namespace
 					Hi = FMath::Max(Hi, G);
 				}
 			}
-			if (Lo < 120.0 || Hi - Lo > 300.0)
+			if (Lo < 120.0 || Hi - Lo > 300.0 || WetIn(C, F, FVector2D(Hf + 300.0, Hf + 300.0)))
 			{
 				return false;
 			}
@@ -1464,8 +1852,7 @@ namespace
 						const double G = H(Foot + Out * 110.0);
 						if (Z - G > 38.0)
 						{
-							const double Sc = FMath::Clamp((Z - G + 4.0) / 100.0, 0.3, 3.5);
-							Put(Find(EKind::Steps, Style, 0), Foot, Out, Z - 100.0 * Sc, FVector(1.0, 2.6, Sc));
+							StepsDown(Foot, Out, Z, Z - G + 4.0, 2.6);
 						}
 					}
 					// Guns on the seaward walls.
@@ -1505,7 +1892,57 @@ namespace
 			return true;
 		}
 
-		/** Paves the lanes where they pass buildings, and keeps their paths for the people. */
+		/** A wooden bridge for a lane over a stream, from one bank to the other: false if it is too wide to bridge. */
+		bool Bridge(const FVector2D& A, const FVector2D& B, double Width)
+		{
+			const double Span = FVector2D::Distance(A, B);
+			if (Span > 3600.0 || Span < 100.0 || !InWorld(A) || !InWorld(B))
+			{
+				return false;
+			}
+			const FVector2D D = (B - A) / Span, N = Perp(D);
+			double Deck = FMath::Max(H(A), H(B));
+			double WaterZ = 0.0;
+			for (int32 i = 1; i < 8; ++i)
+			{
+				const FVector2D P = FMath::Lerp(A, B, i / 8.0);
+				if (Gen.GetWaterSurface(P.X, P.Y, WaterZ))
+				{
+					Deck = FMath::Max(Deck, WaterZ + 60.0);
+				}
+			}
+			Deck += 8.0;
+			const int32 Count = FMath::CeilToInt32(Span / 600.0);
+			const int32 PierM = Find(EKind::Pier, Style, 0), RailM = Find(EKind::Fence, Style, 0);
+			for (int32 i = 0; i < Count; ++i)
+			{
+				L.Placed.Add({ PierM, FTransform(YawQ(D), FVector(FMath::Lerp(A, B, (i + 0.5) / Count), Deck), FVector(Span / (Count * 600.0), Width / 400.0, 1.0)) });
+			}
+			// Rails either side (a fence runs along its Y).
+			const int32 Rails = FMath::Max(1, FMath::RoundToInt32(Span / 300.0));
+			for (int32 i = 0; i < Rails; ++i)
+			{
+				for (double Side : { -1.0, 1.0 })
+				{
+					L.Placed.Add({ RailM, FTransform(YawQ(N * Side), FVector(FMath::Lerp(A, B, (i + 0.5) / Rails) + N * (Side * (Width * 0.5 - 12.0)), Deck), FVector(1.0, Span / (Rails * 300.0), 1.0)) });
+				}
+			}
+			// Steps down where a bank is lower than the deck.
+			for (int32 e = 0; e < 2; ++e)
+			{
+				const FVector2D Way = e == 0 ? -D : D;
+				const FVector2D End = e == 0 ? A : B;
+				const double G = H(End + Way * 80.0);
+				if (Deck - G > 38.0)
+				{
+					StepsDown(End, Way, Deck, Deck - G + 4.0, FMath::Max(Width / 180.0, 1.5));
+				}
+			}
+			L.Clearings.Add({ (A + B) * 0.5, D, FVector2D(Span * 0.5 + 150.0, Width * 0.5 + 60.0), 1 });
+			return true;
+		}
+
+		/** Paves the lanes where they pass buildings, bridges the streams, and keeps their paths for the people. */
 		void PaveLanes()
 		{
 			for (const FLane& Ln : Lanes)
@@ -1522,10 +1959,12 @@ namespace
 					}
 					Run.Reset();
 				};
+				double CrossFrom = -1.0; // (how far along the lane the near bank of a stream is, while it is in one)
 				for (double t = 150.0; t < Len; t += 300.0)
 				{
 					const FVector2D P = Ln.A + D * t;
-					bool bNear = false;
+					// (A town's main street and its waterfront are paved from end to end.)
+					bool bNear = S.Tier >= EOceanSettlementTier::Town && &Ln - Lanes.GetData() <= 1;
 					for (const FObb2& T : Taken)
 					{
 						if (FVector2D::DistSquared(T.C, P) < FMath::Square(2600.0 + FMath::Max(T.H.X, T.H.Y)))
@@ -1539,7 +1978,20 @@ namespace
 						bNear |= FVector2D::DistSquared(Sq.C, P) < FMath::Square(Sq.H.X + 1500.0);
 					}
 					const double G = InWorld(P) ? H(P) : -1.0;
-					if (!bNear || G < 40.0)
+					if (bNear && G > -300.0 && WetIn(P, D, FVector2D(150.0, Ln.Width * 0.35)))
+					{
+						CrossFrom = CrossFrom < 0.0 ? FMath::Max(t - 150.0, 0.0) : CrossFrom;
+						continue;
+					}
+					if (CrossFrom >= 0.0)
+					{
+						if (!bNear || G < 90.0 || !Bridge(Ln.A + D * CrossFrom, Ln.A + D * (t - 150.0), Ln.Width))
+						{
+							EndRun();
+						}
+						CrossFrom = -1.0;
+					}
+					if (!bNear || G < 90.0)
 					{
 						EndRun();
 						continue;
@@ -1552,28 +2004,95 @@ namespace
 			}
 		}
 
-		EKind PickHouse(const FVector2D& P)
+		/**
+		 * How well off the people living at a spot are: the bigger the place, the better off; better off nearer its middle;
+		 * and one side of it is the better quarter (the other the poorer).
+		 */
+		EWealth WealthAt(const FVector2D& P)
+		{
+			static const double Base[] = { -0.12, 0.1, 0.2, 0.26 };
+			const FVector2D Off = P - Center2;
+			const double D = Off.Size() / FMath::Max(S.RadiusCm, 1.0);
+			const double Quarter = Off.IsNearlyZero() ? 0.0 : FMath::Cos(FMath::Atan2(Off.Y, Off.X) - RichWay) * FMath::Min(D * 4.0, 1.0);
+			const double V = Base[FMath::Clamp(int32(S.Tier), 0, 3)] + 0.4 * (1.0 - FMath::SmoothStep(0.05, 0.6, D)) + 0.25 * Quarter + Rng.Range(-0.15f, 0.15f);
+			return V < 0.25 ? EWealth::Poor : (V < 0.5 ? EWealth::Middling : (V < 0.72 ? EWealth::WellOff : EWealth::Rich));
+		}
+
+		/** The house for a spot: its kind by the place and where in it (terraces in a town's middle, cottages on the edges), its
+		 *  look by who lives there (hovels for the poor, stone and slate, and a mansion or two, for the rich). */
+		int32 PickHouse(const FVector2D& P)
 		{
 			const double D = FVector2D::Distance(P, Center2) / FMath::Max(S.RadiusCm, 1.0);
 			const float U = Rng.Unit();
+			EKind K;
 			switch (S.Tier)
 			{
 			case EOceanSettlementTier::Hamlet:
-				return EKind::Cottage;
+				K = EKind::Cottage;
+				break;
 			case EOceanSettlementTier::Village:
-				return D < 0.45 ? (U < 0.35f ? EKind::House : EKind::Cottage) : (U < 0.15f ? EKind::House : EKind::Cottage);
+				K = D < 0.45 ? (U < 0.35f ? EKind::House : EKind::Cottage) : (U < 0.15f ? EKind::House : EKind::Cottage);
+				break;
 			case EOceanSettlementTier::Town:
-				return D < 0.4 ? (U < 0.45f ? EKind::Townhouse : (U < 0.9f ? EKind::House : EKind::Cottage))
+				K = D < 0.4 ? (U < 0.45f ? EKind::Townhouse : (U < 0.9f ? EKind::House : EKind::Cottage))
 					: (D < 0.7 ? (U < 0.12f ? EKind::Townhouse : (U < 0.65f ? EKind::House : EKind::Cottage)) : (U < 0.25f ? EKind::House : EKind::Cottage));
+				break;
 			default:
-				return D < 0.45 ? (U < 0.78f ? EKind::Townhouse : EKind::House)
+				K = D < 0.45 ? (U < 0.78f ? EKind::Townhouse : EKind::House)
 					: (D < 0.75 ? (U < 0.35f ? EKind::Townhouse : (U < 0.85f ? EKind::House : EKind::Cottage)) : (U < 0.45f ? EKind::House : EKind::Cottage));
+				break;
 			}
+			const EWealth Wl = WealthAt(P);
+			const float U2 = Rng.Unit();
+			switch (Wl)
+			{
+			case EWealth::Poor:
+				// The poor in hovels (in a terrace, rooms in an old townhouse).
+				if (K == EKind::Cottage || K == EKind::House)
+				{
+					K = U2 < 0.65f ? EKind::Hovel : EKind::Cottage;
+				}
+				else if (K == EKind::Townhouse && U2 < 0.4f)
+				{
+					K = EKind::Hovel; // (the back lanes of the poor quarter)
+				}
+				break;
+			case EWealth::WellOff:
+				if (K == EKind::Cottage && S.Tier >= EOceanSettlementTier::Village && U2 < 0.5f)
+				{
+					K = EKind::House;
+				}
+				break;
+			case EWealth::Rich:
+				// A mansion where there is room for one (the manor of a village; a few merchants' in a town or a city).
+				if (S.Tier >= EOceanSettlementTier::Village && U2 < (K == EKind::Townhouse ? 0.2f : 0.6f))
+				{
+					K = EKind::Mansion; // (no more than so many of them: see BuildLots)
+				}
+				else if (K == EKind::Cottage)
+				{
+					K = EKind::House;
+				}
+				break;
+			default:
+				break;
+			}
+			if (Style == EStyle::Colonial && S.TempC < FProcWorldGenerator::TropicalMinC && (K == EKind::Cottage || K == EKind::Hovel))
+			{
+				// (Huts of boards under palm thatch only in the tropics: adobe elsewhere.)
+				return K == EKind::Hovel ? Find(K, Style, 1) : Find(K, Style, Rng.RangeInt(0, 1));
+			}
+			return FindForWealth(K, Style, Wl, Rng.NextUInt());
 		}
 
 		void Plan()
 		{
 			const bool bCoast = S.bCoastal;
+			// It grows round its square, not round its site's middle (which is further inland).
+			if (S.Tier != EOceanSettlementTier::Hamlet)
+			{
+				Center2 = W(S.Tier == EOceanSettlementTier::Village ? 6000.0 : (S.Tier == EOceanSettlementTier::Town ? 9500.0 : 14000.0), 0.0);
+			}
 			auto Pick = [this](const FVector2D& P) { return PickHouse(P); };
 			switch (S.Tier)
 			{
@@ -1581,7 +2100,9 @@ namespace
 			{
 				Cap = Rng.RangeInt(3, 6);
 				const double Core = Rules(S.Tier).CoreCm;
-				const double f0 = bCoast ? 1500.0 : Core * 0.3, f1 = f0 + 7500.0;
+				// Its track runs up past its middle (on a coast, from near the shore: but not across the low ground by the beach).
+				const double Mid = FVector2D::DotProduct(Center2 - O, F);
+				const double f0 = bCoast ? FMath::Max(1500.0, Mid - 3500.0) : Core * 0.3, f1 = f0 + 7500.0;
 				AddLane(f0, 0, f1, Rng.Range(-1500.f, 1500.f), 350.0, false);
 				const FVector2D WellAt = (Lanes[0].A + Lanes[0].B) * 0.5 + Perp((Lanes[0].B - Lanes[0].A).GetSafeNormal()) * 550.0;
 				Place(Find(EKind::Well, Style, 0), WellAt, F, 50.0, 150.0, true);
@@ -1589,13 +2110,16 @@ namespace
 				LotsAlong(Lanes[0], 1.0, Pick);
 				LotsAlong(Lanes[0], -1.0, Pick);
 				BuildLots();
-				Pier(0.0, 3);
+				Pier(0.0, 10, Rng.RangeInt(1, 2), {}, 0);
+				BeachBoats(0.0, Rng.RangeInt(0, 2));
 				break;
 			}
 			case EOceanSettlementTier::Village:
 			{
 				Cap = Rng.RangeInt(10, 20);
-				const bool bCob = Style == EStyle::Colonial;
+				// (Cobbled in the warm lands, and wherever the ground is sand: a track of earth would not show on it.)
+				const FVector2D Sq = W(6000.0, 0.0);
+				const bool bCob = Style == EStyle::Colonial || Gen.Sample(Sq.X, Sq.Y).Sand > 0.3f;
 				AddLane(1200.0, 0, 12500.0, 0, 500.0, bCob);                           // 0 the main street, up from the shore
 				AddLane(6000.0, -6500.0, 6000.0, 6500.0, 400.0, false);                // 1 across it
 				AddSquare(6000.0, 0.0, 1100.0, bCob);
@@ -1613,7 +2137,9 @@ namespace
 				LotsAlong(Lanes[1], 1.0, Pick, 1500.0);
 				LotsAlong(Lanes[1], -1.0, Pick, 1500.0);
 				BuildLots();
-				Pier(Rng.Range(-1500.f, 1500.f), 5);
+				const double Pr = Rng.Range(-1500.f, 1500.f);
+				Pier(Pr, 24, Rng.RangeInt(2, 3), { EOceanShipType::Sloop, EOceanShipType::Longboat }, Rng.Unit() < 0.6f ? 1 : 0);
+				BeachBoats(Pr, Rng.RangeInt(0, 2));
 				break;
 			}
 			case EOceanSettlementTier::Town:
@@ -1626,6 +2152,8 @@ namespace
 				AddLane(15500.0, -11000.0, 15500.0, 11000.0, 500.0, true);  // 4, 5 across
 				AddLane(21500.0, -11000.0, 21500.0, 11000.0, 500.0, false);
 				AddLane(15000.0, 0, 23000.0, 0, 600.0, true);               // 6 main street, on past the church
+				AddLane(9500.0, -5500.0, 9500.0, -1800.0, 500.0, true);     // 7, 8 from the square to the streets either side
+				AddLane(9500.0, 1800.0, 9500.0, 5500.0, 500.0, true);
 				AddSquare(9500.0, 0.0, 1800.0, true);
 				Place(Find(EKind::Well, Style, 0), W(9500.0, 0.0), F, 0.0, 250.0, false);
 				L.Arrival = FVector(W(9500.0, 900.0), 0.0);
@@ -1657,8 +2185,9 @@ namespace
 					}
 				}
 				BuildLots();
-				Pier(-2500.0, 7);
-				Pier(4500.0, 5);
+				Pier(-2500.0, 45, 3, { EOceanShipType::Brigantine, EOceanShipType::Schooner, EOceanShipType::Sloop, EOceanShipType::Longboat }, 2);
+				Pier(4500.0, 38, 2, { EOceanShipType::Schooner, EOceanShipType::Sloop, EOceanShipType::Longboat }, 1);
+				Anchorage(Rng.RangeInt(0, 1), { EOceanShipType::Brigantine, EOceanShipType::Schooner });
 				break;
 			}
 			default:
@@ -1675,6 +2204,8 @@ namespace
 					AddLane(f, -17000.0, f, 17000.0, 600.0, true);
 				}
 				AddLane(19500.0, 0, 40000.0, 0, 800.0, true);                  // main street, on past the church
+				AddLane(13500.0, -5000.0, 13500.0, -2200.0, 600.0, true);      // from the square to the streets either side
+				AddLane(13500.0, 2200.0, 13500.0, 5000.0, 600.0, true);
 				AddSquare(13500.0, 0.0, 2200.0, true);
 				Place(Find(EKind::Well, Style, 0), W(13500.0, 0.0), F, 0.0, 250.0, false);
 				L.Arrival = FVector(W(13500.0, 1000.0), 0.0);
@@ -1725,9 +2256,10 @@ namespace
 				}
 				BuildLots();
 				Quays(-20000.0, 20000.0);
-				Pier(-9000.0, 9);
-				Pier(1500.0, 8);
-				Pier(12000.0, 9);
+				Pier(-9000.0, 55, 4, { EOceanShipType::Frigate, EOceanShipType::Brigantine, EOceanShipType::Schooner, EOceanShipType::Sloop }, 2);
+				Pier(1500.0, 50, 4, { EOceanShipType::Brigantine, EOceanShipType::Schooner, EOceanShipType::Sloop }, 2);
+				Pier(12000.0, 55, 3, { EOceanShipType::Frigate, EOceanShipType::Brigantine, EOceanShipType::Schooner }, 2);
+				Anchorage(Rng.RangeInt(2, 3), { EOceanShipType::Galleon, EOceanShipType::Frigate, EOceanShipType::Galleon, EOceanShipType::Brigantine });
 				break;
 			}
 			}
@@ -1736,7 +2268,55 @@ namespace
 			{
 				L.Arrival = FVector(Center2, 0.0);
 			}
+			// (Dry land to stand on: the nearest, if a stream runs through the middle of the place.)
+			const FVector2D Wanted(L.Arrival);
+			auto Good = [this](const FVector2D& P) { return InWorld(P) && H(P) > 110.0 && !WetIn(P, F, FVector2D(120.0, 120.0)); };
+			for (int32 i = 1; i <= 160 && !Good(FVector2D(L.Arrival)); ++i)
+			{
+				const double A = i * 2.399963, Rr = 260.0 * FMath::Sqrt(double(i));
+				const FVector2D P = Wanted + FVector2D(FMath::Cos(A), FMath::Sin(A)) * Rr;
+				bool bClear = true;
+				for (const FObb2& T : Taken)
+				{
+					FObb2 Me;
+					Me.C = P;
+					Me.H = FVector2D(120.0, 120.0);
+					bClear &= !Me.Overlaps(T);
+				}
+				if (bClear)
+				{
+					L.Arrival = FVector(P, 0.0);
+				}
+			}
 			L.Arrival.Z = H(FVector2D(L.Arrival)) + 5.0;
+			L.Middle = FVector(Center2, H(Center2));
+			// The way to look from there: where the most houses are in view (near ones first, but none right in the face).
+			double BestLook = -1.0;
+			for (int32 k = 0; k < 36; ++k)
+			{
+				const double A = 2.0 * PI * k / 36.0;
+				const FVector2D Way(FMath::Cos(A), FMath::Sin(A));
+				double Seen = 0.0;
+				for (const FOceanPlaced& P : L.Placed)
+				{
+					if (!Catalogue()[P.Mesh].bBuilding)
+					{
+						continue;
+					}
+					const FVector2D To = FVector2D(P.Transform.GetLocation()) - FVector2D(L.Arrival);
+					const double Far = FMath::Max(To.Size(), 1.0);
+					const double Facing = FVector2D::DotProduct(To / Far, Way);
+					if (Facing > 0.75 && Far < 15000.0)
+					{
+						Seen += Far < 1000.0 ? -1.0 : Facing * FMath::Min(4000.0 / Far, 1.0);
+					}
+				}
+				if (Seen > BestLook)
+				{
+					BestLook = Seen;
+					L.ArrivalYaw = FMath::RadiansToDegrees(A);
+				}
+			}
 			for (const FOceanPlaced& P : L.Placed)
 			{
 				L.Bounds += P.Transform.GetLocation();
@@ -1750,6 +2330,49 @@ TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> FOceanSettlementMa
 	FReadScopeLock R(LayoutLock);
 	const TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe>* Found = Layouts.Find(Id);
 	return Found ? *Found : nullptr;
+}
+
+double FOceanSettlementMap::LayOut(const FOceanSettlement& S, FOceanSettlementLayout& Out) const
+{
+	struct FTry
+	{
+		double Along, Back, Turn;
+	};
+	static const FTry Small[] = { { 0, 0, 0 }, { 4500, 0, 0 }, { -4500, 0, 0 }, { 0, 3000, 0 }, { 4500, 3000, 0 }, { -4500, 3000, 0 }, { 9000, 0, 0 }, { -9000, 0, 0 },
+		{ 0, 6000, 0 }, { 4500, 6000, 0 }, { -4500, 6000, 0 }, { 9000, 3000, 0 }, { -9000, 3000, 0 } };
+	static const FTry Big[] = { { 0, 0, 0 }, { 6000, 0, 0 }, { -6000, 0, 0 }, { 0, 2500, 0 } };
+	static const FTry Inland[] = { { 0, 0, 0 }, { 0, 0, 90 }, { 0, 0, 45 }, { 0, 0, 135 }, { 5000, 0, 0 }, { -5000, 0, 0 }, { 0, 5000, 90 }, { 0, -5000, 90 } };
+	const TArrayView<const FTry> Tries = !S.bCoastal ? MakeArrayView(Inland) : (S.Tier >= EOceanSettlementTier::Town ? MakeArrayView(Big) : MakeArrayView(Small));
+	const FProcDetailScope FullDetail(0.0);
+	double Best = -1.0;
+	FString Why;
+	for (const FTry& T : Tries)
+	{
+		FOceanSettlementLayout L;
+		FPlanner Planner(Gen, S, L);
+		if (!Planner.Shift(T.Along, T.Back, T.Turn))
+		{
+			continue;
+		}
+		Planner.Plan();
+		const double Fit = FMath::Min(double(L.Buildings) / FMath::Max(Planner.Cap, 1), 1.0) - (Planner.bPoorMiddle ? 0.2 : 0.0) - (S.bCoastal && L.Berths.Num() == 0 ? 0.1 : 0.0);
+		if (Fit > Best)
+		{
+			Best = Fit;
+			Out = MoveTemp(L);
+			Why = FString::Printf(TEXT("of %d wanted; lots in the way %d, too low (under 1.1 m) %d, too uneven %d, wet %d"), Planner.Cap, Planner.FailInTheWay, Planner.FailLow,
+				Planner.FailUneven, Planner.FailWet);
+		}
+		if (Best >= 0.95)
+		{
+			break;
+		}
+	}
+	if (Out.Buildings < 3)
+	{
+		UE_LOG(LogOceanSettlements, Log, TEXT("%s has only %d buildings %s"), *S.Describe(), Out.Buildings, *Why);
+	}
+	return Best;
 }
 
 TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> FOceanSettlementMap::GetLayout(const FOceanSettlement& S) const
@@ -1775,16 +2398,12 @@ TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> FOceanSettlementMa
 	}
 	const double T0 = FPlatformTime::Seconds();
 	TSharedPtr<FOceanSettlementLayout, ESPMode::ThreadSafe> Layout = MakeShared<FOceanSettlementLayout, ESPMode::ThreadSafe>();
-	{
-		const FProcDetailScope FullDetail(0.0);
-		FPlanner Planner(Gen, S, *Layout);
-		Planner.Plan();
-	}
+	const double Fit = LayOut(S, *Layout);
 	Layout->IndexClearings();
 	Layout->BuildSeconds = FPlatformTime::Seconds() - T0;
-	UE_LOG(LogOceanSettlements, Log, TEXT("Laid out %s (%s): %d buildings, %d pieces, %d clearings in %.0f ms"), *S.Describe(),
-		S.Style == 0 ? TEXT("colonial") : (S.Style == 1 ? TEXT("timber") : TEXT("northern")), Layout->Buildings, Layout->Placed.Num(), Layout->Clearings.Num(),
-		Layout->BuildSeconds * 1000.0);
+	UE_LOG(LogOceanSettlements, Log, TEXT("Laid out %s (%s%s): %d buildings, %d pieces, %d clearings, %d boats and ships, fit %.2f, in %.0f ms"), *S.Describe(),
+		S.Style == 0 ? TEXT("colonial") : (S.Style == 1 ? TEXT("timber") : TEXT("northern")), S.bCoastal ? TEXT(", on the coast") : TEXT(", inland"),
+		Layout->Buildings, Layout->Placed.Num(), Layout->Clearings.Num(), Layout->Berths.Num(), Fit, Layout->BuildSeconds * 1000.0);
 	{
 		FWriteScopeLock W(LayoutLock);
 		Layouts.Add(S.Id, Layout);

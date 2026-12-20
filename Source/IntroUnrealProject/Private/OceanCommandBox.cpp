@@ -154,7 +154,7 @@ void SOceanCommandBox::RebuildLines()
 	{
 		LineList->AddSlot().AutoHeight().Padding(0.f, 1.f)
 		[
-			SNew(SPixelText).Text(L.Text).Scale(2.f).Color(L.bError ? Color::RedInk() * 1.8f : Color::Bone()).ShadowColor(Color::DarkOutline()).WrapWidth(860.f)
+			SNew(SPixelText).Text(L.Text).Scale(2.f).Color(L.bError ? Color::RedInk() : Color::Bone()).ShadowColor(Color::DarkOutline()).WrapWidth(860.f)
 		];
 	}
 }

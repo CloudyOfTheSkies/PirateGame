@@ -1,4 +1,5 @@
 #include "ProcWorldGenerator.h"
+#include "ProcLandTiles.h"
 #include "EarthMap.h"
 #include "OceanSettlements.h"
 #include "Misc/ScopeRWLock.h"
@@ -11,11 +12,24 @@ namespace
 {
 	/** Smallest feature worth computing on this thread (see FProcDetailScope); 0 = everything. */
 	thread_local double GMinFeatureM = 0.0;
+	/** The land without its tiles on this thread (see FProcBroadScope). */
+	thread_local bool GBroadOnly = false;
 
 	/** True if a feature of this wavelength would show at the current sampling detail. */
 	FORCEINLINE bool ShowsAt(double WavelengthM)
 	{
 		return WavelengthM >= 2.0 * GMinFeatureM;
+	}
+
+	/** How many octaves (halving from Lambda0) of a fractal are worth working out here (at least one). */
+	FORCEINLINE int32 OctavesFor(double Lambda0, int32 Max)
+	{
+		int32 Count = 1;
+		while (Count < Max && ShowsAt(Lambda0 / double(1 << Count)))
+		{
+			++Count;
+		}
+		return Count;
 	}
 }
 
@@ -27,6 +41,26 @@ FProcDetailScope::FProcDetailScope(double MinFeatureM) : Previous(GMinFeatureM)
 FProcDetailScope::~FProcDetailScope()
 {
 	GMinFeatureM = Previous;
+}
+
+double FProcDetailScope::Current()
+{
+	return GMinFeatureM;
+}
+
+FProcBroadScope::FProcBroadScope() : bPrevious(GBroadOnly)
+{
+	GBroadOnly = true;
+}
+
+FProcBroadScope::~FProcBroadScope()
+{
+	GBroadOnly = bPrevious;
+}
+
+bool FProcBroadScope::IsActive()
+{
+	return GBroadOnly;
 }
 
 namespace ProcWorldGen
@@ -246,8 +280,8 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 			DesertHi = Percentile(Arid, 0.875);
 			ForestLo = Percentile(Moist, 0.47);
 			ForestHi = Percentile(Moist, 0.60);
-			HillLo = Percentile(Hill, 0.58);
-			HillHi = Percentile(Hill, 0.70);
+			HillLo = Percentile(Hill, 0.36);
+			HillHi = Percentile(Hill, 0.50);
 			// The upper part of a range (mountain biome) reaches ~0.6 of its half width from the spine.
 			RangeHalfWidthM = FMath::Clamp(Percentile(Range, 0.17) / 0.6, 3400.0, 4800.0);
 		}
@@ -290,7 +324,14 @@ void FProcWorldGenerator::Initialize(const FProcWorldSettings& InSettings)
 		}
 	}
 
-	BuildErosion();
+	// The valleys, rivers and lakes, worked out tile by tile as the land is asked for; the tiles within 30 km of the start
+	// now, all at once (the start, its view and the nearest settlements are chosen from them).
+	LandTiles = MakeShared<FProcLandTiles, ESPMode::ThreadSafe>(*this);
+	{
+		const double T0 = FPlatformTime::Seconds();
+		LandTiles->Prewarm(0.0, 0.0, 30000.0);
+		UE_LOG(LogProcWorld, Display, TEXT("Land tiles round the start: %d in %.2f s"), LandTiles->NumTiles(), FPlatformTime::Seconds() - T0);
+	}
 	ChooseSpawn();
 
 	// The land share of the whole planet, continents and islands (for the log).
@@ -912,26 +953,13 @@ float FProcWorldGenerator::GetRangeWeight(double Xcm, double Ycm) const
 
 void FProcWorldGenerator::ClimateRaw(double Xm, double Ym, double& Arid, double& Moist, double& Hill, double& RangeDist, FVector2D* OutRangeAway, double* OutRangeSide, double* OutRangeGrad) const
 {
-	// Warped so the regions get irregular outlines instead of round blobs.
-	const double Wx = Xm + 2600.0 * Noise.Fbm2(Xm / 8000.0 + 31.7, Ym / 8000.0 - 8.3, 2);
-	const double Wy = Ym + 2600.0 * Noise.Fbm2(Xm / 8000.0 - 14.2, Ym / 8000.0 + 27.5, 2);
-	Arid = Noise.Fbm2(Wx / 24000.0 + 61.3, Wy / 24000.0 - 44.1, 3);
-	Moist = Noise.Fbm2(Wx / 6500.0 - 23.9, Wy / 6500.0 + 71.2, 3) - 0.5 * Arid;
-	Hill = Noise.Fbm2(Wx / 9000.0 + 5.5, Wy / 9000.0 + 90.1, 3);
-	// Mountain ranges follow the winding zero lines of a broad noise field: long chains of peaks. Value over
-	// gradient is the distance to the line, so every range gets the same width however the field varies. The
-	// gradient is measured over a broad span and the winding is gentle, so that distance grows steadily away from the
-	// line: where it jumped ahead (a sharp local change in the gradient) the flank of the range became a wall.
-	auto RangeField = [this](double X, double Y)
-	{
-		const double Rx = X + 900.0 * Noise.Fbm2(X / 8000.0 - 2.9, Y / 8000.0 + 8.1, 2);
-		const double Ry = Y + 900.0 * Noise.Fbm2(X / 8000.0 + 9.4, Y / 8000.0 - 6.6, 2);
-		return double(Noise.Fbm2(Rx / 22000.0 + 17.0, Ry / 22000.0 - 3.0, 2));
-	};
-	constexpr double Hd = 600.0;
-	const double R0 = RangeField(Xm, Ym);
-	const double Gx = (RangeField(Xm + Hd, Ym) - RangeField(Xm - Hd, Ym)) / (2.0 * Hd);
-	const double Gy = (RangeField(Xm, Ym + Hd) - RangeField(Xm, Ym - Hd)) / (2.0 * Hd);
+	double R0, Gx, Gy;
+	ClimateFields(Xm, Ym, Arid, Moist, Hill, R0, Gx, Gy);
+	RangeFromField(R0, Gx, Gy, RangeDist, OutRangeAway, OutRangeSide, OutRangeGrad);
+}
+
+void FProcWorldGenerator::RangeFromField(double R0, double Gx, double Gy, double& RangeDist, FVector2D* OutRangeAway, double* OutRangeSide, double* OutRangeGrad) const
+{
 	const double GLen = FMath::Max(FMath::Sqrt(Gx * Gx + Gy * Gy), 1e-9);
 	// Midway between two ranges the field levels out and value over gradient shoots up (the foot of the range
 	// came out as a wall there), so the gradient never counts as less than about half its usual size.
@@ -951,14 +979,55 @@ void FProcWorldGenerator::ClimateRaw(double Xm, double Ym, double& Arid, double&
 	}
 }
 
-void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E) const
+void FProcWorldGenerator::ClimateFields(double Xm, double Ym, double& Arid, double& Moist, double& Hill, double& R0Out, double& GxOut, double& GyOut) const
+{
+	// Warped so the regions get irregular outlines instead of round blobs.
+	const double Wx = Xm + 2600.0 * Noise.Fbm2(Xm / 8000.0 + 31.7, Ym / 8000.0 - 8.3, 2);
+	const double Wy = Ym + 2600.0 * Noise.Fbm2(Xm / 8000.0 - 14.2, Ym / 8000.0 + 27.5, 2);
+	Arid = Noise.Fbm2(Wx / 24000.0 + 61.3, Wy / 24000.0 - 44.1, 3);
+	Moist = Noise.Fbm2(Wx / 6500.0 - 23.9, Wy / 6500.0 + 71.2, 3) - 0.5 * Arid;
+	Hill = Noise.Fbm2(Wx / 9000.0 + 5.5, Wy / 9000.0 + 90.1, 3);
+	// Mountain ranges follow the winding zero lines of a broad noise field: long chains of peaks. Value over
+	// gradient is the distance to the line, so every range gets the same width however the field varies. The
+	// gradient is measured over a broad span and the winding is gentle, so that distance grows steadily away from the
+	// line: where it jumped ahead (a sharp local change in the gradient) the flank of the range became a wall.
+	auto RangeField = [this](double X, double Y)
+	{
+		const double Rx = X + 900.0 * Noise.Fbm2(X / 8000.0 - 2.9, Y / 8000.0 + 8.1, 2);
+		const double Ry = Y + 900.0 * Noise.Fbm2(X / 8000.0 + 9.4, Y / 8000.0 - 6.6, 2);
+		return double(Noise.Fbm2(Rx / 22000.0 + 17.0, Ry / 22000.0 - 3.0, 2));
+	};
+	constexpr double Hd = 600.0;
+	R0Out = RangeField(Xm, Ym);
+	GxOut = (RangeField(Xm + Hd, Ym) - RangeField(Xm - Hd, Ym)) / (2.0 * Hd);
+	GyOut = (RangeField(Xm, Ym + Hd) - RangeField(Xm, Ym - Hd)) / (2.0 * Hd);
+}
+
+double FProcWorldGenerator::Gully(double Px, double Py, const FVector2D& Down, uint32 Salt, FVector2D& OutGrad) const
+{
+	using namespace ProcWorldGen;
+	return GullyNoise(Px, Py, Down, uint32(Settings.Seed) * 31u + Salt, OutGrad);
+}
+
+void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E, const FProcLandTile* Tile) const
 {
 	using namespace ProcWorldGen;
 	E.S = S;
 
 	double HillN, R;
 	double RangeGrad = 0.0;
-	ClimateRaw(Xm, Ym, E.Arid, E.Moist, HillN, R, &E.RangeAway, &E.RangeSide, &RangeGrad);
+	double LGrad = -1.0; // how fast the land field rises from the coast (from the tile), for the mountains near the sea
+	if (Tile)
+	{
+		// (The slow climate fields, cached on the tile's lattice: the same values, far cheaper.)
+		double R0, R0x, R0y;
+		LandTiles->Climate(*Tile, Xm, Ym, E.Arid, E.Moist, HillN, R0, R0x, R0y, LGrad);
+		RangeFromField(R0, R0x, R0y, R, &E.RangeAway, &E.RangeSide, &RangeGrad);
+	}
+	else
+	{
+		ClimateRaw(Xm, Ym, E.Arid, E.Moist, HillN, R, &E.RangeAway, &E.RangeSide, &RangeGrad);
+	}
 	// Where the range field flattens out (ranges meeting or forking) its direction swings round within metres, and
 	// grooves following it came out as walls: they fade out there instead.
 	E.RangeSure = RangeGradFloor > 0.0 ? SmoothStep(0.3, 0.9, RangeGrad / (2.0 * RangeGradFloor)) : 1.0;
@@ -981,6 +1050,7 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 
 	// A few lone peaks stand on their own.
 	E.Peak = 0.0;
+	E.PeakCrest = 0.0;
 	{
 		const int32 Cx = FMath::FloorToInt32((Xm + HalfSizeM) / PeakCellM);
 		const int32 Cy = FMath::FloorToInt32((Ym + HalfSizeM) / PeakCellM);
@@ -989,7 +1059,16 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 			for (int32 Dx = -1; Dx <= 1; ++Dx)
 			{
 				FProcPeak P;
-				if (!FindLonePeak(Cx + Dx, Cy + Dy, P))
+				bool bHas = false, bKnown = false;
+				if (Tile)
+				{
+					bHas = LandTiles->Peak(*Tile, Cx + Dx, Cy + Dy, P, bKnown);
+				}
+				if (!bKnown)
+				{
+					bHas = FindLonePeak(Cx + Dx, Cy + Dy, P);
+				}
+				if (!bHas)
 				{
 					continue;
 				}
@@ -1005,6 +1084,13 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 				const double Ridge = 0.5 + 0.5 * FMath::Cos(P.Ridges * (FMath::Atan2(Rel.Y, Rel.X) - P.RidgePhase));
 				const double Main = Saturate(1.0 - D * (1.0 - 0.24 * Ridge * Ridge * Ridge));
 				const double ThisPeak = Main * Mask;
+				{
+					// Pushed up along a crest a couple of kilometres long: a massif, not a cone.
+					const FVector2D Along(FMath::Cos(P.RidgePhase), FMath::Sin(P.RidgePhase));
+					const double U = FVector2D::DotProduct(Rel, Along) / P.Radius, V = (Rel.X * -Along.Y + Rel.Y * Along.X) / P.Radius;
+					const double Crest = FMath::Sqrt(FMath::Square(FMath::Max(FMath::Abs(U) - 0.4, 0.0) * 1.5) + FMath::Square(V * 1.35));
+					E.PeakCrest = FMath::Max(E.PeakCrest, Saturate(1.0 - Crest) * Mask);
+				}
 				if (ThisPeak > E.Peak)
 				{
 					E.Peak = ThisPeak;
@@ -1034,14 +1120,16 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 
 	// --- Height without small detail ---
 	const double In = SmoothStep(0.02, 0.25, S);
-	// Plains: a gentle rise inland with long low swells.
-	const double Plain = 3.0 + 40.0 * FMath::Min(S, 1.2) +
-		(Noise.Fbm2(Xm / 900.0 + 4.1, Ym / 900.0 - 6.6, 3) * 6.0 + Noise.Fbm2(Xm / 2600.0 - 1.9, Ym / 2600.0 + 3.4, 2) * 10.0) * In;
+	// Plains: a gentle rise inland, rolling everywhere in long swells (bigger further inland, gentler right round the
+	// start and in the desert), worn smooth on their slopes like downland. (The rivers cut their valleys into them.)
+	const double Swell = Noise.ErodedFbm2(Xm / 1200.0 + 4.1, Ym / 1200.0 - 6.6, OctavesFor(1200.0, 4), 1.2);
+	const double SwellAmp = (14.0 + 76.0 * SmoothStep(0.04, 0.45, S)) * (1.0 - 0.8 * E.Meadow) * (1.0 - 0.6 * E.Desert);
+	const double Plain = 3.0 + 40.0 * FMath::Min(S, 1.2) + (Swell * SwellAmp + Noise.Fbm2(Xm / 2600.0 - 1.9, Ym / 2600.0 + 3.4, 2) * 10.0) * In;
 
-	// Hills: rounded tops, steep flanks and flat floors between them.
-	const double HillAmp = 40.0 + 55.0 * (Noise.Fbm2(Xm / 5000.0 + 9.9, Ym / 5000.0 - 1.1, 2) * 0.5 + 0.5);
-	const double Hv = 0.5 + 0.65 * Noise.Fbm2(Xm / 780.0 + 2.2, Ym / 780.0 - 7.7, 2) + 0.12 * Noise.Fbm2(Xm / 260.0 - 5.1, Ym / 260.0 + 1.7, 2);
-	const double Hills = HillAmp * SmoothStep(0.15, 1.0, Hv) * E.HillMask * (1.0 - E.Desert) * In;
+	// Hills: rounded tops, steep flanks and hollows between them, worn into spurs and dells.
+	const double HillAmp = 45.0 + 65.0 * (Noise.Fbm2(Xm / 5000.0 + 9.9, Ym / 5000.0 - 1.1, 2) * 0.5 + 0.5);
+	const double Hv = 0.5 + 0.75 * Noise.ErodedFbm2(Xm / 900.0 + 2.2, Ym / 900.0 - 7.7, OctavesFor(900.0, 4), 1.5);
+	const double Hills = HillAmp * SmoothStep(0.12, 1.0, Hv) * E.HillMask * (1.0 - E.Desert) * In;
 
 	// Desert dunes: long crests across the wind, flat pans in between (where the quicksand lies).
 	double Dunes = 0.0;
@@ -1059,10 +1147,8 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 			8.0 * Noise.Fbm2(Xm / 3200.0 + 1.0, Ym / 3200.0 + 2.0, 2) + 6.0) * E.Desert * In;
 	}
 
-	// Mountains shaped like real ones: a sharp main crest whose peaks and saddles rise and fall along the range,
-	// concave flanks that are steep high up and ease out towards the foot, and spurs and gullies running straight
-	// down the slopes, branching as they go (each finer octave of gullies follows the slope the coarser ones made).
-	// Lone peaks are steep cones with ribs and gullies radiating from a pointed summit. Foothills lead up to them.
+	// Mountains: the broad mass of a range, whose crest rises and falls along it, and of the lone peaks, with foothills
+	// leading up to them. (Its valleys, ridges and summits are worn out of it on the land tiles.)
 	double Mountain = 0.0;
 	if (E.Foothills > 0.0 || E.Mountain > 0.0)
 	{
@@ -1082,63 +1168,33 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 		const double RangeSlope = FMath::Abs(RangeProfile(SpineDist + 0.01) - RangeBase) / (0.01 * RangeHalfWidthM);
 		const double PeakH = Settings.MountainHeightM * (0.75 + 0.4 * Massif);
 		const double Cone = PeakH * E.PeakShape;
-		// (The grooves fade out over the foot of the mountain, where there is little of it left to cut into.)
-		const double PeakSlope = PeakH * 1.7 * FMath::Pow(E.Peak, 0.7) / FMath::Max(E.PeakRadius, 100.0) * SmoothStep(0.0, 0.15, E.Peak);
-
-		// Spurs and gullies: four octaves of grooves down the slope, each about as steep-sided as the slope it cuts.
-		// Worked out for the range and for a lone peak separately (each has its own downhill) and blended, so there
-		// is never a seam where one gives way to the other.
-		// Side is +1 or -1 by which side of the range's crest the point is on (Down flips there). The grooves only
-		// care about the line they run along, not its sign, so the first octave is the same either side of the crest;
-		// the later ones follow the slope the earlier ones carved, which is mirrored with Side so they match too
-		// (followed unmirrored, the two sides got different gullies and the crest became a cliff).
-		// ApexM is the distance from a lone peak's summit, where all its grooves meet: each octave fades out within a
-		// fraction of its own size of it (closer in, the grooves twist round so fast the ground came out as walls).
-		auto Gullies = [&](const FVector2D& Down, double Slope, double Lambda0, double Side, double ApexM)
-		{
-			const double Carve = SmoothStep(0.03, 0.18, Slope);
-			double Cut = 0.0;
-			if (Carve <= 0.0)
-			{
-				return Cut;
-			}
-			FVector2D Grad = -Down * Slope;
-			double Lambda = Lambda0;
-			for (int32 k = 0; k < 5 && ShowsAt(Lambda); ++k)
-			{
-				const FVector2D Dk = Grad.SizeSquared() > 1e-10 ? FVector2D(-Grad).GetSafeNormal() : Down;
-				FVector2D Gv;
-				const double V = GullyNoise(Xm / Lambda + k * 7.31, Ym / Lambda - k * 3.17, Dk, uint32(Settings.Seed) * 31u + uint32(k) + 0x6011u, Gv);
-				// Big spurs first, then ever smaller gullies down their sides.
-				const double Amp = (k == 0 ? 0.36 : 0.24) * Lambda * FMath::Min(Grad.Size(), 1.1) * Carve * SmoothStep(0.05, 0.5, ApexM / Lambda);
-				// Ribs keep most of their height and come to a narrow crest, grooves are cut into the slope. The
-				// blended grooves hover near the middle, so stretch them back out to full ribs and full grooves, with
-				// a soft limit: a hard one leaves a flat strip of uncut slope along each rib with knife-edge shoulders,
-				// which shows as a thin bright line down a steep face.
-				const double Vc = FMath::Tanh(V * 2.3) / FMath::Tanh(2.3);
-				// (A power well under 1 leaves the ribs as sharp crests, like the spurs of real mountains.)
-				const double Groove = FMath::Pow(FMath::Max(1.0 - Vc, 0.0) * 0.5, 0.62);
-				Cut -= Amp * Groove;
-				if (ApexM > 1e8)
-				{
-					E.DbgOctCut[k] = -Amp * Groove;
-					E.DbgOctDeg[k] = FMath::RadiansToDegrees(FMath::Atan2(Dk.Y, Dk.X));
-				}
-				Grad += Gv * (Side * Amp * 0.5 / Lambda);
-				Lambda *= 0.47;
-			}
-			return Cut;
-		};
 		const double PeakShare = SmoothStep(-0.45, 0.45, (Cone - RangeBase) / FMath::Max3(Cone, RangeBase, 50.0));
+		// (A smooth maximum: where a lone peak's cone meets the range, a plain one left a crease, a long seam down the
+		// mountain once the finer grooves no longer hid it.)
 		double Base = FMath::Max(RangeBase, Cone);
+		{
+			const double Kb = 0.25 * FMath::Min(FMath::Max(RangeBase, Cone), 600.0);
+			if (Kb > 1e-3)
+			{
+				const double Hb = FMath::Max(Kb - FMath::Abs(RangeBase - Cone), 0.0) / Kb;
+				Base += Hb * Hb * Kb * 0.25;
+			}
+		}
+		double Uncapped = Base;
 		// Near the sea a mountain is only as high as a steady climb from the shore allows (about 37 degrees on
 		// average): a range running out to the coast used to fade over a few hundred metres and drop as a wall.
 		// Distance from the shore is land value over its gradient, measured over a broad span so it grows steadily.
 		{
-			constexpr double Hs = 400.0;
-			const double Gsx = (double(RawLandness(Xm + Hs, Ym)) - double(RawLandness(Xm - Hs, Ym))) / (2.0 * Hs);
-			const double Gsy = (double(RawLandness(Xm, Ym + Hs)) - double(RawLandness(Xm, Ym - Hs))) / (2.0 * Hs);
-			const double ShoreM = FMath::Max(S, 0.0) * LandScale / FMath::Max(FMath::Sqrt(Gsx * Gsx + Gsy * Gsy), 1e-7);
+			double G = LGrad;
+			if (G < 0.0)
+			{
+				constexpr double Hs = 400.0;
+				const double Gsx = (double(RawLandness(Xm + Hs, Ym)) - double(RawLandness(Xm - Hs, Ym))) / (2.0 * Hs);
+				const double Gsy = (double(RawLandness(Xm, Ym + Hs)) - double(RawLandness(Xm, Ym - Hs))) / (2.0 * Hs);
+				G = FMath::Sqrt(Gsx * Gsx + Gsy * Gsy);
+			}
+			const double ShoreM = FMath::Max(S, 0.0) * LandScale / FMath::Max(G, 1e-7);
+			Uncapped = Base;
 			const double Cap = 80.0 + 0.75 * ShoreM;
 			const double Knee = 0.6 * Cap;
 			if (Base > Knee)
@@ -1146,61 +1202,17 @@ void FProcWorldGenerator::EvalLand(double Xm, double Ym, double S, FLandEval& E)
 				Base = Knee + (Cap - Knee) * (1.0 - FMath::Exp(-(Base - Knee) / (Cap - Knee)));
 			}
 		}
-		double Cut = 0.0;
-		E.DbgRangeCut = E.DbgPeakCut = 0.0;
-		if (PeakShare < 1.0)
+		// Only the broad mass is worked out here: the valleys, ridges and summits are worn out of it on the land tiles
+		// (FProcLandTiles::GrowMountains), which push the ground up by this much while the streams cut it down.
 		{
-			E.DbgRangeCut = E.RangeSure * Gullies(E.RangeAway, RangeSlope, 2400.0, E.RangeSide, 1e9);
-			Cut += (1.0 - PeakShare) * E.DbgRangeCut;
-		}
-		if (PeakShare > 0.0)
-		{
-			// A lone peak's ribs fit its size: a few big ones round the summit rather than one huge groove. They never cut
-			// much more than half the peak's own height away (soft limit): where the peak gives way to foothills, deep
-			// peak gullies next to shallow foothill ones made a wall.
-			const double PeakCutRaw = Gullies(E.PeakAway, PeakSlope, FMath::Clamp(E.PeakRadius * 0.45, 600.0, 1800.0), 1.0, E.PeakDistM);
-			const double Lp = FMath::Max(0.6 * (Cone - 0.75 * RangeBase), 1.0);
-			E.DbgPeakCut = -Lp * (1.0 - FMath::Exp(PeakCutRaw / Lp));
-			Cut += PeakShare * E.DbgPeakCut;
+			const double Ur = SmoothStep(0.02, 0.4, E.Range) * (0.3 + 1.1 * E.Range * E.Range) * CrestH * (0.45 + 1.1 * Peaks);
+			const double Up = SmoothStep(0.02, 0.45, E.PeakCrest) * (0.35 + 1.2 * E.PeakCrest * E.PeakCrest) * PeakH;
+			E.Uplift = FMath::Max(Ur, Up) / 2400.0 * Saturate(Base / FMath::Max(Uncapped, 1.0));
 		}
 		E.DbgBase = Base;
 		E.DbgPeakShare = PeakShare;
 		E.DbgRangeSlope = RangeSlope;
-		// Crags and rock ribs on the steep upper slopes.
-		const double M = E.Mountain;
-		// Never cut away more than ~70% of the mountain there, with a soft limit (a hard one leaves a crease).
-		const double Limit = FMath::Max(Base * 0.7, 1.0);
-		Cut = -Limit * (1.0 - FMath::Exp(Cut / Limit));
-		// Aretes, crags and notches: ridged noise over the high ground, so the skyline is jagged and the faces break up
-		// into buttresses and couloirs instead of smooth domes. Each finer octave mostly sits on the crests of the one
-		// before (as real ridges branch), and all of it fades out down the flanks and near the coast.
-		double Crags = 0.0;
-		const double CragMask = M * FMath::Sqrt(M) * SmoothStep(120.0, 900.0, Base);
-		if (CragMask > 0.0)
-		{
-			const double Wx = Xm + 340.0 * Noise.Fbm2(Xm / 1700.0 + 4.4, Ym / 1700.0 - 2.2, 2);
-			const double Wy = Ym + 340.0 * Noise.Fbm2(Xm / 1700.0 - 7.1, Ym / 1700.0 + 5.3, 2);
-			// Where no gullies are cut (the broad top of a massif, where the range's direction can't be told, and right
-			// round a lone summit, where its grooves all meet) the slopes came out as a smooth tent, a cone from afar:
-			// the crags are bigger there, so the top is a jumble of ridges, buttresses and couloirs.
-			const double ApexShare = E.PeakRadius > 0.0 ? 1.0 - SmoothStep(0.05, 0.4, E.PeakDistM / E.PeakRadius) : 0.0;
-			const double NoGullies = Saturate((1.0 - PeakShare) * (1.0 - E.RangeSure) + PeakShare * ApexShare);
-			double Amp = 400.0 * (1.0 + 0.45 * NoGullies), Lambda = 1700.0, Weight = 1.0;
-			for (int32 k = 0; k < 5 && ShowsAt(Lambda); ++k)
-			{
-				const double N = Noise.Noise2(Wx / Lambda + k * 5.37 + 11.1, Wy / Lambda - k * 3.91 - 6.3);
-				double Ridge = FMath::Max(1.0 - FMath::Abs(N) * 1.45, 0.0);
-				Ridge *= Ridge;
-				const double Rw = Ridge * Weight;
-				Weight = FMath::Clamp(Rw * 1.7 + 0.2, 0.0, 1.0);
-				Crags += (Rw - 0.42) * Amp;
-				Amp *= 0.5;
-				Lambda *= 0.5;
-			}
-			Crags *= CragMask;
-		}
-		E.DbgCrags = Crags;
-		Mountain = Base + Cut + Crags + (ShowsAt(60.0) ? M * M * 16.0 * (Noise.Ridged2(Xm / 180.0 + 1.3, Ym / 180.0 - 4.4, 3) - 0.3) : 0.0);
+		Mountain = Base;
 	}
 
 	const double InlandH = Plain + Hills + Dunes + Mountain;
@@ -1293,14 +1305,28 @@ float FProcWorldGenerator::QuicksandAtM(double Xm, double Ym, const FLandEval& E
 	return float(1.0 - SmoothStep(0.72 * Rr, Rr, FMath::Sqrt(D2)));
 }
 
-double FProcWorldGenerator::LandHeightM(double Xm, double Ym, const FLandEval& E) const
+double FProcWorldGenerator::LandPointM(double Xm, double Ym, double D, FLandEval& E, FProcWaterAt* OutWater) const
+{
+	TSharedPtr<FProcLandTile, ESPMode::ThreadSafe> Tile = LandTiles.IsValid() && !GBroadOnly ? LandTiles->Find(Xm, Ym) : nullptr;
+	EvalLand(Xm, Ym, D / LandScale, E, Tile.Get());
+	return LandHeightM(Xm, Ym, E, Tile.Get(), OutWater);
+}
+
+double FProcWorldGenerator::LandHeightM(double Xm, double Ym, const FLandEval& E, const FProcLandTile* Tile, FProcWaterAt* OutWater) const
 {
 	using namespace ProcWorldGen;
 	const double S = E.S;
 	double H = E.MacroM;
-	if (ErosionRes > 0)
+	// The valleys the rivers wore and the fans and flats they laid down (worked out on the tile).
+	if (Tile)
 	{
-		H += ErosionAtM(Xm, Ym) * SmoothStep(0.03, 0.15, S);
+		// (All of it but for the beach itself: the rivers' levels count on it.)
+		H += LandTiles->ErosionM(*Tile, Xm, Ym) * SmoothStep(0.0, 0.03, S);
+		// The gullies, ribs and crags of the mountains' slopes.
+		if (E.Mountain > 0.0)
+		{
+			H += LandTiles->CragsM(*Tile, Xm, Ym);
+		}
 	}
 
 	// Rough ground and small bumps away from the beach; sand is smoother.
@@ -1334,25 +1360,75 @@ double FProcWorldGenerator::LandHeightM(double Xm, double Ym, const FLandEval& E
 	}
 	// Quicksand pits sit a little lower than the sand around them.
 	H -= 0.35 * E.Quicksand;
-	return FMath::Max(H, 0.05);
+	H = FMath::Max(H, 0.05);
+	// Lakes and rivers: their beds, banks and shores.
+	if (Tile)
+	{
+		FProcWaterAt Water;
+		LandTiles->ApplyWater(*Tile, Xm, Ym, H, Water);
+		if (OutWater)
+		{
+			*OutWater = Water;
+		}
+	}
+	return H;
+}
+
+bool FProcWorldGenerator::GetWaterSurface(double Xcm, double Ycm, double& OutZcm) const
+{
+	const double Xm = Xcm * 0.01, Ym = Ycm * 0.01;
+	const double D = double(RawLandness(Xm, Ym)) - Threshold;
+	if (D < 0.0 || !LandTiles.IsValid())
+	{
+		return false;
+	}
+	FLandEval E;
+	FProcWaterAt Water;
+	LandPointM(Xm, Ym, D, E, &Water);
+	if (Water.Water <= 0.f)
+	{
+		return false;
+	}
+	OutZcm = Water.WaterZ * 100.0;
+	return true;
 }
 
 // ------------------------------------------------------------------------------------------------
 // Sea
 // ------------------------------------------------------------------------------------------------
 
-double FProcWorldGenerator::SeaFloorM(double Xm, double Ym, double S) const
+double FProcWorldGenerator::CoastDistanceM(double Xm, double Ym, double L) const
 {
 	using namespace ProcWorldGen;
+	// How far below the sea line the land field is, over how fast it falls away from the coast here (measured over the
+	// next 120 m). Where the field hardly slopes (a sandbank, a broad bay) a usual coast's slope stands in for it, so a
+	// shoal near the surface stays a shoal instead of becoming a hole.
+	constexpr double Span = 120.0;
+	const double Gx = (double(RawLandness(Xm + Span, Ym)) - L) / Span;
+	const double Gy = (double(RawLandness(Xm, Ym + Span)) - L) / Span;
+	const double Usual = 1.0 / (8000.0 * FMath::Max(HalfSizeM / 50000.0, 0.05));
+	const double G = FMath::Max(FMath::Sqrt(Gx * Gx + Gy * Gy), 0.35 * Usual);
+	return FMath::Max(double(Threshold) - L, 0.0) / G;
+}
+
+double FProcWorldGenerator::SeaFloorM(double Xm, double Ym, double S, double L) const
+{
+	using namespace ProcWorldGen;
+	// Deeper the further from the coast: a beach's gentle slope through the surf, then on down like a sandy coast's
+	// (depth growing as the distance to the 2/3 power: about 1.3 m 25 m out, 3 m at 100 m, 6 m at 250 m, 15 m at 1 km,
+	// 44 m at 5 km), and out in the open ocean the deep floor.
+	const double CoastM = FMath::Min(CoastDistanceM(Xm, Ym, L), 30000.0);
+	const double Coastal = 0.15 * FMath::Pow(CoastM, 2.0 / 3.0);
 	const double Shelf = Settings.ShelfDepthM * SmoothStep(0.0, 0.12, S);
 	const double Abyss = Settings.AbyssDepthM * SmoothStep(0.1, 0.6, S);
+	const double Depth = FMath::Max(Coastal, Shelf + Abyss);
 	const double Near = SmoothStep(0.0, 0.02, S);
 
-	// Sand dunes on the shelf, broad undulation further out.
-	const double Dunes = (Noise.Ridged2(Xm / 45.0, Ym / 70.0, 2) - 0.3) * 1.4 * (1.0 - SmoothStep(0.15, 0.4, S)) * Near;
-	const double Undulation = Noise.Fbm2(Xm / 1400.0 + 3.3, Ym / 1400.0 - 8.8, 4) * 30.0 * SmoothStep(0.05, 0.35, S);
-	const double Bumps = DetailNoise.Fbm2(Xm / 25.0 + 1.7, Ym / 25.0 + 9.4, 3) * 0.3 * Near;
-	const double Base = -Shelf - Abyss + Dunes + Undulation + Bumps;
+	// Sand dunes on the shelf (not so near the shore that they would break the surface), broad undulation further out.
+	const double Dunes = (Noise.Ridged2(Xm / 45.0, Ym / 70.0, 2) - 0.3) * 1.4 * (1.0 - SmoothStep(0.15, 0.4, S)) * SmoothStep(1.0, 5.0, Depth);
+	const double Undulation = Noise.Fbm2(Xm / 1400.0 + 3.3, Ym / 1400.0 - 8.8, 4) * 30.0 * SmoothStep(0.05, 0.35, S) * FMath::Min(Depth / 75.0, 1.0);
+	const double Bumps = DetailNoise.Fbm2(Xm / 25.0 + 1.7, Ym / 25.0 + 9.4, 3) * 0.3 * Near * SmoothStep(0.2, 1.5, Depth);
+	const double Base = -Depth + Dunes + Undulation + Bumps;
 
 	// Underwater mountain ranges (seamounts) rising from the deep floor.
 	const double SeamountMask = SmoothStep(0.5, 0.75, Noise.Fbm2(Xm / 15000.0 + 50.0, Ym / 15000.0 - 30.0, 3) * 0.5 + 0.5);
@@ -1447,17 +1523,20 @@ double FProcWorldGenerator::HeightM(double Xm, double Ym) const
 	if (D >= 0.0)
 	{
 		FLandEval E;
-		EvalLand(Xm, Ym, D / LandScale, E);
-		return LandHeightM(Xm, Ym, E);
+		return LandPointM(Xm, Ym, D, E, nullptr);
 	}
-	const double Floor = SeaFloorM(Xm, Ym, -D / OceanScale);
+	const double Floor = SeaFloorM(Xm, Ym, -D / OceanScale, D + Threshold);
 	double H;
 	float Core;
 	double Out = DesertIslandHeightM(Xm, Ym, Floor, H, Core) ? H : Floor;
-	// The polar seas freeze over.
+	// The polar seas freeze over. (SeaIceM is -1 where there is no ice: that must not lift the sea floor to -1 m.)
 	if (Out < 1.0)
 	{
-		Out = FMath::Max(Out, SeaIceM(Xm, Ym));
+		const double Ice = SeaIceM(Xm, Ym);
+		if (Ice > 0.0)
+		{
+			Out = FMath::Max(Out, Ice);
+		}
 	}
 	return Out;
 }
@@ -1471,11 +1550,50 @@ FString FProcWorldGenerator::DebugHeightParts(double Xcm, double Ycm) const
 		return FString::Printf(TEXT("sea, height %.1f"), HeightM(Xm, Ym));
 	}
 	FLandEval E;
-	EvalLand(Xm, Ym, D / LandScale, E);
+	const double Hm = LandPointM(Xm, Ym, D, E, nullptr);
 	return FString::Printf(TEXT("h %.1f macro %.1f | rdist %.0f base %.1f rangecut %.1f peakcut %.1f share %.2f | range %.2f peak %.2f side %+.0f slope %.2f S %.3f"),
-		LandHeightM(Xm, Ym, E), E.MacroM, E.DbgRangeDistM, E.DbgBase, E.DbgRangeCut, E.DbgPeakCut, E.DbgPeakShare, E.Range, E.Peak, E.RangeSide, E.DbgRangeSlope, E.S) +
+		Hm, E.MacroM, E.DbgRangeDistM, E.DbgBase, E.DbgRangeCut, E.DbgPeakCut, E.DbgPeakShare, E.Range, E.Peak, E.RangeSide, E.DbgRangeSlope, E.S) +
 		FString::Printf(TEXT(" sure %.2f | oct %.0f/%.0f %.0f/%.0f %.0f/%.0f %.0f/%.0f %.0f/%.0f | crags %.0f"), E.RangeSure, E.DbgOctCut[0], E.DbgOctDeg[0], E.DbgOctCut[1], E.DbgOctDeg[1],
 			E.DbgOctCut[2], E.DbgOctDeg[2], E.DbgOctCut[3], E.DbgOctDeg[3], E.DbgOctCut[4], E.DbgOctDeg[4], E.DbgCrags);
+}
+
+void FProcWorldGenerator::ProfileParts(int32 Count) const
+{
+	// Land points round the start, at random (the same ones every run).
+	TArray<FVector2D> Pts;
+	FProcRandom R(1234u);
+	while (Pts.Num() < Count)
+	{
+		const double Xm = (R.Unit() - 0.5) * 2.0 * HalfSizeM, Ym = (R.Unit() - 0.5) * 2.0 * HalfSizeM;
+		if (RawLandness(Xm, Ym) > Threshold)
+		{
+			Pts.Add(FVector2D(Xm, Ym));
+		}
+	}
+	double Sink = 0.0;
+	auto Time = [&](const TCHAR* Name, TFunctionRef<double(const FVector2D&)> F)
+	{
+		const double T0 = FPlatformTime::Seconds();
+		for (const FVector2D& P : Pts)
+		{
+			Sink += F(P);
+		}
+		UE_LOG(LogProcWorld, Display, TEXT("Profile %-22s %8.2f us"), Name, (FPlatformTime::Seconds() - T0) * 1e6 / Pts.Num());
+	};
+	Time(TEXT("RawLandness"), [&](const FVector2D& P) { return double(RawLandness(P.X, P.Y)); });
+	Time(TEXT("ClimateRaw"), [&](const FVector2D& P) { double A, M, H, Rd; FVector2D Aw; double Sd, G; ClimateRaw(P.X, P.Y, A, M, H, Rd, &Aw, &Sd, &G); return Rd; });
+	Time(TEXT("EvalLand"), [&](const FVector2D& P) { FLandEval E; EvalLand(P.X, P.Y, 0.3, E); return E.MacroM; });
+	Time(TEXT("HeightM"), [&](const FVector2D& P) { return HeightM(P.X, P.Y); });
+	Time(TEXT("Sample"), [&](const FVector2D& P) { return Sample(P.X * 100.0, P.Y * 100.0).HeightCm; });
+	Time(TEXT("Sample+GroundCover"), [&](const FVector2D& P) { const FProcWorldSample S = Sample(P.X * 100.0, P.Y * 100.0); return double(GetGroundCover(S, FVector::UpVector).Snow); });
+	int32 Mtn = 0;
+	for (const FVector2D& P : Pts)
+	{
+		FLandEval E;
+		EvalLand(P.X, P.Y, (double(RawLandness(P.X, P.Y)) - Threshold) / LandScale, E);
+		Mtn += (E.Foothills > 0.0 || E.Mountain > 0.0) ? 1 : 0;
+	}
+	UE_LOG(LogProcWorld, Display, TEXT("Profile: %d of %d land points have mountain work (%.0f)"), Mtn, Pts.Num(), Sink * 0.0);
 }
 
 double FProcWorldGenerator::GetHeight(double Xcm, double Ycm) const
@@ -1491,10 +1609,14 @@ void FProcWorldGenerator::FillLandSample(double Xm, double Ym, double D, FProcWo
 {
 	using namespace ProcWorldGen;
 	FLandEval E;
-	EvalLand(Xm, Ym, D / LandScale, E);
-	const double H = LandHeightM(Xm, Ym, E);
+	FProcWaterAt Water;
+	const double H = LandPointM(Xm, Ym, D, E, &Water);
 	Out.HeightCm = H * 100.0;
 	Out.Landness = float(E.S);
+	Out.Water = Water.Water;
+	Out.WaterBed = Water.Bed;
+	Out.Lake = Water.Lake;
+	Out.WaterZcm = Water.WaterZ * 100.0;
 
 	// Biome weights: mountains first, then deserts, then hills; woods grow on the hills and the plains alike.
 	const double M = SmoothStep(0.22, 0.55, E.Mountain);
@@ -1532,7 +1654,7 @@ void FProcWorldGenerator::FillLandSample(double Xm, double Ym, double D, FProcWo
 	const double TreeLine = TreeLineAtM(Xm, Ym);
 	const double BelowTreeLine = 1.0 - SmoothStep(TreeLine - 150.0, TreeLine + 100.0, H);
 	Out.TreeCover = float(Saturate((W[int32(EProcBiome::Forest)] + 0.3 * W[int32(EProcBiome::Hills)] + 0.04 * W[int32(EProcBiome::Grassland)] +
-		0.6 * W[int32(EProcBiome::Mountain)] * F) * BelowTreeLine));
+		0.6 * W[int32(EProcBiome::Mountain)] * F) * BelowTreeLine * (1.0 - double(Water.Bed))));
 	Out.Sand = float(Saturate(W[int32(EProcBiome::Beach)] + W[int32(EProcBiome::Desert)]));
 	Out.Dryness = float(Saturate(0.35 + 1.4 * E.Arid - 0.8 * FMath::Max(E.Moist, 0.0)));
 	// The island in the middle is lush and green.
@@ -1569,9 +1691,19 @@ double FProcWorldGenerator::SnowLineAtM(double Xm, double Ym, double Hm, const F
 	constexpr double MaxDrift = 380.0, MaxScour = 90.0;
 	if (Hm > Line - MaxDrift - 100.0 && Hm < Line + MaxScour + 100.0)
 	{
-		auto Ring = [&](double R) { return (HeightM(Xm + R, Ym) + HeightM(Xm - R, Ym) + HeightM(Xm, Ym + R) + HeightM(Xm, Ym - R)) * 0.25 - Hm; };
-		// (Far away, where 60 m hollows fall between the vertices, only the bigger ring is worth its samples.)
-		const double Hollow = (ShowsAt(60.0) ? 0.6 * Ring(60.0) / 60.0 : 0.0) + Ring(220.0) / 220.0; // > 0 in a hollow, < 0 on a ridge
+		// (On the land's broad shape from the tiles: four full height samples per ring cost more than the rest of the point.)
+		auto Smooth = [&](double X, double Y)
+		{
+			if (LandTiles.IsValid())
+			{
+				TSharedPtr<FProcLandTile, ESPMode::ThreadSafe> T = LandTiles->Find(X, Y);
+				return LandTiles->SmoothHeightM(*T, X, Y);
+			}
+			return HeightM(X, Y);
+		};
+		const double Mid = Smooth(Xm, Ym);
+		auto Ring = [&](double R) { return (Smooth(Xm + R, Ym) + Smooth(Xm - R, Ym) + Smooth(Xm, Ym + R) + Smooth(Xm, Ym - R)) * 0.25 - Mid; };
+		const double Hollow = 0.6 * Ring(110.0) / 110.0 + Ring(220.0) / 220.0; // > 0 in a hollow, < 0 on a ridge
 		Line -= FMath::Clamp(Hollow * 1600.0, -MaxScour, MaxDrift);
 	}
 	return Line;
@@ -1597,13 +1729,13 @@ FProcWorldSample FProcWorldGenerator::Sample(double Xcm, double Ycm) const
 		return S;
 	}
 	const double SeaS = -D / OceanScale;
-	const double Floor = SeaFloorM(Xm, Ym, SeaS);
+	const double Floor = SeaFloorM(Xm, Ym, SeaS, D + Threshold);
 	double H = Floor;
 	float Core = 0.f;
 	const bool bIsland = DesertIslandHeightM(Xm, Ym, Floor, H, Core) && H > 0.0;
 	S.HeightCm = H * 100.0;
 	const double Ice = H < 1.0 ? SeaIceM(Xm, Ym) : -1.0;
-	if (Ice > H)
+	if (Ice > 0.0 && Ice > H)
 	{
 		// Pack ice: white, flat and a little above the waves.
 		S.HeightCm = Ice * 100.0;
@@ -1680,7 +1812,22 @@ FProcGroundCover FProcWorldGenerator::GetGroundCover(const FProcWorldSample& S, 
 	{
 		Snow = FMath::Max(Snow, Polar * (1.0 - SmoothStep(0.42 + Breakup, 0.58 + Breakup, Slope)));
 	}
-	const double Sand = FMath::Max(SandHere * (1.0 - Rock) * (1.0 - Snow), double(S.Quicksand));
+	double Sand = FMath::Max(SandHere * (1.0 - Rock) * (1.0 - Snow), double(S.Quicksand));
+	// Lake beds and shores: sand. River beds and banks: gravel and stones (the rock), a little sand.
+	if (S.WaterBed > 0.f)
+	{
+		const double Bed = double(S.WaterBed);
+		if (S.Lake > 0.5f || (S.Water <= 0.f && S.Lake > 0.f))
+		{
+			Sand = FMath::Max(Sand, Bed * (1.0 - Rock));
+		}
+		else
+		{
+			Rock = FMath::Max(Rock, 0.75 * Bed);
+			Sand = FMath::Max(Sand, 0.25 * Bed * (1.0 - Rock));
+		}
+		Snow *= 1.0 - double(S.Water);
+	}
 	G.Rock = float(Rock);
 	G.Snow = float(Snow);
 	G.Sand = float(Sand);
@@ -1707,290 +1854,9 @@ float FProcWorldGenerator::GetQuicksand(double Xcm, double Ycm) const
 		return 0.f;
 	}
 	FLandEval E;
-	EvalLand(Xm, Ym, D / LandScale, E);
+	TSharedPtr<FProcLandTile, ESPMode::ThreadSafe> Tile = LandTiles.IsValid() && !GBroadOnly ? LandTiles->Find(Xm, Ym) : nullptr;
+	EvalLand(Xm, Ym, D / LandScale, E, Tile.Get());
 	return float(E.Quicksand);
-}
-
-// ------------------------------------------------------------------------------------------------
-// River erosion
-// ------------------------------------------------------------------------------------------------
-
-double FProcWorldGenerator::ErosionAtM(double Xm, double Ym) const
-{
-	using namespace ProcWorldGen;
-	// (Worked out on the middle square only: past it the rivers' cutting fades out over a kilometre.)
-	const double Edge = FMath::Max(FMath::Abs(Xm), FMath::Abs(Ym)) - (HalfSizeM - 1500.0);
-	if (Edge >= 1000.0)
-	{
-		return 0.0;
-	}
-	const double EdgeFade = 1.0 - SmoothStep(0.0, 1000.0, Edge);
-	const double Gx = (Xm + HalfSizeM) / ErosionCellM - 0.5;
-	const double Gy = (Ym + HalfSizeM) / ErosionCellM - 0.5;
-	const int32 Ix = FMath::FloorToInt32(Gx);
-	const int32 Iy = FMath::FloorToInt32(Gy);
-	double Wx[4], Wy[4];
-	BSplineWeights(Gx - Ix, Wx);
-	BSplineWeights(Gy - Iy, Wy);
-	double Sum = 0.0;
-	for (int32 j = 0; j < 4; ++j)
-	{
-		const int32 Y = FMath::Clamp(Iy - 1 + j, 0, ErosionRes - 1);
-		const float* Row = Erosion.GetData() + Y * ErosionRes;
-		double RowSum = 0.0;
-		for (int32 i = 0; i < 4; ++i)
-		{
-			RowSum += Wx[i] * Row[FMath::Clamp(Ix - 1 + i, 0, ErosionRes - 1)];
-		}
-		Sum += Wy[j] * RowSum;
-	}
-	return Sum * EdgeFade;
-}
-
-void FProcWorldGenerator::BuildErosion()
-{
-	using namespace ProcWorldGen;
-	Erosion.Reset();
-	ErosionRes = 0;
-	if (Settings.ErosionStrength <= 0.f)
-	{
-		return;
-	}
-	// Streams carve valleys into the land: drainage areas from a D8 flow network over a coarse grid, then a
-	// few rounds of implicit stream-power erosion (Braun & Willett 2013) and a little hillslope creep. The
-	// big valleys and ridges come out of this; the noise adds the small stuff on top.
-	const int32 Res = FMath::Clamp(int32(2.0 * HalfSizeM / 65.0), 64, 2048);
-	const double Cell = 2.0 * HalfSizeM / Res;
-	const int32 N = Res * Res;
-	TArray<float> H0;
-	H0.SetNumZeroed(N);
-	TArray<float> K;
-	K.SetNumZeroed(N);
-	TArray<uint8> Land;
-	Land.SetNumZeroed(N);
-	ParallelFor(Res, [&](int32 Y)
-	{
-		for (int32 X = 0; X < Res; ++X)
-		{
-			const double Xm = -HalfSizeM + (X + 0.5) * Cell;
-			const double Ym = -HalfSizeM + (Y + 0.5) * Cell;
-			const double D = double(RawLandness(Xm, Ym)) - Threshold;
-			if (D < 0.0)
-			{
-				continue;
-			}
-			FLandEval E;
-			EvalLand(Xm, Ym, D / LandScale, E);
-			const int32 i = Y * Res + X;
-			H0[i] = float(E.MacroM);
-			Land[i] = 1;
-			// Deserts have no rivers; the beach and the coast stay as they are.
-			K[i] = float((1.0 - E.Desert) * SmoothStep(0.02, 0.12, E.S));
-		}
-	});
-
-	int32 NumLand = 0;
-	for (uint8 L : Land)
-	{
-		NumLand += L;
-	}
-	if (NumLand == 0)
-	{
-		return;
-	}
-
-	static const int32 DX[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
-	static const int32 DY[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
-	static const float DL[8] = { 1.f, 1.f, 1.f, 1.f, 1.41421356f, 1.41421356f, 1.41421356f, 1.41421356f };
-
-	TArray<float> H = H0;
-	TArray<float> Filled;
-	Filled.SetNumUninitialized(N);
-	TArray<int32> Rcv;
-	Rcv.SetNumUninitialized(N);
-	TArray<float> RcvDist;
-	RcvDist.SetNumUninitialized(N);
-	TArray<float> Area;
-	Area.SetNumUninitialized(N);
-	TArray<uint8> Done;
-	TArray<int32> Order;
-	Order.Reserve(NumLand + 4096);
-	struct FItem
-	{
-		float H;
-		int32 I;
-		bool operator<(const FItem& O) const { return H < O.H; }
-	};
-	TArray<FItem> Heap;
-	Heap.Reserve(NumLand);
-
-	const int32 Iterations = 6;
-	const float KBase = 0.0055f * Settings.ErosionStrength;
-	for (int32 Iter = 0; Iter < Iterations; ++Iter)
-	{
-		// 1. Priority flood from the sea: every land cell gets a path down to the coast (pits are filled).
-		Done.Init(0, N);
-		Order.Reset();
-		Heap.Reset();
-		for (int32 i = 0; i < N; ++i)
-		{
-			if (Land[i])
-			{
-				continue;
-			}
-			const int32 X = i % Res, Y = i / Res;
-			bool bCoast = false;
-			for (int32 k = 0; k < 8 && !bCoast; ++k)
-			{
-				const int32 Nx = X + DX[k], Ny = Y + DY[k];
-				bCoast = Nx >= 0 && Ny >= 0 && Nx < Res && Ny < Res && Land[Ny * Res + Nx];
-			}
-			if (bCoast)
-			{
-				Done[i] = 1;
-				Filled[i] = 0.f;
-				Rcv[i] = -1;
-				Heap.HeapPush({ 0.f, i });
-			}
-		}
-		while (Heap.Num() > 0)
-		{
-			FItem Top;
-			Heap.HeapPop(Top, EAllowShrinking::No);
-			const int32 C = Top.I;
-			Order.Add(C);
-			const int32 X = C % Res, Y = C / Res;
-			for (int32 k = 0; k < 8; ++k)
-			{
-				const int32 Nx = X + DX[k], Ny = Y + DY[k];
-				if (Nx < 0 || Ny < 0 || Nx >= Res || Ny >= Res)
-				{
-					continue;
-				}
-				const int32 Ni = Ny * Res + Nx;
-				if (Done[Ni] || !Land[Ni])
-				{
-					continue;
-				}
-				Done[Ni] = 1;
-				Filled[Ni] = FMath::Max(H[Ni], Filled[C] + 1e-3f);
-				Rcv[Ni] = C;
-				RcvDist[Ni] = DL[k];
-				Heap.HeapPush({ Filled[Ni], Ni });
-			}
-		}
-		// Steepest descent receivers on the filled surface (always popped earlier, so Order stays valid).
-		for (int32 C : Order)
-		{
-			if (!Land[C])
-			{
-				continue;
-			}
-			const int32 X = C % Res, Y = C / Res;
-			float BestSlope = 0.f;
-			for (int32 k = 0; k < 8; ++k)
-			{
-				const int32 Nx = X + DX[k], Ny = Y + DY[k];
-				if (Nx < 0 || Ny < 0 || Nx >= Res || Ny >= Res)
-				{
-					continue;
-				}
-				const int32 Ni = Ny * Res + Nx;
-				if (!Done[Ni])
-				{
-					continue;
-				}
-				const float Nh = Land[Ni] ? Filled[Ni] : 0.f;
-				const float Slope = (Filled[C] - Nh) / DL[k];
-				if (Slope > BestSlope)
-				{
-					BestSlope = Slope;
-					Rcv[C] = Ni;
-					RcvDist[C] = DL[k];
-				}
-			}
-		}
-		// 2. Drainage area, from the tops down.
-		for (int32 i = 0; i < N; ++i)
-		{
-			Area[i] = Land[i] ? 1.f : 0.f;
-		}
-		for (int32 k = Order.Num() - 1; k >= 0; --k)
-		{
-			const int32 C = Order[k];
-			if (Land[C] && Rcv[C] >= 0)
-			{
-				Area[Rcv[C]] += Area[C];
-			}
-		}
-		// 3. Implicit stream power erosion, outlets first.
-		for (int32 C : Order)
-		{
-			if (!Land[C] || Rcv[C] < 0)
-			{
-				continue;
-			}
-			const int32 R = Rcv[C];
-			const float Hr = Land[R] ? H[R] : 0.f;
-			const float F = KBase * K[C] * FMath::Pow(Area[C], 0.45f) / RcvDist[C];
-			H[C] = (H[C] + F * Hr) / (1.f + F);
-		}
-		// 4. Hillslope creep: soften the one-cell-wide trenches into valleys.
-		TArray<float> Prev = H;
-		ParallelFor(Res, [&](int32 Y)
-		{
-			for (int32 X = 0; X < Res; ++X)
-			{
-				const int32 i = Y * Res + X;
-				if (!Land[i] || K[i] <= 0.f)
-				{
-					continue;
-				}
-				float Sum = 0.f;
-				int32 Count = 0;
-				for (int32 k = 0; k < 4; ++k)
-				{
-					const int32 Nx = X + DX[k], Ny = Y + DY[k];
-					if (Nx < 0 || Ny < 0 || Nx >= Res || Ny >= Res)
-					{
-						continue;
-					}
-					const int32 Ni = Ny * Res + Nx;
-					Sum += Land[Ni] ? Prev[Ni] : 0.f;
-					++Count;
-				}
-				if (Count > 0)
-				{
-					H[i] = FMath::Lerp(Prev[i], Sum / Count, 0.18f * K[i]);
-				}
-			}
-		});
-	}
-
-	// Keep the change, but never take more than half of a place's height (the ridges and peaks stay).
-	Erosion.SetNumZeroed(N);
-	for (int32 i = 0; i < N; ++i)
-	{
-		if (Land[i])
-		{
-			Erosion[i] = FMath::Clamp(H[i] - H0[i], -0.5f * FMath::Max(H0[i], 0.f), 0.5f * FMath::Max(H0[i], 0.f));
-		}
-	}
-	ErosionRes = Res;
-	ErosionCellM = Cell;
-	double MinE = 0.0, SumE = 0.0;
-	int32 Deep = 0;
-	for (int32 i = 0; i < N; ++i)
-	{
-		if (Land[i])
-		{
-			MinE = FMath::Min(MinE, double(Erosion[i]));
-			SumE += Erosion[i];
-			Deep += Erosion[i] < -20.f ? 1 : 0;
-		}
-	}
-	UE_LOG(LogProcWorld, Display, TEXT("Erosion: %dx%d grid (%.0f m), %d land cells, deepest cut %.0f m, mean %.1f m, %.1f%% of land cut over 20 m"),
-		Res, Res, Cell, NumLand, MinE, SumE / NumLand, 100.0 * Deep / NumLand);
 }
 
 // ------------------------------------------------------------------------------------------------

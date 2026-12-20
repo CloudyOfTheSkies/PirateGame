@@ -30,6 +30,10 @@ struct INTROUNREALPROJECT_API FOceanSettings
 
 	// --- Game settings ---
 
+	/** The game's name: carved on the title, and on the window and the menus. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
+	FString GameName = TEXT("Ocean World");
+
 	/** Brightness: the display gamma (1.6 dark .. 3.0 bright; 2.2 as it was made). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Game")
 	float Brightness = 2.2f;
@@ -166,9 +170,17 @@ public:
 	UPROPERTY()
 	FOceanSettings Settings;
 
-	/** Load the saved worlds (or an empty list). */
+	/**
+	 * The saved worlds (or an empty list). Read from the disk once: every caller after that gets the same object, so a
+	 * change made through one is seen by all, and the menus never wait on the disk.
+	 */
 	static UOceanWorldSaveGame* Load();
+	/** Writes it now (and waits for any write still going on in the background first). */
 	void Save();
+	/** Writes it on a worker thread (autosaves, the menu opening): the game does not stop for the disk. */
+	void SaveInBackground();
+	/** Waits for a background write to finish. */
+	static void WaitForWrites();
 
 	const FOceanWorldRecord* Find(int32 Seed) const;
 	/** The record for Seed (made if new), moved to the top of the list and stamped as played now. */

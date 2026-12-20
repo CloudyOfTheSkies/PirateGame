@@ -18,6 +18,9 @@ class UTexture2D;
  * deeper it is, sand, meadows, woods, rock and snow, inked coasts and hill shading. On them: the player (an arrow), the
  * saved spots, the start (an anchor), the treasure already dug up (red X), the equator (red) and the edges of the band
  * of treasure islands round it (gold).
+ *
+ * Teleporting (admins only, the world's Admin Rights): on the big chart the mouse is free; a click marks a spot with an
+ * X, a click on the X (or Enter) goes there, a right click clears it. On the corner chart, hold Alt and click.
  */
 UCLASS()
 class INTROUNREALPROJECT_API UOceanWorldMap : public UUserWidget
@@ -36,6 +39,13 @@ public:
 	/** 0 (1.5 km across) .. NumZoomLevels() - 1 (a whole Earth-sized world). */
 	void SetZoomLevel(int32 Level);
 	static int32 NumZoomLevels();
+
+	/** A click on a chart (Local: where, in a chart of that Size): marks a spot, or teleports there. Handled or not. */
+	bool OnChartClicked(bool bBigChart, const FVector2f& Local, const FVector2f& Size, bool bRightButton);
+	/** The mouse over a chart (or gone from it). */
+	void OnChartHover(bool bBigChart, const FVector2f& Local, const FVector2f& Size, bool bOver);
+	/** The mouse free over the map (the big chart is up, or Alt is held over the corner one). */
+	bool WantsPointer() const { return bPointer; }
 
 	/** Paints the corner chart or the big one over Geometry (the chart widgets call this). */
 	int32 PaintChart(bool bBigChart, const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer, const FPaintArgs* Args = nullptr,
@@ -92,6 +102,23 @@ private:
 	bool ShowsWholeWorld() const;
 	bool IsMiniShown() const;
 	bool IsBigShown() const;
+	/** The world (X north, Y east, cm) under a point of a chart, and back. */
+	FVector2D ChartToWorld(bool bBigChart, const FVector2f& Local, const FVector2f& Size) const;
+	FVector2f WorldToChart(bool bBigChart, const FVector2D& At, const FVector2f& Size) const;
+	/** Moves the player there, if they are an admin here (else says why not). */
+	void TeleportTo(const FVector2D& At);
+	/** Frees the mouse while the big chart is up (or Alt is held over the corner one), and takes it back after. */
+	void UpdatePointer();
+	bool bPointer = false;
+	bool bAltHeld = false;
+	/** The spot marked on the big chart. */
+	bool bMarked = false;
+	FVector2D MarkAt = FVector2D::ZeroVector;
+	/** Where the mouse is over a chart (world cm), if it is. */
+	bool bHover = false;
+	bool bHoverBig = false;
+	FVector2D HoverAt = FVector2D::ZeroVector;
+	FVector2f HoverLocal = FVector2f::ZeroVector;
 
 	TWeakObjectPtr<AProceduralOceanWorld> OceanWorld;
 	bool bBig = false;

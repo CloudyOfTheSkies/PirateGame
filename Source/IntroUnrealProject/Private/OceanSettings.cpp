@@ -7,6 +7,7 @@
 #include "AudioDevice.h"
 #include "Camera/CameraComponent.h"
 #include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "EnhancedInputSubsystems.h"
 #include "GameFramework/Pawn.h"
@@ -16,6 +17,7 @@
 #include "InputAction.h"
 #include "InputMappingContext.h"
 #include "InputModifiers.h"
+#include "Widgets/SWindow.h"
 
 namespace
 {
@@ -65,6 +67,7 @@ void AProceduralOceanWorld::ApplySettings(const FOceanSettings& InSettings, bool
 	S.MouseSensitivity = FMath::Clamp(S.MouseSensitivity, 0.1f, 5.f);
 	S.FieldOfView = FMath::Clamp(S.FieldOfView, 50.f, 120.f);
 	S.CameraDistance = FMath::Clamp(S.CameraDistance, 0.3f, 2.5f);
+	S.GameName = S.GameName.TrimStartAndEnd().Left(32);
 
 	UWorld* W = GetWorld();
 	if (W && W->IsGameWorld())
@@ -106,12 +109,24 @@ void AProceduralOceanWorld::ApplySettings(const FOceanSettings& InSettings, bool
 			Device->SetTransientPrimaryVolume(S.MasterVolume);
 		}
 		ApplyPlayerViewSettings();
+		// The game's name on the window (playing in the editor, the window is the editor's).
+		if (!GIsEditor)
+		{
+			if (UGameViewportClient* VP = W->GetGameViewport())
+			{
+				if (const TSharedPtr<SWindow> Window = VP->GetWindow())
+				{
+					Window->SetTitle(FText::FromString(S.GameName.IsEmpty() ? FString(TEXT("Ocean World")) : S.GameName));
+				}
+			}
+		}
 	}
 	if (bSave)
 	{
+		// (In the background: a slider sends a change every frame it moves.)
 		UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load();
 		Save->Settings = S;
-		Save->Save();
+		Save->SaveInBackground();
 	}
 }
 
@@ -215,6 +230,19 @@ void AProceduralOceanWorld::SetPlayerName(const FString& NewName)
 	PlayerName = Name;
 	UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load();
 	Save->PlayerName = Name;
-	Save->Save();
+	Save->SaveInBackground();
 	// (This world's admins are kept with it the next time it is saved: the menu does that when it opens or closes.)
+}
+
+void AProceduralOceanWorld::SetAdminWorld(bool bOn)
+{
+	bAdminWorld = bOn;
+	// Whoever switches it on is an admin here (they made the world, or own the save it is in).
+	if (bOn && !Admins.ContainsByPredicate([this](const FString& A) { return A.Equals(PlayerName, ESearchCase::IgnoreCase); }))
+	{
+		Admins.Add(PlayerName);
+	}
+	SaveProgress(true);
+	ShowMessage(bOn ? FString(TEXT("Admin rights on: / commands, and teleporting from the chart (M).")) : FString(TEXT("Admin rights off for this voyage.")),
+		EOceanMessage::Info, 4.f);
 }

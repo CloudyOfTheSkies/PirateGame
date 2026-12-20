@@ -73,7 +73,36 @@ namespace OceanShips
 			S.GunPortsPerSide = 10; S.GunDecks = 2; S.Bunks = 50;
 			S.HullColor = FLinearColor(0.22f, 0.10f, 0.05f); S.StripeColor = FLinearColor(0.75f, 0.56f, 0.12f);
 		}
+		{
+			FOceanShipSpec& S = Add(EOceanShipType::Rowboat, TEXT("Rowing boat"),
+				TEXT("A little open boat pulled with two pairs of oars: a fisherman's, or a ship's jolly boat to row ashore in."));
+			S.TopSpeedKnots = 4.f; S.TurnDegPerSec = 30.f; S.ClosestToWindDeg = 90.f;
+			S.Cannons = 0; S.Crew = 4; S.CargoTons = 1; S.Hull = 10;
+			S.LengthM = 4.2f; S.BeamM = 1.5f; S.DraftM = 0.3f; S.FreeboardM = 0.55f;
+			S.HullColor = FLinearColor(0.34f, 0.22f, 0.12f); S.StripeColor = FLinearColor(0.80f, 0.78f, 0.70f);
+		}
+		{
+			FOceanShipSpec& S = Add(EOceanShipType::Longboat, TEXT("Longboat"),
+				TEXT("A big open boat with six oars a side and a lugsail on a mast she can strike: a ship's boat for landing parties, or a fishing boat."));
+			S.TopSpeedKnots = 6.f; S.TurnDegPerSec = 18.f; S.ClosestToWindDeg = 70.f;
+			S.Cannons = 0; S.Crew = 14; S.CargoTons = 4; S.Hull = 25;
+			S.LengthM = 8.f; S.BeamM = 2.2f; S.DraftM = 0.55f; S.FreeboardM = 0.75f;
+			S.HullColor = FLinearColor(0.28f, 0.17f, 0.09f); S.StripeColor = FLinearColor(0.55f, 0.13f, 0.09f);
+		}
 		return Out;
+	}
+
+	void DeckBoats(EOceanShipType Type, TArray<EOceanShipType>& Out)
+	{
+		Out.Reset();
+		switch (Type)
+		{
+		case EOceanShipType::Schooner: Out = { EOceanShipType::Rowboat }; break;
+		case EOceanShipType::Brigantine: Out = { EOceanShipType::Longboat }; break;
+		case EOceanShipType::Frigate: Out = { EOceanShipType::Longboat, EOceanShipType::Rowboat }; break;
+		case EOceanShipType::Galleon: Out = { EOceanShipType::Longboat, EOceanShipType::Longboat }; break;
+		default: break;
+		}
 	}
 
 	const TArray<FOceanShipSpec>& All()
@@ -246,9 +275,10 @@ AOceanShip::AOceanShip()
 	PaintMaterial = Material.Object;
 }
 
-void AOceanShip::SetShipType(EOceanShipType InType)
+void AOceanShip::SetShipType(EOceanShipType InType, bool bInFurled)
 {
 	Type = InType;
+	bFurled = bInFurled;
 	BuildModel();
 }
 
@@ -270,6 +300,175 @@ void AOceanShip::BuildModel()
 	const FOceanShipSpec& S = GetSpec();
 	enum { Hull, HullDark, Bottom, Wood, WoodAlt, DarkWood, Canvas, Trim, Black, Iron, Rope, Glass, Red, White, Wool, NumParts };
 	FPart P[NumParts];
+
+	// Into the mesh, a section (and a colour) each.
+	auto Emit = [&]()
+	{
+		const FLinearColor Colors[NumParts] = {
+			S.HullColor, S.HullColor * 0.78f, FLinearColor(0.22f, 0.06f, 0.04f), FLinearColor(0.42f, 0.27f, 0.13f), FLinearColor(0.36f, 0.23f, 0.11f),
+			FLinearColor(0.17f, 0.10f, 0.05f), FLinearColor(0.86f, 0.80f, 0.66f), S.StripeColor, FLinearColor(0.02f, 0.02f, 0.02f),
+			FLinearColor(0.05f, 0.05f, 0.055f), FLinearColor(0.20f, 0.15f, 0.09f), FLinearColor(0.95f, 0.78f, 0.35f), FLinearColor(0.35f, 0.05f, 0.03f),
+			FLinearColor(0.90f, 0.88f, 0.82f), FLinearColor(0.22f, 0.24f, 0.33f) };
+		Model->ClearAllMeshSections();
+		for (int32 k = 0; k < NumParts; ++k)
+		{
+			if (P[k].V.Num() == 0)
+			{
+				continue;
+			}
+			TArray<FVector2D> UV;
+			UV.SetNumZeroed(P[k].V.Num());
+			const bool bSolid = k != Canvas && k != Rope && k != Glass && k != White && k != Wool && k != Black;
+			Model->CreateMeshSection(k, P[k].V, P[k].T, P[k].N, UV, TArray<FColor>(), TArray<FProcMeshTangent>(), bSolid);
+			if (PaintMaterial)
+			{
+				UMaterialInstanceDynamic* M = UMaterialInstanceDynamic::Create(PaintMaterial, this);
+				M->SetVectorParameterValue(TEXT("Color"), Colors[k]);
+				Model->SetMaterial(k, M);
+			}
+		}
+	};
+
+	// --- An open boat (the rowing boats and longboats, and the boats a ship carries on deck), her waterline's middle at
+	// Origin, bow along +X: planked inside and out with a painted top strake, a gunwale, floorboards, thwarts to sit on,
+	// oars laid along them, and (a longboat) a mast with the lugsail furled on its yard and a rudder.
+	auto OpenBoat = [&P](const FVector& Origin, double Lb, double Bb, double Db, double Fb, bool bMast)
+	{
+		auto Xb = [Lb](double T) { return -Lb * 0.5 + T * Lb; };
+		auto Half = [Bb](double T)
+		{
+			if (T < 0.4)
+			{
+				return Bb * 0.5 * FMath::Lerp(0.62, 1.0, FMath::Sin(T / 0.4 * HALF_PI));
+			}
+			const double U = (T - 0.4) / 0.6;
+			return Bb * 0.5 * FMath::Sqrt(FMath::Max(1.0 - U * U, 0.0));
+		};
+		auto Keel = [Db](double T) { return -Db * (T > 0.8 ? FMath::Lerp(1.0, 0.1, (T - 0.8) / 0.2) : (T < 0.06 ? FMath::Lerp(0.75, 1.0, T / 0.06) : 1.0)); };
+		auto Top = [Fb](double T) { return Fb * (1.0 + 0.35 * FMath::Square(2.0 * T - 1.0)); };
+		auto At = [&](double T, double Sd, double Side)
+		{
+			return Origin + FVector(Xb(T), Side * Half(T) * FMath::Pow(FMath::Max(1.0 - Sd * Sd * Sd, 0.0), 0.45), FMath::Lerp(Top(T), Keel(T), Sd));
+		};
+		auto HalfZ = [&](double T, double Z)
+		{
+			const double Zt = Top(T), Zk = Keel(T);
+			if (Z <= Zk)
+			{
+				return 0.0;
+			}
+			const double Sd = FMath::Clamp((Zt - Z) / FMath::Max(Zt - Zk, 1.0), 0.0, 1.0);
+			return Half(T) * FMath::Pow(FMath::Max(1.0 - Sd * Sd * Sd, 0.0), 0.45);
+		};
+		constexpr int32 Ns = 18, Nd = 6;
+		auto Ring = [&](double T, TArray<FVector>& Out)
+		{
+			Out.Reset();
+			for (int32 j = 0; j <= Nd; ++j)
+			{
+				Out.Add(At(T, double(j) / Nd, -1.0));
+			}
+			for (int32 j = Nd - 1; j >= 0; --j)
+			{
+				Out.Add(At(T, double(j) / Nd, 1.0));
+			}
+		};
+		// The hull, planked in strakes outside (the top one painted) and plain wood inside.
+		{
+			TArray<FVector> R0, R1;
+			Ring(0.0, R0);
+			for (int32 i = 0; i < Ns; ++i)
+			{
+				const double T1 = double(i + 1) / Ns;
+				Ring(T1, R1);
+				const FVector Inside = Origin + FVector(Xb((i + 0.5) / Ns), 0.0, (Top(T1) + Keel(T1)) * 0.5);
+				for (int32 j = 0; j + 1 < R0.Num(); ++j)
+				{
+					const FVector Mid = (R0[j] + R0[j + 1] + R1[j] + R1[j + 1]) * 0.25;
+					const int32 Strake = FMath::Min(j, R0.Num() - 2 - j);
+					const int32 Which = Strake == 0 ? Trim : (Mid.Z < Origin.Z ? Bottom : (Strake % 2 ? HullDark : Hull));
+					P[Which].Quad(R0[j], R0[j + 1], R1[j + 1], R1[j], Inside);
+					P[WoodAlt].Quad(R0[j], R0[j + 1], R1[j + 1], R1[j], Mid * 2.0 - Inside);
+				}
+				Swap(R0, R1);
+			}
+			// The transom.
+			TArray<FVector> St;
+			Ring(0.0, St);
+			const FVector C = Origin + FVector(Xb(0.0), 0.0, (Top(0.0) + Keel(0.0)) * 0.5);
+			for (int32 j = 0; j < St.Num(); ++j)
+			{
+				const FVector& A = St[j];
+				const FVector& Bv = St[(j + 1) % St.Num()];
+				P[Hull].Tri(C, A, Bv, C + FVector(100.0, 0.0, 0.0));
+				P[WoodAlt].Tri(C, A, Bv, C - FVector(100.0, 0.0, 0.0));
+			}
+		}
+		// The gunwales, the keel and the stem.
+		for (double Side : { -1.0, 1.0 })
+		{
+			for (int32 i = 0; i < Ns; ++i)
+			{
+				P[DarkWood].Spar(At(double(i) / Ns, 0.0, Side) + FVector(0.0, 0.0, 2.0), At(double(i + 1) / Ns, 0.0, Side) + FVector(0.0, 0.0, 2.0), 3.5, 3.5, 4);
+			}
+		}
+		P[DarkWood].Box(Origin + FVector(Xb(0.43), 0.0, -Db - 3.0), FVector(Lb * 0.37, 4.0, 4.0));
+		P[DarkWood].Spar(Origin + FVector(Xb(0.8), 0.0, Keel(0.8) - 2.0), Origin + FVector(Xb(1.0) + 4.0, 0.0, Keel(1.0)), 5.0, 5.0, 6);
+		P[DarkWood].Spar(Origin + FVector(Xb(1.0) + 4.0, 0.0, Keel(1.0)), Origin + FVector(Xb(1.0) + 8.0, 0.0, Top(1.0) + 12.0), 5.0, 4.0, 6);
+		// Floorboards, the thwarts and the stern seat.
+		const double Zf = -Db * 0.45, Zt = Fb * 0.45;
+		const double Wf = FMath::Min(HalfZ(0.15, Zf), HalfZ(0.78, Zf)) * 0.9;
+		if (Wf > 8.0)
+		{
+			P[WoodAlt].Box(Origin + FVector(Xb(0.46), 0.0, Zf), FVector(Lb * 0.33, Wf, 1.5));
+		}
+		const int32 NT = bMast ? 5 : 3;
+		for (int32 k = 0; k < NT; ++k)
+		{
+			const double T = FMath::Lerp(0.22, 0.74, double(k) / (NT - 1));
+			const double Hw = HalfZ(T, Zt) - 1.0;
+			if (Hw > 10.0)
+			{
+				P[Wood].Box(Origin + FVector(Xb(T), 0.0, Zt), FVector(11.0, Hw, 2.0));
+			}
+		}
+		const double Hs = HalfZ(0.07, Zt) - 2.0;
+		if (Hs > 10.0)
+		{
+			P[Wood].Box(Origin + FVector(Xb(0.07), 0.0, Zt), FVector(Lb * 0.05, Hs, 2.0));
+		}
+		// Oars laid fore and aft on the thwarts.
+		const int32 NO = bMast ? 6 : 2;
+		const double OarL = Lb * 0.72;
+		for (int32 k = 0; k < NO; ++k)
+		{
+			const double Side = (k % 2) ? 1.0 : -1.0;
+			const double Y = Side * (Bb * 0.1 + (k / 2) * 9.0);
+			const double Zo = Zt + 4.5 + (k / 2) * 5.0;
+			const FVector A = Origin + FVector(Xb(0.12), Y, Zo), Bo = A + FVector(OarL, 0.0, 0.0);
+			P[Wood].Spar(A, Bo, 2.6, 2.2, 5);
+			P[Wood].Box(Bo - FVector(OarL * 0.09, 0.0, 0.0), FVector(OarL * 0.09, 7.0, 1.0));
+		}
+		if (bMast)
+		{
+			// The mast, and the yard hoisted to its head with the sail furled along it; the rudder.
+			const double Hm = Lb * 0.75;
+			const FVector Foot = Origin + FVector(Xb(0.7), 0.0, Zf);
+			P[Wood].Spar(Foot, Foot + FVector(0.0, 0.0, Hm), 6.0, 4.0, 6);
+			const FVector Y0 = Foot + FVector(Lb * 0.12, 0.0, Hm * 0.78), Y1 = Foot + FVector(-Lb * 0.38, 0.0, Hm * 0.98);
+			P[Wood].Spar(Y0, Y1, 3.5, 3.0, 5);
+			P[Canvas].Spar(Y0 + FVector(-Lb * 0.03, 0.0, -9.0), Y1 + FVector(Lb * 0.03, 0.0, -9.0), 10.0, 7.0, 6, true);
+			P[DarkWood].Box(Origin + FVector(Xb(0.0) - 6.0, 0.0, (Keel(0.0) + Top(0.0)) * 0.5 - 8.0), FVector(3.0, 2.5, (Top(0.0) - Keel(0.0)) * 0.5 + 4.0));
+		}
+	};
+
+	if (OceanShips::IsOpenBoat(Type))
+	{
+		BunksBuilt = 0;
+		OpenBoat(FVector::ZeroVector, S.LengthM * 100.0, S.BeamM * 100.0, S.DraftM * 100.0, S.FreeboardM * 100.0, Type == EOceanShipType::Longboat);
+		Emit();
+		return;
+	}
 
 	const double L = S.LengthM * 100.0, B = S.BeamM * 100.0, D = S.DraftM * 100.0, F = S.FreeboardM * 100.0;
 	auto X = [L](double T) { return -L * 0.5 + T * L; };
@@ -673,6 +872,25 @@ void AOceanShip::BuildModel()
 
 	// --- Deck fittings: hatches between the masts, a capstan, and the wheel (a tiller on the small ships).
 	const int32 NumMasts = FMath::Min3(S.MastAt.Num(), S.MastHeightM.Num(), S.MastRig.Num());
+	// The boats she carries: one midway between each pair of masts (on chocks over the hatch), where there is room clear
+	// of the castles.
+	TArray<TPair<double, EOceanShipType>> OnDeck;
+	{
+		TArray<EOceanShipType> Carried;
+		OceanShips::DeckBoats(Type, Carried);
+		for (int32 b = 0; b < Carried.Num() && b + 1 < NumMasts; ++b)
+		{
+			const FOceanShipSpec& Bs = OceanShips::Spec(Carried[b]);
+			const double Tm = (S.MastAt[b] + S.MastAt[b + 1]) * 0.5;
+			const double Half = Bs.LengthM * 50.0 / L;
+			if (Half + 120.0 / L > FMath::Abs(S.MastAt[b] - S.MastAt[b + 1]) * 0.5 || (S.SternCastle > 0.f && Tm - Half < S.SternCastle + 0.03)
+				|| (S.Forecastle > 0.f && Tm + Half > 1.0 - S.Forecastle - 0.04))
+			{
+				continue;
+			}
+			OnDeck.Emplace(Tm, Carried[b]);
+		}
+	}
 	{
 		TArray<double> Hatches;
 		for (int32 m = 0; m + 1 < NumMasts; ++m)
@@ -710,6 +928,10 @@ void AOceanShip::BuildModel()
 				for (double H : Hatches)
 				{
 					Gap = FMath::Min(Gap, FMath::Abs(T - H) - 0.02);
+				}
+				for (const TPair<double, EOceanShipType>& Bt : OnDeck)
+				{
+					Gap = FMath::Min(Gap, FMath::Abs(T - Bt.Key) - (OceanShips::Spec(Bt.Value).LengthM * 50.0 + 150.0) / L);
 				}
 				if (S.SternCastle > 0.f)
 				{
@@ -757,6 +979,20 @@ void AOceanShip::BuildModel()
 		}
 	}
 
+	// --- Her boats, on their chocks.
+	for (const TPair<double, EOceanShipType>& Bt : OnDeck)
+	{
+		const FOceanShipSpec& Bs = OceanShips::Spec(Bt.Value);
+		const double Zd = DeckZ(Bt.Key);
+		constexpr double Chock = 45.0;
+		for (double Dx : { -0.28, 0.28 })
+		{
+			P[DarkWood].Box(FVector(X(Bt.Key) + Dx * Bs.LengthM * 100.0, 0.0, Zd + Chock * 0.5), FVector(12.0, Bs.BeamM * 30.0, Chock * 0.5));
+		}
+		OpenBoat(FVector(X(Bt.Key), 0.0, Zd + Chock + Bs.DraftM * 100.0), Bs.LengthM * 100.0, Bs.BeamM * 100.0, Bs.DraftM * 100.0, Bs.FreeboardM * 100.0,
+			Bt.Value == EOceanShipType::Longboat);
+	}
+
 	// --- The bowsprit and jib-boom, with the bobstay down to the stem.
 	const FVector BowBase(X(0.93), 0.0, DeckZ(0.93));
 	const FVector BowTip(X(1.0) + 0.17 * L, 0.0, Top(1.0) + 0.065 * L);
@@ -768,6 +1004,29 @@ void AOceanShip::BuildModel()
 
 	// --- The masts, their tops, shrouds and ratlines, stays and sails (with a little wind on the starboard quarter:
 	// the sails belly out to port and forward).
+	// A sail set between its four corners, or rolled up along the spar (or down on the bowsprit) from FurlA to FurlB.
+	auto Sail = [&](const FVector& P00, const FVector& P10, const FVector& P11, const FVector& P01, const FVector& Belly, const FVector& FurlA, const FVector& FurlB)
+	{
+		if (!bFurled)
+		{
+			P[Canvas].Sail(P00, P10, P11, P01, Belly);
+			return;
+		}
+		const double Rf = FMath::Clamp(SparR * 0.9, 12.0, 26.0);
+		const FVector Mid = (FurlA + FurlB) * 0.5;
+		P[Canvas].Spar(FMath::Lerp(FurlA, FurlB, 0.04), Mid, Rf * 0.6, Rf, 8, true);
+		P[Canvas].Spar(Mid, FMath::Lerp(FurlA, FurlB, 0.96), Rf, Rf * 0.6, 8, true);
+		// (Tied with gaskets.)
+		const int32 Ties = FMath::Max(3, FMath::RoundToInt32((FurlB - FurlA).Size() / 160.0));
+		const FVector Along = (FurlB - FurlA).GetSafeNormal() * 3.0;
+		for (int32 k = 0; k < Ties; ++k)
+		{
+			const double U = (k + 0.5) / Ties;
+			const FVector At = FMath::Lerp(FurlA, FurlB, U);
+			const double R = Rf * FMath::Lerp(1.0, 0.6, FMath::Abs(U * 2.0 - 1.0)) + 1.5;
+			P[Rope].Spar(At - Along, At + Along, R, R, 8);
+		}
+	};
 	int32 Tallest = 0;
 	for (int32 m = 1; m < NumMasts; ++m)
 	{
@@ -857,7 +1116,8 @@ void AOceanShip::BuildModel()
 				const double Wt = B * Widths[k] * 0.5, Wb = B * (k == 0 ? Widths[0] * 1.05 : Widths[k - 1] * 0.95) * 0.5;
 				const double Fx = Mx + 60.0;
 				P[Wood].Spar(FVector(Fx - 20.0, -Wt * 1.08, Zt + 20.0), FVector(Fx - 20.0, Wt * 1.08, Zt + 20.0), SparR * 0.6, SparR * 0.6);
-				P[Canvas].Sail(FVector(Fx, -Wb, Zb), FVector(Fx, Wb, Zb), FVector(Fx, Wt, Zt), FVector(Fx, -Wt, Zt), FVector(0.09 * (Wt + Wb), 0.0, 0.0));
+				Sail(FVector(Fx, -Wb, Zb), FVector(Fx, Wb, Zb), FVector(Fx, Wt, Zt), FVector(Fx, -Wt, Zt), FVector(0.09 * (Wt + Wb), 0.0, 0.0),
+					FVector(Fx - 10.0, -Wt, Zt + 20.0 + SparR), FVector(Fx - 10.0, Wt, Zt + 20.0 + SparR));
 			}
 			break;
 		}
@@ -870,9 +1130,12 @@ void AOceanShip::BuildModel()
 			const FVector Tack(Mx - 30.0, 0.0, Z0), Clew(Mx - Boom, 0.0, Z0 + 40.0), Throat(Mx - 30.0, 0.0, Z1), Peak(Mx - Boom * 0.82, 0.0, Z1 + H * 0.2);
 			P[Wood].Spar(Tack + FVector(0, 0, -20), Clew + FVector(0, 0, -20), SparR * 0.6, SparR * 0.6);
 			P[Wood].Spar(Throat + FVector(0, 0, 20), Peak + FVector(0, 0, 20), SparR * 0.5, SparR * 0.5);
-			P[Canvas].Sail(Tack, Clew, Peak, Throat, FVector(0.0, -0.07 * Boom, 0.0));
-			P[Canvas].Sail(Throat + FVector(0, 0, 40), Peak + FVector(0, 0, 40), FVector(Mx - 30.0, 0.0, Deck + H * 0.95), FVector(Mx - 30.0, 0.0, Deck + H * 0.95),
-				FVector(0.0, -0.04 * Boom, 0.0));
+			Sail(Tack, Clew, Peak, Throat, FVector(0.0, -0.07 * Boom, 0.0), Tack + FVector(0, 0, SparR), Clew + FVector(0, 0, SparR));
+			if (!bFurled) // (the topsail is sent down)
+			{
+				P[Canvas].Sail(Throat + FVector(0, 0, 40), Peak + FVector(0, 0, 40), FVector(Mx - 30.0, 0.0, Deck + H * 0.95), FVector(Mx - 30.0, 0.0, Deck + H * 0.95),
+					FVector(0.0, -0.04 * Boom, 0.0));
+			}
 			break;
 		}
 		case EOceanShipRig::Lateen:
@@ -881,7 +1144,7 @@ void AOceanShip::BuildModel()
 			const FVector Fore(Mx + 0.12 * L, 0.0, Deck + H * 0.3), Aft(Mx - 0.2 * L, 0.0, Deck + H * 0.98);
 			P[Wood].Spar(Fore, Aft, SparR * 0.5, SparR * 0.5);
 			const FVector Foot2(Mx - 0.16 * L, 0.0, Deck + 180.0);
-			P[Canvas].Sail(Fore, Foot2, Foot2, Aft, FVector(0.0, -0.06 * L, 0.0));
+			Sail(Fore, Foot2, Foot2, Aft, FVector(0.0, -0.06 * L, 0.0), Fore - FVector(0, 0, SparR), Aft - FVector(0, 0, SparR));
 			break;
 		}
 		}
@@ -891,16 +1154,21 @@ void AOceanShip::BuildModel()
 		// Headsails: a jib out to the jib-boom and a staysail inside it.
 		const double Mx = X(S.MastAt[0]), Deck = DeckZ(S.MastAt[0]), H = S.MastHeightM[0] * 100.0;
 		const FVector Foot(X(0.96), 0.0, Top(0.96) + 60.0);
-		P[Canvas].Sail(JibTip, Foot, Foot, FVector(Mx + 20.0, 0.0, Deck + H * 0.8), FVector(0.0, -0.05 * L, 0.0));
+		Sail(JibTip, Foot, Foot, FVector(Mx + 20.0, 0.0, Deck + H * 0.8), FVector(0.0, -0.05 * L, 0.0), JibTip + FVector(0, 0, SparR), FMath::Lerp(JibTip, BowTip, 0.9) + FVector(0, 0, SparR));
 		const FVector Foot2(X(0.88), 0.0, Top(0.88) + 50.0);
-		P[Canvas].Sail(BowTip, Foot2, Foot2, FVector(Mx + 20.0, 0.0, Deck + H * 0.55), FVector(0.0, -0.04 * L, 0.0));
+		Sail(BowTip, Foot2, Foot2, FVector(Mx + 20.0, 0.0, Deck + H * 0.55), FVector(0.0, -0.04 * L, 0.0), BowTip + FVector(0, 0, SparR), FMath::Lerp(BowTip, BowBase, 0.6) + FVector(0, 0, SparR));
 
 		// The black flag at the top of the tallest mast: a skull and crossbones on both faces.
 		const double Fx = X(S.MastAt[Tallest]), Fz = DeckZ(S.MastAt[Tallest]) + S.MastHeightM[Tallest] * 100.0 + 10.0;
 		const double Fw = FMath::Clamp(L * 0.055, 180.0, 300.0), Fh = Fw * 0.66;
-		P[Black].Quad2(FVector(Fx, 0.0, Fz - Fh), FVector(Fx - Fw, 0.0, Fz - Fh), FVector(Fx - Fw, 0.0, Fz), FVector(Fx, 0.0, Fz));
+		// (In harbour, a merchant's plain red one.)
+		P[bFurled ? Red : Black].Quad2(FVector(Fx, 0.0, Fz - Fh), FVector(Fx - Fw, 0.0, Fz - Fh), FVector(Fx - Fw, 0.0, Fz), FVector(Fx, 0.0, Fz));
 		for (double Face : { -1.0, 1.0 })
 		{
+			if (bFurled)
+			{
+				break;
+			}
 			const FVector Nrm(0.0, Face, 0.0);
 			const FVector C(Fx - Fw * 0.5, Face * 1.5, Fz - Fh * 0.45);
 			P[White].Disc(C + FVector(0.0, 0.0, Fh * 0.08), Nrm, Fh * 0.17, 12);
@@ -922,30 +1190,7 @@ void AOceanShip::BuildModel()
 		}
 	}
 
-	// Into the mesh, a section (and a colour) each.
-	const FLinearColor Colors[NumParts] = {
-		S.HullColor, S.HullColor * 0.78f, FLinearColor(0.22f, 0.06f, 0.04f), FLinearColor(0.42f, 0.27f, 0.13f), FLinearColor(0.36f, 0.23f, 0.11f),
-		FLinearColor(0.17f, 0.10f, 0.05f), FLinearColor(0.86f, 0.80f, 0.66f), S.StripeColor, FLinearColor(0.02f, 0.02f, 0.02f),
-		FLinearColor(0.05f, 0.05f, 0.055f), FLinearColor(0.20f, 0.15f, 0.09f), FLinearColor(0.95f, 0.78f, 0.35f), FLinearColor(0.35f, 0.05f, 0.03f),
-		FLinearColor(0.90f, 0.88f, 0.82f), FLinearColor(0.22f, 0.24f, 0.33f) };
-	Model->ClearAllMeshSections();
-	for (int32 k = 0; k < NumParts; ++k)
-	{
-		if (P[k].V.Num() == 0)
-		{
-			continue;
-		}
-		TArray<FVector2D> UV;
-		UV.SetNumZeroed(P[k].V.Num());
-		const bool bSolid = k != Canvas && k != Rope && k != Glass && k != White && k != Wool && k != Black;
-		Model->CreateMeshSection(k, P[k].V, P[k].T, P[k].N, UV, TArray<FColor>(), TArray<FProcMeshTangent>(), bSolid);
-		if (PaintMaterial)
-		{
-			UMaterialInstanceDynamic* M = UMaterialInstanceDynamic::Create(PaintMaterial, this);
-			M->SetVectorParameterValue(TEXT("Color"), Colors[k]);
-			Model->SetMaterial(k, M);
-		}
-	}
+	Emit();
 }
 
 void AOceanShip::GetBoardingSpots(TArray<FVector>& Out) const
@@ -954,6 +1199,15 @@ void AOceanShip::GetBoardingSpots(TArray<FVector>& Out) const
 	// over the deck: dropped there, a sailor lands on the planks.
 	const FOceanShipSpec& S = GetSpec();
 	const double L = S.LengthM * 100.0, B = S.BeamM * 100.0, F = S.FreeboardM * 100.0;
+	if (OceanShips::IsOpenBoat(Type))
+	{
+		// Just over her gunwales amidships: dropped there, a sailor lands among the thwarts.
+		for (const double T : { 0.42, 0.55, 0.3 })
+		{
+			Out.Add(GetActorTransform().TransformPosition(FVector(-L * 0.5 + T * L, 0.0, F + 110.0)));
+		}
+		return;
+	}
 	TArray<float> Masts = S.MastAt;
 	Masts.Sort();
 	TArray<double> Ts;

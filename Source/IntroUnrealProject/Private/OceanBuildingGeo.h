@@ -4,6 +4,7 @@
 // with UVs in metres along each face (what the building material's patterns are drawn on) and collision.
 
 #include "CoreMinimal.h"
+#include "Templates/UnrealTemplate.h"
 #include "Algo/Reverse.h"
 #include "OceanBuildingKit.h"
 #include "ProcPlantMeshes.h"
@@ -65,13 +66,31 @@ namespace Geo
 			return FVector2D(FVector::DotProduct(P, T1), FVector::DotProduct(P, T2)) * 0.01;
 		}
 
+		/** The way the grain runs in the beam being drawn (zero: across the face, as UVAt has it). */
+		FVector Grain = FVector::ZeroVector;
+		static bool IsTimber(const FColor& Col) { return Col.A / 16 == int32(ESurf::Timber); }
+		/** UVs for a face of that colour: on timber, U runs along the grain. */
+		FVector2D UVFor(const FVector& P, const FVector& N, const FColor& Col) const
+		{
+			if (IsTimber(Col) && !Grain.IsNearlyZero())
+			{
+				const FVector T1 = (Grain - N * FVector::DotProduct(Grain, N));
+				if (T1.SizeSquared() > 0.05)
+				{
+					const FVector T = T1.GetSafeNormal();
+					return FVector2D(FVector::DotProduct(P, T), FVector::DotProduct(P, FVector::CrossProduct(N, T))) * 0.01;
+				}
+			}
+			return UVAt(P, N);
+		}
+
 		/** A flat convex polygon facing N. */
 		void Poly(TArrayView<const FVector> P, const FVector& N, const FColor& Col)
 		{
 			const int32 Base = S.Positions.Num();
 			for (const FVector& V : P)
 			{
-				S.AddVertex(V, N, UVAt(V, N), Col);
+				S.AddVertex(V, N, UVFor(V, N, Col), Col);
 			}
 			for (int32 i = 1; i + 1 < P.Num(); ++i)
 			{
@@ -105,6 +124,7 @@ namespace Geo
 		{
 			auto C = [&](double X, double Y, double Z) { return Ctr + Q.RotateVector(FVector(X * H.X, Y * H.Y, Z * H.Z)); };
 			const FVector Ax = Q.GetAxisX(), Ay = Q.GetAxisY(), Az = Q.GetAxisZ();
+			const TGuardValue<FVector> Along(Grain, H.X >= H.Y && H.X >= H.Z ? Ax : (H.Y >= H.Z ? Ay : Az));
 			if (!(Skip & 1)) Quad(C(-1, -1, -1), C(-1, 1, -1), C(-1, 1, 1), C(-1, -1, 1), -Ax, Cols[0]);
 			if (!(Skip & 2)) Quad(C(1, -1, -1), C(1, 1, -1), C(1, 1, 1), C(1, -1, 1), Ax, Cols[1]);
 			if (!(Skip & 4)) Quad(C(-1, -1, -1), C(1, -1, -1), C(1, -1, 1), C(-1, -1, 1), -Ay, Cols[2]);
@@ -145,6 +165,9 @@ namespace Geo
 		{
 			const FVector Up = Q.GetAxisZ();
 			const double Slope = (R0 - R1) / FMath::Max(H, 1.0);
+			const TGuardValue<FVector> Along(Grain, Up);
+			// (On timber the grain runs up the pole: U along it.)
+			auto Uv = [bTimber = IsTimber(Col)](double Round, double High) { return bTimber ? FVector2D(High, Round) : FVector2D(Round, High); };
 			TArray<int32> Lo, Hi;
 			for (int32 i = 0; i <= Sides; ++i)
 			{
@@ -154,8 +177,8 @@ namespace Geo
 				const FVector P0 = Base + Out * R0, P1 = Base + Up * H + Out * R1;
 				if (bSmooth)
 				{
-					Lo.Add(S.AddVertex(P0, N, FVector2D(double(i) / Sides * 2.0 * PI * FMath::Max(R0, R1) * 0.01, 0.0), Col));
-					Hi.Add(S.AddVertex(P1, N, FVector2D(double(i) / Sides * 2.0 * PI * FMath::Max(R0, R1) * 0.01, H * 0.01), Col));
+					Lo.Add(S.AddVertex(P0, N, Uv(double(i) / Sides * 2.0 * PI * FMath::Max(R0, R1) * 0.01, 0.0), Col));
+					Hi.Add(S.AddVertex(P1, N, Uv(double(i) / Sides * 2.0 * PI * FMath::Max(R0, R1) * 0.01, H * 0.01), Col));
 				}
 				else
 				{

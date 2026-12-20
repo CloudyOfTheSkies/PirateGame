@@ -8,12 +8,17 @@
 
 #include "ProcWorldBuilders.h"
 #include "ProcFarTrees.h"
+#include "ProcRiverWater.h"
+#include "ProcTerrainTour.h"
+#include "OceanBuildingKit.h"
 #include "OceanSettlements.h"
 #include "OceanSettlementStream.h"
 #include "OceanTownsfolk.h"
 #include "OceanExplorerComponent.h"
 #include "QuicksandComponent.h"
 #include "PirateCreaseComponent.h"
+#include "PirateWetComponent.h"
+#include "OceanSandKickComponent.h"
 #include "PirateLook.h"
 #include "OceanWorldMenu.h"
 #include "OceanSkyCycle.h"
@@ -130,6 +135,8 @@ namespace OceanWorldActor
 		TEXT("Plants in hierarchical instanced components (1) or plain instanced components (0, cheaper to fill; Nanite culls them)."));
 	static TAutoConsoleVariable<int32> CVarNaniteTerrain(TEXT("ocean.NaniteTerrain"), 1,
 		TEXT("Build the terrain chunks as Nanite meshes where the engine can (1), or draw them as procedural meshes (0)."));
+	static TAutoConsoleVariable<float> CVarTerrainDetail(TEXT("ocean.TerrainDetail"), 1.2f,
+		TEXT("How far out each level of the terrain's detail reaches, times the world's DetailDistanceFactor (1 = as set; more = finer land further off, more to build and draw)."));
 	static TAutoConsoleVariable<float> CVarCellsPerView(TEXT("ocean.CellsPerView"), 0.f,
 		TEXT("Plant cells are at least view distance / this wide (0 = the size each plant type asks for)."));
 
@@ -321,6 +328,12 @@ namespace
 void AProceduralOceanWorld::BeginPlay()
 {
 	Super::BeginPlay();
+	// The main menu level: the sea, the sky and a ship under the menu (OceanMainMenu.cpp).
+	if (bMainMenu && GetWorld()->IsGameWorld())
+	{
+		BeginMainMenu();
+		return;
+	}
 	int32 SavedWeather = -1;
 
 	// Drop any generated components that came along from the editor world (they are rebuilt here).
@@ -499,33 +512,17 @@ void AProceduralOceanWorld::BeginPlay()
 			}
 			SkyCycle->SetWorldDay(FMath::FloorToDouble(SkyCycle->GetWorldDay()) + SkyCycle->GetHour() / 24.0);
 		}
-		// Our own copies of the sea's materials, so their painted sky colours can dim at night.
-		if (WaterMaterial)
-		{
-			FLinearColor Refl;
-			if (WaterMaterial->GetVectorParameterValue(FMaterialParameterInfo(TEXT("SkyReflection")), Refl))
-			{
-				WaterSkyReflection = Refl;
-			}
-			WaterMID = UMaterialInstanceDynamic::Create(WaterMaterial, this);
-			WaterSurface->SetMaterial(0, WaterMID);
-		}
-		if (WaterUndersideMaterial)
-		{
-			float Bright = 0.f;
-			if (WaterUndersideMaterial->GetScalarParameterValue(FMaterialParameterInfo(TEXT("Brightness")), Bright))
-			{
-				UndersideBrightness = Bright;
-			}
-			UndersideMID = UMaterialInstanceDynamic::Create(WaterUndersideMaterial, this);
-			WaterUnderside->SetMaterial(0, UndersideMID);
-		}
-		CreateSeaMeshes();
+		SetupSeaMaterials();
 	}
 	ResetWorld();
 	EnsureGenerator();
 	if (GetWorld()->IsGameWorld())
 	{
+		// Closing the window saves the voyage first.
+		if (UGameViewportClient* VP = GetWorld()->GetGameViewport())
+		{
+			CloseRequestedHandle = VP->OnCloseRequested().AddUObject(this, &AProceduralOceanWorld::OnViewportCloseRequested);
+		}
 		if (Weather && Generator.IsValid())
 		{
 			// The wind blows the way the dunes lie; a new world starts in fair weather, a continued one as it was left.
@@ -555,6 +552,41 @@ void AProceduralOceanWorld::BeginPlay()
 	}
 }
 
+void AProceduralOceanWorld::SetupSeaMaterials()
+{
+	{
+		// Our own copies of the sea's materials, so their painted sky colours can dim at night.
+		if (WaterMaterial)
+		{
+			FLinearColor Refl;
+			if (WaterMaterial->GetVectorParameterValue(FMaterialParameterInfo(TEXT("SkyReflection")), Refl))
+			{
+				WaterSkyReflection = Refl;
+			}
+			WaterMID = UMaterialInstanceDynamic::Create(WaterMaterial, this);
+			WaterSurface->SetMaterial(0, WaterMID);
+			// -OceanWorldFoamDebug: the sea shows where its foam comes from (white horses red, surf green, wash blue).
+			// (-OceanWorldFoamDebug=2: the still water's depth red (5 m and more full), how much of the waves it leaves green.)
+			float FoamDebug = 0.f;
+			if (FParse::Param(FCommandLine::Get(), TEXT("OceanWorldFoamDebug")) || FParse::Value(FCommandLine::Get(), TEXT("OceanWorldFoamDebug="), FoamDebug))
+			{
+				WaterMID->SetScalarParameterValue(TEXT("FoamDebug"), FMath::Max(FoamDebug, 1.f));
+			}
+		}
+		if (WaterUndersideMaterial)
+		{
+			float Bright = 0.f;
+			if (WaterUndersideMaterial->GetScalarParameterValue(FMaterialParameterInfo(TEXT("Brightness")), Bright))
+			{
+				UndersideBrightness = Bright;
+			}
+			UndersideMID = UMaterialInstanceDynamic::Create(WaterUndersideMaterial, this);
+			WaterUnderside->SetMaterial(0, UndersideMID);
+		}
+		CreateSeaMeshes();
+	}
+}
+
 void AProceduralOceanWorld::RestartWorld(int32 Seed)
 {
 	PlayWorld(Seed, false);
@@ -568,7 +600,7 @@ void AProceduralOceanWorld::PlayWorld(int32 Seed, bool bContinue)
 		return;
 	}
 	SaveProgress();
-	const FString Map = UWorld::RemovePIEPrefix(W->GetOutermost()->GetName());
+	const FString Map = bMainMenu ? FString(UOceanWorldMenu::GameLevel()) : UWorld::RemovePIEPrefix(W->GetOutermost()->GetName());
 	UE_LOG(LogOceanWorldActor, Display, TEXT("Opening %s with seed %d%s"), *Map, Seed, bContinue ? TEXT(" (carrying on)") : TEXT(""));
 	UGameplayStatics::OpenLevel(this, FName(*Map), true, FString::Printf(TEXT("Seed=%d%s"), Seed, bContinue ? TEXT("?Continue=1") : TEXT("")));
 }
@@ -581,7 +613,7 @@ void AProceduralOceanWorld::StartNewWorld(int32 Seed, float SizeKm, bool bAdmin,
 		return;
 	}
 	SaveProgress();
-	const FString Map = UWorld::RemovePIEPrefix(W->GetOutermost()->GetName());
+	const FString Map = bMainMenu ? FString(UOceanWorldMenu::GameLevel()) : UWorld::RemovePIEPrefix(W->GetOutermost()->GetName());
 	const FString Named = Name.TrimStartAndEnd().Left(40);
 	UE_LOG(LogOceanWorldActor, Display, TEXT("New world %d \"%s\": %s, admin %s, starting in %s, %s"), Seed, *Named,
 		SizeKm > 0.f ? *FString::Printf(TEXT("%.0f km across"), SizeKm) : TEXT("endless"), bAdmin ? TEXT("on") : TEXT("off"),
@@ -696,6 +728,7 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 		Out.Add(TEXT("/set weather fair, cloudy, overcast, fog, storm or thunderstorm"));
 		Out.Add(TEXT("/set time day, noon, evening, night, midnight, dawn or 14:30"));
 		Out.Add(TEXT("/set season early autumn  (any of the twelve)   /set day 3"));
+		Out.Add(TEXT("/moon, /tide  (the moon's phase, the tide and the waves)   /set moon full, new or 1 to the cycle's last day   /set tide high or low"));
 		Out.Add(TEXT("/set admin <name>  (lets that player use commands)"));
 		Out.Add(TEXT("/treasure  (where the nearest buried treasure is)   /treasure go  (takes you there)"));
 		Out.Add(TEXT("/town  (the nearest hamlet, village, town and city)   /town go  (takes you to the nearest)   /town go city  (or hamlet, village, town)"));
@@ -891,6 +924,20 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 		RunTownCommand(Words, Out);
 		return;
 	}
+	// --- /moon, /tide: the lunar cycle, the tide and what they do to the sea
+	if ((Words[0] == TEXT("moon") || Words[0] == TEXT("tide") || Words[0] == TEXT("tides")) && Words.Num() == 1 && SkyCycle)
+	{
+		const FOceanMoon& M = SkyCycle->GetMoon();
+		Out.Add(FString::Printf(TEXT("%s; %.0f%% of the moon lit."), *SkyCycle->GetMoonText(), M.Lit * 100.f));
+		Out.Add(FString::Printf(TEXT("The tide: %s. It turns every %.1f hours; %.1f m between high and low water today (%.1f m at full moon)."),
+			*OceanMoon::TideText(M), M.TideHours * 0.5, M.TideRangeM, OceanMoon::SpringRangeM(World.Seed)));
+		if (Weather)
+		{
+			Out.Add(FString::Printf(TEXT("Waves out at sea %.1f m, swell %.1f m%s."), Weather->GetWaveHeightM(), Weather->GetSwellHeightM(),
+				M.WaveBoost > 1.05f ? *FString::Printf(TEXT(" (%.0f%% bigger for the moon)"), (M.WaveBoost - 1.f) * 100.f) : TEXT("")));
+		}
+		return;
+	}
 	// --- /where, /treasure [go]
 	if (Words[0] == TEXT("where") && Generator.IsValid())
 	{
@@ -1003,6 +1050,34 @@ void AProceduralOceanWorld::RunCommand(const FString& InLine, TArray<FString>& O
 		return;
 	}
 
+	// --- /set moon <day | full | new>, /set tide <high | low>
+	if (What == TEXT("moon") && SkyCycle)
+	{
+		const FOceanMoon& M = SkyCycle->GetMoon();
+		const FString Arg = Words.Num() >= 3 ? Words[2] : FString();
+		const int32 Day = Arg == TEXT("full") ? M.CentreDay : (Arg == TEXT("new") ? 1 : (Arg.IsNumeric() ? FCString::Atoi(*Arg) : 0));
+		if (Day < 1 || Day > M.CycleDays)
+		{
+			Out.Add(FString::Printf(TEXT("!The moon's cycle here has days 1 to %d (full on day %d). Try /set moon full."), M.CycleDays, M.CentreDay));
+			return;
+		}
+		SkyCycle->SetWorldDay(OceanMoon::CycleDayStart(World.Seed, SkyCycle->GetWorldDay(), Day) + SkyCycle->GetHour() / 24.0);
+		Out.Add(FString::Printf(TEXT("It is now %s. %s."), *SkyCycle->GetMoonText(), *OceanMoon::TideText(SkyCycle->GetMoon())));
+		return;
+	}
+	if (What == TEXT("tide") && SkyCycle)
+	{
+		const bool bHigh = Words.Num() >= 3 && Words[2] == TEXT("high");
+		if (Words.Num() < 3 || (!bHigh && Words[2] != TEXT("low")))
+		{
+			Out.Add(TEXT("!High or low? /set tide high"));
+			return;
+		}
+		SkyCycle->SetWorldDay(OceanMoon::NextTide(World.Seed, SkyCycle->GetWorldDay(), bHigh));
+		Out.Add(FString::Printf(TEXT("It is now %s: %s."), *SkyCycle->GetClockText(), *OceanMoon::TideText(SkyCycle->GetMoon())));
+		return;
+	}
+
 	// --- /set season <name>, /set day <n>
 	if ((What == TEXT("season") || What == TEXT("day")) && SkyCycle)
 	{
@@ -1106,7 +1181,7 @@ void AProceduralOceanWorld::EnsureMap()
 	WorldMap = CreateWidget<UOceanWorldMap>(PC, UOceanWorldMap::StaticClass());
 	WorldMap->SetOceanWorld(this);
 	WorldMap->AddToViewport(35); // under the messages, the debug screen and the menu
-	WorldMap->SetVisibility(ESlateVisibility::HitTestInvisible);
+	WorldMap->SetVisibility(ESlateVisibility::SelfHitTestInvisible); // (the big chart takes clicks: teleporting)
 }
 
 void AProceduralOceanWorld::ToggleMap()
@@ -1191,6 +1266,10 @@ AOceanShip* AProceduralOceanWorld::FindShipToBoard(const FVector& Feet, bool bAn
 	{
 		Consider(Ship.Get());
 	}
+	for (const FMooredShip& M : MooredShips)
+	{
+		Consider(M.Ship.Get());
+	}
 	return Best;
 }
 
@@ -1229,10 +1308,11 @@ bool AProceduralOceanWorld::UpdateBoarding(APlayerController* PC)
 	}
 	const double HalfHeight = Char->GetCapsuleComponent() ? Char->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 90.0;
 	const FVector Feet = Char->GetActorLocation() - FVector(0.0, 0.0, HalfHeight);
-	// Only from the water (swimming, or wading at the sea's edge).
+	// From the water (swimming, or wading at the sea's edge), or from a pier beside a ship tied up to it.
 	const UCharacterMovementComponent* Move = Char->GetCharacterMovement();
 	const bool bInWater = (Move && Move->MovementMode == MOVE_Swimming) || Feet.Z < 120.0;
-	AOceanShip* Ship = bInWater ? FindShipToBoard(Feet, false) : nullptr;
+	const bool bOnFoot = Move && Move->MovementMode == MOVE_Walking;
+	AOceanShip* Ship = bInWater ? FindShipToBoard(Feet, false) : (bOnFoot ? FindMooredShipFromPier(Feet) : nullptr);
 	if (!Ship)
 	{
 		return false;
@@ -1448,10 +1528,10 @@ void AProceduralOceanWorld::SaveWaypoints()
 	Save->Save();
 }
 
-void AProceduralOceanWorld::SaveProgress()
+void AProceduralOceanWorld::SaveProgress(bool bInBackground)
 {
 	UWorld* W = GetWorld();
-	if (!W || !W->IsGameWorld() || bGallery || bPerfTest)
+	if (!W || !W->IsGameWorld() || bGallery || bPerfTest || bMainMenu)
 	{
 		return;
 	}
@@ -1506,7 +1586,14 @@ void AProceduralOceanWorld::SaveProgress()
 		R.TreasuresFound = TreasureHunt->GetFound();
 		R.Gold = TreasureHunt->GetGold();
 	}
-	Save->Save();
+	if (bInBackground)
+	{
+		Save->SaveInBackground();
+	}
+	else
+	{
+		Save->Save();
+	}
 }
 
 void AProceduralOceanWorld::HandleGameKeys()
@@ -1565,7 +1652,7 @@ void AProceduralOceanWorld::HandleGameKeys()
 	// the menu).
 	if (GameSettings.AutosaveMinutes > 0 && FPlatformTime::Seconds() - LastAutoSave > GameSettings.AutosaveMinutes * 60.0)
 	{
-		SaveProgress();
+		SaveProgress(true);
 	}
 	// A new pawn gets the view settings too.
 	if (PC->GetPawn() && PC->GetPawn() != ViewSettingsPawn.Get())
@@ -1671,6 +1758,15 @@ bool AProceduralOceanWorld::HandleEditorViewportKey(FKey Key, FModifierKeysState
 void AProceduralOceanWorld::EndPlay(const EEndPlayReason::Type Reason)
 {
 	SaveProgress();
+	UOceanWorldSaveGame::WaitForWrites(); // (nothing is left half written when the game closes)
+	if (CloseRequestedHandle.IsValid())
+	{
+		if (UGameViewportClient* VP = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+		{
+			VP->OnCloseRequested().Remove(CloseRequestedHandle);
+		}
+		CloseRequestedHandle.Reset();
+	}
 	if (GetWorld() && GetWorld()->IsGameWorld())
 	{
 		RemoveLookSettings();
@@ -1808,6 +1904,13 @@ void AProceduralOceanWorld::DestroyGeneratedComponents()
 	}
 	for (UActorComponent* C : FarTreeComponents) Kill(C);
 	FarTreeComponents.Empty();
+	if (RiverWater.IsValid())
+	{
+		RiverWater->Release();
+		RiverWater.Reset();
+	}
+	for (UActorComponent* C : RiverWaterComponents) Kill(C);
+	RiverWaterComponents.Empty();
 	if (Settlements.IsValid())
 	{
 		Settlements->Release();
@@ -1818,6 +1921,7 @@ void AProceduralOceanWorld::DestroyGeneratedComponents()
 	ClearTownsfolk();
 	for (UActorComponent* C : WreckComponents) Kill(C);
 	DestroySeaShips();
+	DestroyMooredShips();
 	LiveMeshes.Empty();
 	MeshPool.Empty();
 	CaveComponents.Empty();
@@ -1892,6 +1996,15 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	// (A steady frame time for the screenshot tour's log.)
 	TourFrameMs = FMath::Lerp(TourFrameMs, double(DeltaSeconds) * 1000.0, 0.03);
 	UWorld* W = GetWorld();
+	if (W && bMainMenu)
+	{
+		// The main menu level: only the sea, the sky and the ships (OceanMainMenu.cpp).
+		if (W->IsGameWorld())
+		{
+			TickMainMenu(DeltaSeconds);
+		}
+		return;
+	}
 	if (!W || (!W->IsGameWorld() && !bGenerateInEditor))
 	{
 		return;
@@ -1962,6 +2075,20 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	{
 		FarTrees->Update(View, RenderDistanceCm());
 	}
+	// The rivers' and lakes' water (ProcRiverWater.h).
+	if (RiverWater.IsValid() && !RiverWater->Uses(Generator.Get()))
+	{
+		RiverWater->Release();
+		RiverWater.Reset();
+	}
+	if (!RiverWater.IsValid() && Generator.IsValid())
+	{
+		RiverWater = MakeShared<FProcRiverWater>(*this, Generator, RiverWaterComponents, WaterMaterial.Get());
+	}
+	if (RiverWater.IsValid())
+	{
+		RiverWater->Update(View, RenderDistanceCm());
+	}
 	UpdateSettlements(View);
 	if (W->IsGameWorld())
 	{
@@ -2025,6 +2152,7 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 			KeepPlayerAboveGround();
 		}
 		UpdateTour();
+		UpdateMenuShots(); // (-OceanMenuShots only)
 		KeepCameraOutOfCrowns(DeltaSeconds);
 		HidePlayerFromInsideCamera();
 		HandleGameKeys();
@@ -2064,7 +2192,7 @@ void AProceduralOceanWorld::SetRenderDistance(float Meters, bool bSave)
 		if (UOceanWorldSaveGame* Save = UOceanWorldSaveGame::Load())
 		{
 			Save->RenderDistanceM = RenderDistanceM;
-			Save->Save();
+			Save->SaveInBackground(); // (the menu's slider sends one every frame it moves)
 		}
 	}
 }
@@ -2300,23 +2428,26 @@ void AProceduralOceanWorld::UpdatePerfTest(float DeltaSeconds)
 		// The test spot: the nearest stretch of deep forest to the spawn beach (the most plants anywhere).
 		float Yaw = 0.f;
 		const FVector Spawn = Generator->FindSpawnPoint(Yaw);
-		double Best = 1e30;
+		// (Nearest first: the same spot a scan of the whole square finds, without working out the rivers of land tens of
+		// km away first, which stalled the game for half a minute.)
+		TArray<FIntPoint> Near;
+		Near.Reserve(321 * 321);
 		for (int32 j = -160; j <= 160; ++j)
 		{
 			for (int32 i = -160; i <= 160; ++i)
 			{
-				const double X = Spawn.X + i * 25000.0, Y = Spawn.Y + j * 25000.0;
-				const double D = double(i) * i + double(j) * j;
-				if (D >= Best)
-				{
-					continue;
-				}
-				const FProcWorldSample S = Generator->Sample(X, Y);
-				if (S.Weight(EProcBiome::Forest) > 0.9f && S.HeightCm > 1000.0 && Generator->GetNormal(X, Y, 300.0).Z > 0.96)
-				{
-					Best = D;
-					PerfSpot = FVector(X, Y, S.HeightCm);
-				}
+				Near.Add(FIntPoint(i, j));
+			}
+		}
+		Near.StableSort([](const FIntPoint& A, const FIntPoint& B) { return A.X * A.X + A.Y * A.Y < B.X * B.X + B.Y * B.Y; });
+		for (const FIntPoint& P : Near)
+		{
+			const double X = Spawn.X + P.X * 25000.0, Y = Spawn.Y + P.Y * 25000.0;
+			const FProcWorldSample S = Generator->Sample(X, Y);
+			if (S.Weight(EProcBiome::Forest) > 0.9f && S.HeightCm > 1000.0 && Generator->GetNormal(X, Y, 300.0).Z > 0.96)
+			{
+				PerfSpot = FVector(X, Y, S.HeightCm);
+				break;
 			}
 		}
 		PerfYaw = Yaw + 30.f;
@@ -2825,6 +2956,13 @@ void AProceduralOceanWorld::BuildTourStops()
 			}
 		}
 	};
+	// The land (-OceanWorldTourOnly=R): a river's mouth, a stream, a lake, a valley, the hills (ProcTerrainTour.h).
+	for (const ProcTerrainTour::FStop& S : ProcTerrainTour::Stops(Gen, FVector(Spawn)))
+	{
+		Add(*S.Name, S.Location, S.Rotation);
+		TourStops.Last().Weather = int32(EOceanWeather::Fair);
+		TourStops.Last().Hour = 11.f;
+	}
 	// The mountain seen from the start (the grandest sight round it, which the player faces at first), then from the
 	// sea, on its slope and from the air (-OceanWorldTourOnly=M shoots only these, in fair weather at 11:00).
 	{
@@ -2975,6 +3113,87 @@ void AProceduralOceanWorld::BuildTourStops()
 			Add(TEXT("W13b_StormSeaUnder"), FVector(Out.X, Out.Y, -900.0), FRotator(35.f, Yaw, 0.f));
 			TourStops.Last().Weather = int32(EOceanWeather::Storm);
 			TourStops.Last().Hour = 11.f;
+		}
+	}
+	// The sea and the moon (-OceanWorldTourOnly=O): the beach at low and at high water round the full moon, the surf up
+	// close, the open sea on an ordinary day and on the middle day of the lunar cycle, the full moon and a half moon at night.
+	{
+		const int32 Seed = World.Seed;
+		const int32 Len = OceanMoon::CycleDays(Seed);
+		const int32 Centre = (Len + 1) / 2;
+		// A cycle a few weeks into the world (any would do): its middle day and an ordinary day early in it.
+		const double FullDay = OceanMoon::CycleDayStart(Seed, 40.0, Centre);
+		const double OrdinaryDay = OceanMoon::CycleDayStart(Seed, 40.0, 3);
+		// The first high (or low) water from From on that comes in the middle of the day.
+		auto TideInDaylight = [Seed](double From, bool bHigh)
+		{
+			double T = OceanMoon::NextTide(Seed, From, bHigh);
+			for (int32 i = 0; i < 60; ++i)
+			{
+				const double H = FMath::Frac(T) * 24.0;
+				if (H > 8.0 && H < 17.0)
+				{
+					break;
+				}
+				T = OceanMoon::NextTide(Seed, T + 0.01, bHigh);
+			}
+			return T;
+		};
+		auto AddSea = [this, &Add](const TCHAR* Name, const FVector& Loc, const FRotator& Rot, EOceanWeather Kind, double Day)
+		{
+			Add(Name, Loc, Rot);
+			TourStops.Last().Weather = int32(Kind);
+			TourStops.Last().WorldDay = Day;
+		};
+		const FTourStop* Beach = TourStops.FindByPredicate([](const FTourStop& S) { return S.Name == TEXT("12_BeachLookingOut"); });
+		if (Beach)
+		{
+			const FVector At = Beach->Location;
+			const FRotator Look(-8.f, Beach->Rotation.Yaw, 0.f);
+			const double LowDay = TideInDaylight(FullDay - 1.5, false);
+			AddSea(TEXT("O0_LowTide"), At, Look, EOceanWeather::Fair, LowDay);
+			AddSea(TEXT("O1_HighTide"), At, Look, EOceanWeather::Fair, TideInDaylight(LowDay, true));
+			// The surf: walk out to the water's edge, then stand a few steps back from it.
+			const FVector Out = FRotator(0.f, Beach->Rotation.Yaw, 0.f).Vector();
+			FVector Edge = At;
+			for (int32 i = 0; i < 80; ++i)
+			{
+				Edge = At + Out * (500.0 * i);
+				if (Ground(Edge.X, Edge.Y) < 0.0)
+				{
+					break;
+				}
+			}
+			const FVector Stand = Edge - Out * 1500.0;
+			AddSea(TEXT("O2_Surf"), FVector(Stand.X, Stand.Y, FMath::Max(Ground(Stand.X, Stand.Y), 0.0) + 170.0), FRotator(-12.f, Beach->Rotation.Yaw + 30.f, 0.f),
+				EOceanWeather::Fair, TideInDaylight(FullDay - 0.5, false) - 1.5 / 24.0);
+			// The same beach in a gale on the middle day of the cycle: big seas breaking all the way in.
+			AddSea(TEXT("O2b_StormSurf"), FVector(Stand.X, Stand.Y, FMath::Max(Ground(Stand.X, Stand.Y), 0.0) + 170.0), FRotator(-10.f, Beach->Rotation.Yaw + 30.f, 0.f),
+				EOceanWeather::Storm, FullDay + 13.0 / 24.0);
+			AddSea(TEXT("O5_FullMoonNight"), At, Look, EOceanWeather::Clear, FullDay + 23.0 / 24.0);
+			AddSea(TEXT("O6_HalfMoon"), At, Look, EOceanWeather::Clear, FullDay + FMath::RoundToDouble(Len * 0.25) + 4.0 / 24.0);
+		}
+		FVector Open;
+		if (FindNear(Spawn, 20000.0, 500.0, [&](double X, double Y, double H)
+			{
+				// Deep water with no land for 3.5 km around.
+				if (H > -8000.0)
+				{
+					return false;
+				}
+				for (int32 a = 0; a < 12; ++a)
+				{
+					const double A = a * PI / 6.0;
+					if (Ground(X + FMath::Cos(A) * 350000.0, Y + FMath::Sin(A) * 350000.0) > -500.0 || Ground(X + FMath::Cos(A) * 170000.0, Y + FMath::Sin(A) * 170000.0) > -500.0)
+					{
+						return false;
+					}
+				}
+				return true;
+			}, Open))
+		{
+			AddSea(TEXT("O3_SeaOrdinaryDay"), FVector(Open.X, Open.Y, 700.0), FRotator(-9.f, Yaw, 0.f), EOceanWeather::Fair, OrdinaryDay + 12.0 / 24.0);
+			AddSea(TEXT("O4_SeaFullMoonDay"), FVector(Open.X, Open.Y, 700.0), FRotator(-9.f, Yaw, 0.f), EOceanWeather::Fair, FullDay + 12.0 / 24.0);
 		}
 	}
 	// Puddles and wet mud, looking down in the rain.
@@ -3166,6 +3385,107 @@ void AProceduralOceanWorld::BuildTourStops()
 				Add(TEXT("X7_Ships"), Cam, FRotator(-4.f, (Fwd).Rotation().Yaw, 0.f));
 				Summer();
 				break;
+			}
+		}
+	}
+	if (const FOceanSettlementMap* Map = Gen.GetSettlements())
+	{
+		// The settlements (in summer at 11:00, fair): where a new voyage starts, and the harbours of the start's village and
+		// of the nearest town and city on a coast, with their boats and ships; a city's street.
+		auto Harbour = [&](const TCHAR* Name, const FOceanSettlement& S)
+		{
+			const FVector2D Sea = S.SeaDir, Side(-Sea.Y, Sea.X);
+			const FVector2D C2 = S.Shore + Sea * 15000.0 + Side * 9000.0;
+			const FVector Cam(C2.X, C2.Y, FMath::Max(Ground(C2.X, C2.Y), 0.0) + 3500.0);
+			Add(Name, Cam, LookAt(Cam, FVector(S.Shore.X - Sea.X * 2500.0, S.Shore.Y - Sea.Y * 2500.0, 300.0)));
+			Summer();
+		};
+		auto NearestOnCoast = [&](EOceanSettlementTier T, double RadiusCm, FOceanSettlement& Out)
+		{
+			TArray<FOceanSettlement> Found;
+			Map->SitesIn(FBox2D(FVector2D(Spawn) - FVector2D(RadiusCm, RadiusCm), FVector2D(Spawn) + FVector2D(RadiusCm, RadiusCm)), 1u << int32(T), Found);
+			double Best = 1e300;
+			for (const FOceanSettlement& S : Found)
+			{
+				const double D = FVector2D::Distance(FVector2D(S.Center), FVector2D(Spawn));
+				if (S.bCoastal && D < Best)
+				{
+					Best = D;
+					Out = S;
+				}
+			}
+			return Best < 1e299;
+		};
+		FOceanSettlement Home;
+		if (Map->FindStart(Home))
+		{
+			const TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> L = Map->GetLayout(Home);
+			const FVector At = L.IsValid() ? L->Arrival : Home.Center;
+			Add(TEXT("T1_StartInTown"), FVector(At.X, At.Y, Ground(At.X, At.Y) + 170.0), FRotator(-3.f, L.IsValid() ? float(L->ArrivalYaw) : Yaw, 0.f));
+			Summer();
+			if (Home.bCoastal)
+			{
+				Harbour(TEXT("T2_VillageHarbour"), Home);
+			}
+		}
+		FOceanSettlement Town, City;
+		if (NearestOnCoast(EOceanSettlementTier::Town, 6000000.0, Town))
+		{
+			Harbour(TEXT("T3_TownHarbour"), Town);
+		}
+		if (NearestOnCoast(EOceanSettlementTier::City, 15000000.0, City))
+		{
+			Harbour(TEXT("T4_CityHarbour"), City);
+			const TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> L = Map->GetLayout(City);
+			if (L.IsValid())
+			{
+				// On the square, and in the longest streets of the middle and of the edge.
+				const FVector At = L->Arrival;
+				Add(TEXT("T5_CitySquare"), FVector(At.X, At.Y, Ground(At.X, At.Y) + 170.0), FRotator(0.f, float(L->ArrivalYaw), 0.f));
+				Summer();
+				{
+					const TPair<FVector, FVector>* Best = nullptr;
+					double BestLen = 0.0;
+					for (const TPair<FVector, FVector>& Street : L->Paths)
+					{
+						const double Away = FVector::Dist2D((Street.Key + Street.Value) * 0.5, L->Middle);
+						const double Len = FMath::Min(FVector::Dist2D(Street.Key, Street.Value), 9000.0);
+						if (Away < 9000.0 && Len > BestLen)
+						{
+							BestLen = Len;
+							Best = &Street;
+						}
+					}
+					if (Best)
+					{
+						const FVector Dir = (Best->Value - Best->Key).GetSafeNormal2D();
+						const FVector Eye = Best->Key + Dir * 600.0;
+						Add(TEXT("T6_MiddleStreet"), FVector(Eye.X, Eye.Y, Ground(Eye.X, Eye.Y) + 175.0), FRotator(1.f, float(Dir.Rotation().Yaw) + 12.f, 0.f));
+						Summer();
+					}
+				}
+				// Where the poor and the rich live: the first hovel, and the first mansion.
+				for (const OceanBuildings::EKind Kind : { OceanBuildings::EKind::Hovel, OceanBuildings::EKind::Mansion })
+				{
+					const bool bPoor = Kind == OceanBuildings::EKind::Hovel;
+					bool bFound = false;
+					for (const FOceanSettlement* Place : { &City, &Town, &Home })
+					{
+						const TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> Pl = Place->Id != 0 && !bFound ? Map->GetLayout(*Place) : nullptr;
+						for (int32 i = 0; Pl.IsValid() && i < Pl->Placed.Num() && !bFound; ++i)
+						{
+							const FOceanPlaced& It = Pl->Placed[i];
+							if (OceanBuildings::Catalogue()[It.Mesh].Kind == Kind)
+							{
+								const FVector Eye = It.Transform.TransformPosition(FVector(bPoor ? 900.0 : 1500.0, bPoor ? -350.0 : -500.0, 0.0));
+								const FVector EyeAt(Eye.X, Eye.Y, Ground(Eye.X, Eye.Y) + 175.0);
+								Add(bPoor ? TEXT("T7_Hovel") : TEXT("T8_Mansion"), EyeAt, LookAt(EyeAt, It.Transform.GetLocation() + FVector(0, 0, bPoor ? 190.0 : 330.0)));
+								Summer();
+								bFound = true;
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -3685,6 +4005,12 @@ void AProceduralOceanWorld::UpdateTour()
 				IsStreamingSettled() ? 1 : 0, *PC->PlayerCameraManager->GetCameraLocation().ToString(), St.TerrainChunks, St.NaniteChunks, St.Plants, TourFrameMs,
 				FPlatformTime::ToMilliseconds(RHIGetGPUFrameCycles(0)));
 			ProbeTourPixels(PC, Name);
+			if (Name.StartsWith(TEXT("O")) && Weather && SkyCycle)
+			{
+				UE_LOG(LogOceanWorldActor, Display, TEXT("Tour %s sea: %s, %s; tide %.0f cm, surface under the camera %.0f cm, waves out at sea %.2f m, here %.2f m, swell %.2f m, moon x%.2f"),
+					*Name, *SkyCycle->GetMoonText(), *SkyCycle->GetClockText(), Weather->GetTideZ(), Weather->GetSurfaceZ(), Weather->GetWaveHeightM(),
+					Weather->GetLocalWaveHeightM(), Weather->GetSwellHeightM(), Weather->GetMoonWaveBoost());
+			}
 			bTourShotTaken = true;
 			TourPhaseStart = Now;
 		}
@@ -3819,6 +4145,20 @@ void AProceduralOceanWorld::UpdateTour()
 	if (TourStops[TourIndex].Weather >= 0 && Weather)
 	{
 		Weather->SetWeather(EOceanWeather(TourStops[TourIndex].Weather), true);
+	}
+	if (TourStops[TourIndex].WorldDay >= 0.0 && SkyCycle)
+	{
+		SkyCycle->SetWorldDay(TourStops[TourIndex].WorldDay);
+		UE_LOG(LogOceanWorldActor, Display, TEXT("Tour %s: day %.3f, %s, %s, tide %s"), *StopName, TourStops[TourIndex].WorldDay, *SkyCycle->GetClockText(),
+			*SkyCycle->GetMoonText(), *OceanMoon::TideText(SkyCycle->GetMoon()));
+		// The moon shots look at the moon (a little above the horizon under it).
+		if (StopName.StartsWith(TEXT("O5")) || StopName.StartsWith(TEXT("O6")))
+		{
+			FRotator R = SkyCycle->GetToMoon().Rotation();
+			R.Pitch = FMath::Clamp(R.Pitch - 12.f, 4.f, 50.f);
+			R.Roll = 0.f;
+			TourStops[TourIndex].Rotation = R;
+		}
 	}
 	if (GetRenderDistance() != (TourStops[TourIndex].RenderM > 0.f ? TourStops[TourIndex].RenderM : 10000.f))
 	{
@@ -4021,7 +4361,8 @@ void AProceduralOceanWorld::SelectNodes(int32 Level, int32 X, int32 Y, const FVe
 		return;
 	}
 	const double Dist = FMath::Sqrt(Dx * Dx + Dy * Dy + ViewAboveGround * ViewAboveGround);
-	if (Level < GetMaxLevel() && Dist < DetailDistanceFactor * Size)
+	// (Further out than the factor alone: far mountains looked faceted. Sampling the land costs half what it did.)
+	if (Level < GetMaxLevel() && Dist < DetailDistanceFactor * OceanWorldActor::CVarTerrainDetail.GetValueOnGameThread() * Size)
 	{
 		SelectNodes(Level + 1, X * 2, Y * 2, View, ViewAboveGround, Out);
 		SelectNodes(Level + 1, X * 2 + 1, Y * 2, View, ViewAboveGround, Out);
@@ -4450,14 +4791,19 @@ void AProceduralOceanWorld::UpdateTerrain(const FVector& View, bool bSynchronous
 			Resolutions.Add(ChunkResolutionFor(KeyLevel(Key)));
 			Collisions.Add(ShouldHaveCollision(KeyLevel(Key)));
 		}
+		const double TSync0 = FPlatformTime::Seconds();
 		ParallelFor(Missing.Num(), [&](int32 i)
 		{
 			BuildTerrainChunk(Gen, Missing[i], Resolutions[i], Collisions[i], Built[i], Signatures.FindRef(Missing[i]));
 		});
+		const double TSync1 = FPlatformTime::Seconds();
 		for (int32 i = 0; i < Missing.Num(); ++i)
 		{
-			ApplyChunk(Missing[i], Built[i], false);
+			// (Only the ground right round the view needs its collision before the next frame: the rest is cooked in the
+			// background, which took most of the time here.)
+			ApplyChunk(Missing[i], Built[i], NodeDist(Missing[i]) > 30000.0);
 		}
+		UE_LOG(LogOceanWorldActor, Display, TEXT("Terrain built at once: %d chunks, %.2f s to work out, %.2f s to hand over"), Missing.Num(), TSync1 - TSync0, FPlatformTime::Seconds() - TSync1);
 		Missing.Reset();
 	}
 	for (uint64 Key : Missing)
@@ -4848,7 +5194,8 @@ namespace
 bool AProceduralOceanWorld::ShipFits(const FVector& At, double Yaw, uint8 Type, double ExtraDepthCm) const
 {
 	const FOceanShipSpec& S = OceanShips::Spec(EOceanShipType(Type));
-	const double Need = -(S.DraftM * 100.0 + ExtraDepthCm);
+	// (With a metre to spare, so she still floats at low water.)
+	const double Need = -(S.DraftM * 100.0 + ExtraDepthCm + 100.0);
 	const FVector Fw = FRotator(0.0, Yaw, 0.0).Vector(), Rt = FRotator(0.0, Yaw + 90.0, 0.0).Vector();
 	// Her length and the bowsprit, and a little room all round.
 	const double HalfL = S.LengthM * 50.0 + 1200.0, HalfB = S.BeamM * 50.0 + 600.0;
@@ -4914,7 +5261,8 @@ const AProceduralOceanWorld::FShipAnchorage& AProceduralOceanWorld::GetAnchorage
 
 void AProceduralOceanWorld::FloatShip(AOceanShip* Ship, const FVector& At, double Yaw, double Heel, bool bWaves) const
 {
-	double Z = 0.0, Pitch = 0.0, Roll = 0.0;
+	// (Far off, without the waves, still up and down with the tide.)
+	double Z = Weather ? double(Weather->GetTideZ()) : 0.0, Pitch = 0.0, Roll = 0.0;
 	if (bWaves && Weather)
 	{
 		// Riding the waves: up and down with the sea under her, bow and stern and both sides (a big hull rides them less).
@@ -5022,7 +5370,7 @@ void AProceduralOceanWorld::UpdateShips(const FVector& View, float DeltaSeconds)
 			{
 				if (AOceanShip* Ship = W->SpawnActor<AOceanShip>(A.Location, FRotator(0.0, A.Yaw, 0.0), Params))
 				{
-					Ship->SetShipType(EOceanShipType(A.Type));
+					Ship->SetShipType(EOceanShipType(A.Type), true); // (at anchor, her sails furled)
 					AnchoredShips.Add(Cell, Ship);
 				}
 			}
@@ -6114,6 +6462,22 @@ void AProceduralOceanWorld::UpdateOcean(const FVector& CameraLocation)
 			UndersideMID->SetTextureParameterValue(TEXT("ShoreTex"), WaveWx->GetShoreTexture());
 		}
 	}
+	// The map of the sea floor round the camera (a wave is no higher than the water is deep).
+	if (WaveWx && WaveWx->GetSeabedTexture() && SeaBedTexSet.Get() != WaveWx->GetSeabedTexture())
+	{
+		SeaBedTexSet = WaveWx->GetSeabedTexture();
+		if (WaterMID)
+		{
+			WaterMID->SetTextureParameterValue(TEXT("SeabedTex"), WaveWx->GetSeabedTexture());
+			UTexture* Held = nullptr;
+			WaterMID->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("SeabedTex")), Held);
+			UE_LOG(LogOceanWorldActor, Verbose, TEXT("Sea: the water now reads the sea floor map %s (asked for %s)"), *GetNameSafe(Held), *GetNameSafe(WaveWx->GetSeabedTexture()));
+		}
+		if (UndersideMID)
+		{
+			UndersideMID->SetTextureParameterValue(TEXT("SeabedTex"), WaveWx->GetSeabedTexture());
+		}
+	}
 	// Less light reaches the deep, and the eye adaptation would otherwise brighten it right back up: darken the
 	// exposure with depth so the deep sea stays dim and the glowing plants stand out.
 	const double Light = FMath::Exp(-FMath::Max(-CameraLocation.Z, 0.0) / 4500.0);
@@ -6190,6 +6554,19 @@ void AProceduralOceanWorld::SetupPlayer()
 		}
 		float ViewYaw = Yaw + FProcWorldGenerator::SpawnViewYawOffset;
 		FVector PawnLoc = Target + FVector(0, 0, HalfHeight + 40.0);
+		// A new voyage starts in a settlement: the square of the village on the start's island. (Test runs that start
+		// somewhere of their own, the screenshot tour, and -OceanWorldStartOnBeach keep to the meadow.)
+		bool bInTown = false;
+		FVector TownAt;
+		float TownYaw = 0.f;
+		const TCHAR* Cmd = FCommandLine::Get();
+		if (!bHasContinuePosition && Target.Equals(Spawn) && W->IsGameWorld() && !FParse::Param(Cmd, TEXT("OceanWorldStartOnBeach"))
+			&& !FParse::Param(Cmd, TEXT("OceanWorldTour")) && !FParse::Param(Cmd, TEXT("OceanWorldGamePerf")) && FindStartSettlement(TownAt, TownYaw))
+		{
+			PawnLoc = TownAt + FVector(0, 0, HalfHeight + 40.0);
+			ViewYaw = TownYaw;
+			bInTown = true;
+		}
 		if (bHasContinuePosition)
 		{
 			// Carrying on with a world from Play Another Game: back where the player was.
@@ -6198,7 +6575,14 @@ void AProceduralOceanWorld::SetupPlayer()
 			ViewYaw = ContinueYaw;
 			UE_LOG(LogOceanWorldActor, Display, TEXT("Carrying on in world %d at %s"), World.Seed, *PawnLoc.ToString());
 		}
-		if (FVector::Dist2D(PawnLoc, Pawn->GetActorLocation()) > 5000.0)
+		if (bInTown)
+		{
+			// (Held over the square until the paving's and the buildings' collision is in under them.)
+			TeleportPlayer(PawnLoc, true);
+			Pawn->SetActorRotation(FRotator(0.f, ViewYaw, 0.f));
+			PC->SetControlRotation(FRotator(-8.f, ViewYaw, 0.f));
+		}
+		else if (FVector::Dist2D(PawnLoc, Pawn->GetActorLocation()) > 5000.0)
 		{
 			Pawn->SetActorLocation(PawnLoc, false, nullptr, ETeleportType::TeleportPhysics);
 			Pawn->SetActorRotation(FRotator(0.f, ViewYaw, 0.f));
@@ -6317,6 +6701,19 @@ void AProceduralOceanWorld::ApplyPlayerMesh()
 		UPirateCreaseComponent* Creases = NewObject<UPirateCreaseComponent>(Char, TEXT("PirateCreases"), RF_Transient);
 		Creases->RegisterComponent();
 		Creases->Watch(Body);
+	}
+	// Clothes that get wet in the rain and the sea, and sand kicked up by his feet.
+	if (!Char->FindComponentByClass<UPirateWetComponent>())
+	{
+		UPirateWetComponent* Wet = NewObject<UPirateWetComponent>(Char, TEXT("PirateWet"), RF_Transient);
+		Wet->RegisterComponent();
+		Wet->Watch(Body);
+	}
+	if (!Char->FindComponentByClass<UOceanSandKickComponent>())
+	{
+		UOceanSandKickComponent* Sand = NewObject<UOceanSandKickComponent>(Char, TEXT("SandKick"), RF_Transient);
+		Sand->RegisterComponent();
+		Sand->Watch(Body);
 	}
 	// And the look chosen on the menu's Character page.
 	if (!bPlayerLookLoaded)

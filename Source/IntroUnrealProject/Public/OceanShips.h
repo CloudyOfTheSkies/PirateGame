@@ -19,6 +19,8 @@ enum class EOceanShipType : uint8
 	Brigantine, // two masts: square sails on the foremast, a fore-and-aft mainsail
 	Frigate,    // three masts, square rigged: big, fast for her size, and heavily gunned
 	Galleon,    // three masts and a high stern: a great cargo ship, slow, the prize pirates hunt
+	Rowboat,    // a little open boat, pulled with two pairs of oars: a fisherman's, or a ship's jolly boat
+	Longboat,   // a big open boat with six oars a side and a lugsail: a ship's boat, or a fishing boat
 	Count UMETA(Hidden)
 };
 
@@ -87,8 +89,12 @@ namespace OceanShips
 {
 	/** The spec of a kind of ship. */
 	INTROUNREALPROJECT_API const FOceanShipSpec& Spec(EOceanShipType Type);
-	/** All of them, sloop to galleon. */
+	/** All of them, sloop to galleon, then the open boats. */
 	INTROUNREALPROJECT_API const TArray<FOceanShipSpec>& All();
+	/** An open boat (no deck: thwarts, oars and floorboards), not a ship. */
+	inline bool IsOpenBoat(EOceanShipType Type) { return Type == EOceanShipType::Rowboat || Type == EOceanShipType::Longboat; }
+	/** The boats a ship carries on her deck (between her masts, on chocks), the biggest first. */
+	INTROUNREALPROJECT_API void DeckBoats(EOceanShipType Type, TArray<EOceanShipType>& Out);
 }
 
 /**
@@ -103,9 +109,9 @@ class INTROUNREALPROJECT_API AOceanShip : public AActor
 public:
 	AOceanShip();
 
-	/** Makes her this kind of ship (builds the model again). */
+	/** Makes her this kind of ship (builds the model again), under sail or with her sails furled (moored, or at anchor). */
 	UFUNCTION(BlueprintCallable, Category = "Ship")
-	void SetShipType(EOceanShipType InType);
+	void SetShipType(EOceanShipType InType, bool bInFurled = false);
 	EOceanShipType GetShipType() const { return Type; }
 	/** Shows her with the starboard side cut away (builds the model again). */
 	void SetCutaway(bool bInCutaway);
@@ -124,6 +130,10 @@ protected:
 	/** Leaves out the starboard side above the hold, to show the decks, guns and bunks inside. */
 	UPROPERTY(EditAnywhere, Category = "Ship")
 	bool bCutaway = false;
+
+	/** Her sails rolled up on their yards and booms, and a merchant's red ensign in place of the black flag. */
+	UPROPERTY(EditAnywhere, Category = "Ship")
+	bool bFurled = false;
 
 	UPROPERTY(VisibleAnywhere, Category = "Ship")
 	TObjectPtr<UProceduralMeshComponent> Model;

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
@@ -17,6 +17,7 @@ class UDirectionalLightComponent;
 class UExponentialHeightFogComponent;
 class UVolumetricCloudComponent;
 class UTexture2D;
+class FOceanRainField;
 
 /** The kinds of weather that pass over the whole world, one after another. */
 UENUM(BlueprintType, meta = (ScriptName = "OceanWeatherKind"))
@@ -51,6 +52,8 @@ enum class EOceanPrecip : uint8
  *  - clouds (the level's volumetric clouds get our own cloud material) that cover the sky and drift with the wind,
  *  - trees, grass and weeds that sway harder and lean further as the wind gets up, whitecaps on a rough sea,
  *  - rain streaks (snowflakes up high, blown sand in a desert gale) round the camera, wet dark ground after rain,
+ *  - rain only under the raining clouds (their cores, FOceanRainField): showers with dry spells between, darker clouds
+ *    over them, and grey rain shafts hanging under the far ones,
  *  - thicker haze in rain and a real fog, dimmer sunshine under thick cloud, lightning bolts and thunder,
  *  - waves that grow with the wind (a storm whips up a big sea) and are bigger the further out from the shore,
  *  - puddles and wet, glossy mud after rain, sand streaming over the dunes in a sandstorm.
@@ -103,6 +106,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Weather")
 	TSoftObjectPtr<UMaterialInterface> PrecipMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/OceanWorld/Materials/M_OW_Precip.M_OW_Precip")));
 
+	/** The grey curtains of rain under the raining clouds, seen from afar. */
+	UPROPERTY(EditAnywhere, Category = "Weather")
+	TSoftObjectPtr<UMaterialInterface> ShaftMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/OceanWorld/Materials/M_OW_RainShafts.M_OW_RainShafts")));
+
 	/** Moves the weather on by DeltaSeconds and shows it round the camera. */
 	void Update(const FVector& CameraLocation, float DeltaSeconds, const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe>& Generator, UOceanSkyCycle* Sky);
 
@@ -136,6 +143,16 @@ public:
 	EOceanPrecip GetPrecipType() const { return PrecipType; }
 	/** 0..1 how hard it is raining (or snowing) here. */
 	float GetPrecipAmount() const { return PrecipAmount; }
+	/**
+	 * Rain and snow fall only under the raining clouds (FOceanRainField): 0..1 how much of their rain falls where the player
+	 * is (0 in a dry patch between them), and the share of the sky raining now.
+	 */
+	float GetRainHere() const { return RainHere; }
+	float GetRainShare() const { return RainShareNow; }
+	/** 0..1 how hard it would rain right under a raining cloud now. */
+	float GetPrecipStrength() const { return PrecipStrength; }
+	/** How hard it rains (0..1) at any world point near the player, by the raining clouds (0 when there is no rain about). */
+	float GetRainAt(double Xcm, double Ycm) const;
 	/** 0..1 how wet the ground is. */
 	float GetWetness() const { return Wetness; }
 	/** 0..1 how thick the fog is. */
@@ -154,8 +171,18 @@ public:
 
 	/** The significant wave height out on the open sea (m): it builds up with the wind. */
 	float GetWaveHeightM() const { return SeaHsM; }
-	/** The significant wave height where the player is (m): smaller near the shore. */
-	float GetLocalWaveHeightM() const { return SeaHsM * float(FMath::Lerp(OceanWaves::ShoreMin, 1.0, double(ShoreHere))); }
+	/** The height of the long swell rolling in from far away (m). */
+	float GetSwellHeightM() const { return SwellHsM; }
+	/** The significant wave height where the player is (m): smaller near the shore and in shallow water. */
+	float GetLocalWaveHeightM() const { return SeaHsM * float(FMath::Lerp(OceanWaves::ShoreMin, 1.0, double(ShoreHere)) * DepthHere); }
+	/** How much bigger than usual the waves are for the moon (1, up to 1.8 on the middle day of the lunar cycle). */
+	float GetMoonWaveBoost() const { return MoonBoost; }
+	/** The tide: how far the still water stands above its mean level now (cm). */
+	float GetTideZ() const { return TideCm; }
+	/** The sea floor (cm, sea level 0) at a point near the camera, or false off the map of it. */
+	bool GetSeabedAt(double X, double Y, double& OutZ) const;
+	/** The map of the sea floor round the camera (the sea materials read it), or null before the first one. */
+	UTexture2D* GetSeabedTexture() const { return SeabedTex; }
 	/** How far the nearest shore is (m), or -1 if not known yet (or further than the map reaches). */
 	float GetShoreDistanceM() const { return ShoreDistM; }
 	/** Height of the sea surface under the camera (cm, sea level 0): a wave crest or a trough. */
@@ -187,6 +214,7 @@ private:
 		float Dark = 0.f;    // 0..1 how grey and thick the clouds are
 		float Storm = 0.f;   // 0..1 tall storm clouds
 		float Lightning = 0.f; // 0..1 how often lightning strikes
+		float RainShare = 0.f; // 0..1 the share of the sky the rain falls from (the cores of the clouds)
 	};
 	static FLook LookOf(EOceanWeather Kind);
 	FLook CurrentLook() const;
@@ -194,6 +222,10 @@ private:
 	void StartSpell();
 	void FindLevelPieces();
 	void CreatePrecipMesh();
+	/** The rain shafts: a grid of upright quads round the camera, which M_OW_RainShafts turns to face it and shows under the rain. */
+	void CreateShaftMesh();
+	/** Where the rain falls, and how the drops and the shafts show it (after the wind and the precipitation are known). */
+	void ApplyRainCells(const FLook& L, const FVector& Camera, const FVector& Vel, float Daylight);
 	void AnnounceChange() const;
 	/** Where the player is: biome, height, snow line... (re-sampled a few times a second). */
 	void SampleSurroundings(const FVector& Camera, const FProcWorldGenerator* Gen, float Hour);
@@ -208,6 +240,10 @@ private:
 		const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe>& Gen, class UMaterialParameterCollectionInstance* P);
 	/** 0..1 how far out to sea a point is by the shore map (1 off the map), and the distance to the shore (m, -1 off the map). */
 	float ShoreAt(double X, double Y, float* OutDistM = nullptr) const;
+	/** The still water's depth at a point (cm; very deep off the sea floor map). */
+	double DepthAt(double X, double Y) const;
+	/** Starts building the sea floor map round the camera when it is needed, and takes it when it is ready. */
+	void UpdateSeabedMap(const FVector& Camera, const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe>& Gen);
 	UMaterialParameterCollectionInstance* GetCollectionInstance() const;
 
 	EOceanWeather Current = EOceanWeather::Fair;
@@ -241,6 +277,11 @@ private:
 	EOceanPrecip PrecipType = EOceanPrecip::None;
 	float PrecipAmount = 0.f, Wetness = 0.f, Fogginess = 0.f;
 	bool bRainDriesUp = false;  // rain clouds over a desert
+	/** How hard it rains under a raining cloud (the amount here is this times RainHere); the share of the sky raining. */
+	float PrecipStrength = 0.f;
+	float RainHere = 1.f, RainNear = 1.f, RainShareNow = 0.f;
+	/** Rain falls from the clouds' cores (the CPU's copy of what the materials work out). */
+	TSharedPtr<FOceanRainField> RainField;
 
 	// What it moves
 	double WindPhase = 0.0;
@@ -265,6 +306,15 @@ private:
 
 	// The sea
 	float SeaHsM = 0.5f;
+	/** The swell: how high (m) and which way it runs (radians); how big the world's swell is on an ordinary day (m). */
+	float SwellHsM = 0.5f;
+	double SwellAngle = 0.0;
+	float SwellBaseM = 0.55f;
+	/** The moon's say (from the sky's calendar): the waves' boost and the tide (cm above the mean). */
+	float MoonBoost = 1.f;
+	float TideCm = 0.f;
+	/** 0..1 how much of the waves the depth of the water leaves where the camera is. */
+	float DepthHere = 1.f;
 	float ShoreHere = 1.f, ShoreDistM = -1.f;
 	float SurfaceZ = 0.f;
 	double WaveClock = 0.0;
@@ -282,6 +332,18 @@ private:
 	FShoreMap Shore;
 	TFuture<FShoreMap> ShoreJob;
 	bool bShoreJobRunning = false;
+	/** The sea floor round the camera: Res x Res heights over SizeCm round Center, as OceanWaves::EncodeSeabed bytes (the
+	 *  materials read the same texture). */
+	struct FSeabedMap
+	{
+		FVector2D Center = FVector2D::ZeroVector;
+		double SizeCm = 0.0;
+		int32 Res = 0;
+		TArray<uint8> Heights;
+	};
+	FSeabedMap Seabed;
+	TFuture<FSeabedMap> SeabedJob;
+	bool bSeabedJobRunning = false;
 	bool bAnnounce = false;
 
 	float BaseFogDensity = 0.004f;
@@ -302,6 +364,12 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UProceduralMeshComponent> PrecipMesh;
 	UPROPERTY(Transient)
+	TObjectPtr<class UMaterialInstanceDynamic> PrecipMID;
+	UPROPERTY(Transient)
+	TObjectPtr<UProceduralMeshComponent> ShaftMesh;
+	UPROPERTY(Transient)
+	TObjectPtr<class UMaterialInstanceDynamic> ShaftMID;
+	UPROPERTY(Transient)
 	TObjectPtr<UDirectionalLightComponent> Lightning;
 	UPROPERTY(Transient)
 	TObjectPtr<UProceduralMeshComponent> BoltMesh;
@@ -309,4 +377,6 @@ private:
 	TObjectPtr<class UMaterialInstanceDynamic> BoltMID;
 	UPROPERTY(Transient)
 	TObjectPtr<UTexture2D> ShoreTex;
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> SeabedTex;
 };

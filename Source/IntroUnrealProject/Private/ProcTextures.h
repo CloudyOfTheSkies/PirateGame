@@ -66,4 +66,6 @@ namespace ProcTextures
 	 * (round billows), G finer Worley (eats into the edges), B plain fractal noise.
 	 */
 	void CloudNoise(int32 Size, TArray<FColor>& Out);
+	/** Only NumZ slices of CloudNoise from FirstZ on (wrapping round), Size^2 voxels each in the same order. */
+	void CloudNoiseSlices(int32 Size, int32 FirstZ, int32 NumZ, TArray<FColor>& Out);
 }

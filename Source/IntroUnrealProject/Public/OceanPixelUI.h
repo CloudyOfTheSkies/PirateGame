@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Fonts/SlateFontInfo.h"
 #include "Framework/SlateDelegates.h"
 #include "Framework/Text/TextLayout.h"
 #include "Input/Reply.h"
@@ -12,24 +13,26 @@
 #include "Widgets/SPanel.h"
 
 class SButton;
+class SPixelText;
 
 /**
- * The pirate pixel-art look of the ocean world's screens: a pixel font, wooden frames with gold corners round
- * parchment, wooden plank buttons, rope, and a few icons (skull and crossbones, anchor, a red X, a gold coin).
- * Everything is drawn from textures made in code, in fine pixels: one art pixel per screen pixel (two on a 4K
- * screen), so the pixels stay square and crisp at any screen size. A Scale says how big something is (in the
- * chunky pixels of the first design); the art is drawn at that size with Res(Scale) times as many pixels.
+ * The look of the ocean world's screens: a captain's cabin. Dark varnished planks framed in rope with brass corner
+ * brackets, brass plaques for buttons, and smooth lettering (a book serif; carved gold for titles). Everything is drawn
+ * from textures made in code at the resolution it is shown, so it stays sharp at any screen size.
+ *
+ * (The names still say "Pixel": the screens were pixel art once, and every screen builds on these widgets.) A Scale
+ * says how big something is, in the units of the first design: 2 = small text, 4 = body text, 7 = a title.
  */
 namespace OceanPixelUI
 {
 	enum class EFrame : uint8
 	{
-		Panel,        // a wooden frame with gold corners round parchment (the menu)
-		Log,          // the same frame round a dark, see-through board (the debug screen)
-		Plank,        // a wooden button
-		PlankHover,   // ... the mouse over it (gold edge)
+		Panel,        // varnished planks framed in rope, brass brackets at the corners (menus, the map)
+		Log,          // a darker see-through board with a thin brass rim (the debug screen, the command box)
+		Plank,        // a brass plaque (a button)
+		PlankHover,   // ... polished, the mouse over it
 		PlankPressed, // ... pressed in
-		Scroll,       // a strip of parchment with rolled ends (messages)
+		Scroll,       // a dark wooden nameplate with brass screws at its ends (messages)
 		Count
 	};
 
@@ -46,57 +49,73 @@ namespace OceanPixelUI
 		Count
 	};
 
-	/** The palette. */
+	/** The palette. "Ink" is the writing on the boards (light on the dark wood). */
 	namespace Color
 	{
 		inline FLinearColor Srgb(uint8 R, uint8 G, uint8 B, uint8 A = 255) { return FLinearColor::FromSRGBColor(FColor(R, G, B, A)); }
-		inline FLinearColor Ink() { return Srgb(58, 32, 14); }        // dark brown ink on parchment
-		inline FLinearColor FadedInk() { return Srgb(110, 78, 46); }
-		inline FLinearColor RedInk() { return Srgb(150, 30, 22); }
-		inline FLinearColor GreenInk() { return Srgb(36, 96, 40); }
-		inline FLinearColor Gold() { return Srgb(250, 200, 64); }
-		inline FLinearColor DarkOutline() { return Srgb(30, 16, 8); }
-		inline FLinearColor Bone() { return Srgb(250, 236, 200); }   // light text on wood and on the dark board
+		inline FLinearColor Ink() { return Srgb(240, 226, 196); }      // cream writing on the dark wood
+		inline FLinearColor FadedInk() { return Srgb(188, 168, 132); }
+		inline FLinearColor RedInk() { return Srgb(236, 116, 86); }    // a lantern's red-orange
+		inline FLinearColor GreenInk() { return Srgb(146, 212, 124); }
+		inline FLinearColor Gold() { return Srgb(250, 200, 72); }
+		inline FLinearColor DarkOutline() { return Srgb(26, 14, 6); }
+		inline FLinearColor Bone() { return Srgb(250, 238, 210); }     // light text
 		inline FLinearColor Sand() { return Srgb(214, 190, 140); }
 		inline FLinearColor Shadow() { return FLinearColor(0.f, 0.f, 0.f, 0.55f); }
+		/** Letters cut into a brass plaque, and the light catching their lower edge. */
+		inline FLinearColor Engraved() { return Srgb(52, 30, 10); }
+		inline FLinearColor EngravedLight() { return Srgb(255, 240, 186, 150); }
 	}
 
 	/**
-	 * Slate units per chunky pixel of the design for art drawn Scale times its size (at a 1080-line screen): always a
-	 * whole number of fine pixels.
+	 * Slate units per unit of the first design for something drawn Scale times its size (at a 1080-line screen): a
+	 * whole number of screen pixels, so frames and icons line up with the screen.
 	 */
 	INTROUNREALPROJECT_API float Unit(float Scale);
 
-	/** Slate units per fine pixel (one screen pixel, or two on a 4K screen). */
+	/** Slate units per screen pixel (two on a 4K screen). */
 	INTROUNREALPROJECT_API float FinePx();
 
-	/** Fine pixels per chunky pixel of the design at Scale: how much more detailed the art is drawn. */
+	/** Screen pixels per design unit at Scale: how much detail the art is drawn with. */
 	INTROUNREALPROJECT_API int32 Res(float Scale);
 
-	/** Every pixel widget tells this the scale it is painted at (the screen's DPI scale), which Unit() works from. */
+	/** Every widget tells this the scale it is painted at (the screen's DPI scale), which Unit() works from. */
 	void NoteGeometryScale(float Scale);
 
-	/** Draws a frame and its fill over the whole of Geometry (FillTint tints the fill, e.g. green-painted planks). */
+	/**
+	 * The lettering: a book serif (Palatino, or Georgia, or else Unreal's own Roboto), bold for headings and buttons, or
+	 * a typewriter face for columns of numbers. FontSize: the size text of this Scale is set in.
+	 */
+	INTROUNREALPROJECT_API FSlateFontInfo Font(float Scale, bool bBold = false, bool bMono = false);
+	INTROUNREALPROJECT_API float FontSize(float Scale);
+
+	/** Draws a frame and its fill over the whole of Geometry (FillTint tints the fill, or a plaque's brass). */
 	void PaintFrame(EFrame Frame, const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer, float Scale, const FLinearColor& FillTint = FLinearColor::White);
 
-	/** How thick a frame's border is, in art pixels (left, top, right, bottom). */
+	/** How thick a frame's border is, in design units (left, top, right, bottom). */
 	FMargin FrameBorder(EFrame Frame);
 
-	/** Size of an icon in art pixels. */
+	/** Size of an icon in design units. */
 	FIntPoint IconSize(EIcon Icon);
 	void PaintIcon(EIcon Icon, const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer, float Scale, const FVector2f& TopLeft, const FLinearColor& Tint = FLinearColor::White);
 
 	/** A twisted-rope line across the whole width of Geometry. */
 	void PaintRope(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 Layer, float Scale);
 
-	/** A button style that draws nothing (the pixel button paints its own planks). */
+	/** A button style that draws nothing (the plaque paints itself). */
 	INTROUNREALPROJECT_API const FButtonStyle& InvisibleButtonStyle();
 
-	/** Wooden scroll bar for lists. */
+	/** A brass scroll bar for lists. */
 	INTROUNREALPROJECT_API const FScrollBarStyle& ScrollBarStyle();
+
+	/** The words on a brass plaque: cut into the brass (dark, with the light catching their lower edge). */
+	INTROUNREALPROJECT_API TSharedRef<SPixelText> PlaqueLabel(const FString& Text, float Scale, ETextJustify::Type Justify = ETextJustify::Center);
+
+	/** Makes the textures and loads the fonts now (the first menu then opens without a pause). */
+	INTROUNREALPROJECT_API void Warm();
 }
 
-/** Text in the pixel font. Plain ASCII; '\n' starts a new line; long lines wrap at WrapWidth (Slate units) if set. */
+/** Text on the boards. '\n' starts a new line; long lines wrap at WrapWidth (Slate units) if set. */
 class INTROUNREALPROJECT_API SPixelText : public SLeafWidget
 {
 public:
@@ -108,19 +127,21 @@ public:
 		, _Justification(ETextJustify::Left)
 		, _WrapWidth(0.f)
 		, _Mono(false)
+		, _Bold(false)
 	{}
 		SLATE_ARGUMENT(FString, Text)
-		/** Size: 2 = body text (14-pixel capitals at 1080 lines), 3 = big labels, 4 = titles. Bigger text gets finer pixels. */
+		/** Size: 2 = small text, 3 = notes, 4 = body text, 5 = big labels. */
 		SLATE_ARGUMENT(float, Scale)
 		SLATE_ATTRIBUTE(FLinearColor, Color)
-		/** A pixel or two down and right (transparent = none). */
+		/** A little down and right (transparent = none). */
 		SLATE_ARGUMENT(FLinearColor, ShadowColor)
-		/** A pixel or two all round (transparent = none); outlined text is also shaded light to dark like metal. */
+		/** All round (transparent = none); outlined text is set bold and lit like metal, lighter at the top. */
 		SLATE_ARGUMENT(FLinearColor, OutlineColor)
 		SLATE_ARGUMENT(ETextJustify::Type, Justification)
 		SLATE_ARGUMENT(float, WrapWidth)
 		/** Every character the same width (for columns of numbers). */
 		SLATE_ARGUMENT(bool, Mono)
+		SLATE_ARGUMENT(bool, Bold)
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments& InArgs);
@@ -137,14 +158,15 @@ public:
 private:
 	struct FLine
 	{
-		int32 Start = 0;
-		int32 Len = 0;
-		int32 Width = 0; // text pixels
+		FString Text;
+		float Width = 0.f;
 	};
-	// R: text pixels per pixel of the font's design (the font is drawn 1 to 4 times finer).
-	void Layout(int32 R, int32 WrapPx, TArray<FLine>& Out) const;
-	int32 Advance(TCHAR C, int32 R) const;
-	int32 Margin(int32 R) const; // text pixels of outline / shadow round the text
+	/** Breaks the text into lines (once per text). */
+	void EnsureLayout() const;
+	/** Room round the letters for the outline and the shadow (Slate units). */
+	float Margin() const;
+	float OutlineSize() const;
+	float ShadowOffset() const;
 
 	FString Text;
 	float Scale = 2.f;
@@ -154,12 +176,16 @@ private:
 	ETextJustify::Type Justification = ETextJustify::Left;
 	float WrapWidth = 0.f;
 	bool bMono = false;
+	bool bBold = false;
+	FSlateFontInfo FontInfo;
+
+	mutable bool bLayoutValid = false;
+	mutable TArray<FLine> Lines;
+	mutable float LineHeight = 0.f;
+	mutable float MaxWidth = 0.f;
 };
 
-/**
- * The lettering at the top of a menu: gold capitals carved out of the page, or a line of red ink in the same letters.
- * Lower case comes out as small capitals. Letters, - ' and ! only.
- */
+/** The lettering at the top of a menu: carved gold capitals, or a plain line in light ink (Ink). */
 class INTROUNREALPROJECT_API SPixelTitle : public SLeafWidget
 {
 public:
@@ -168,13 +194,14 @@ public:
 		, _Ink(false)
 	{}
 		SLATE_ARGUMENT(FString, Text)
-		/** As SPixelText's. */
+		/** As SPixelText's (7 = the menu's title). */
 		SLATE_ARGUMENT(float, Scale)
-		/** Flat red ink instead of gold. */
+		/** Light ink instead of carved gold. */
 		SLATE_ARGUMENT(bool, Ink)
 	SLATE_END_ARGS()
 
-	void Construct(const FArguments& InArgs) { Text = InArgs._Text; Scale = InArgs._Scale; bInk = InArgs._Ink; }
+	void Construct(const FArguments& InArgs);
+	void SetText(const FString& InText);
 
 	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
 		int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;
@@ -184,9 +211,10 @@ private:
 	FString Text;
 	float Scale = 8.f;
 	bool bInk = false;
+	FSlateFontInfo FontInfo;
 };
 
-/** A pixel-art frame with its content inside (padding in art pixels, on top of the frame's own border). */
+/** A frame with its content inside (padding in design units, on top of the frame's own border). */
 class INTROUNREALPROJECT_API SPixelFrame : public SCompoundWidget
 {
 public:
@@ -217,7 +245,7 @@ private:
 	FMargin Padding;
 };
 
-/** A wooden plank button: lighter with a gold edge under the mouse, pressed in when clicked. */
+/** A brass plaque button: polished and glowing under the mouse, pressed in when clicked. */
 class INTROUNREALPROJECT_API SPixelButton : public SCompoundWidget
 {
 public:
@@ -227,9 +255,9 @@ public:
 		, _Padding(FMargin(6.f, 3.f))
 	{}
 		SLATE_ARGUMENT(float, Scale)
-		/** Paint on the planks (white = bare wood). It may change, e.g. to light up the button of the page that is open. */
+		/** Tints the brass (white = plain brass). It may change, e.g. to light up the button of the page that is open. */
 		SLATE_ATTRIBUTE(FLinearColor, Tint)
-		/** Art pixels between the frame and the content. */
+		/** Design units between the frame and the content. */
 		SLATE_ARGUMENT(FMargin, Padding)
 		SLATE_EVENT(FOnClicked, OnClicked)
 		SLATE_DEFAULT_SLOT(FArguments, Content)
@@ -252,7 +280,7 @@ private:
 	FMargin Padding;
 };
 
-/** One of the pixel icons. */
+/** One of the icons. */
 class INTROUNREALPROJECT_API SPixelIcon : public SLeafWidget
 {
 public:
@@ -278,10 +306,9 @@ private:
 
 /**
  * The same content built at a few sizes, biggest first: shows the first that fits the height it is given (the last
- * when none does), so a board that would run out of room shrinks by whole pixel steps instead of spilling its text
- * over its frame. Pixel art cannot simply be scaled down: its pixels would come out uneven. Each version is laid out
- * at its own height, at the top; the panel asks for the first version's size. ByWidth: the first that fits the width
- * instead (a row of buttons), laid out over the whole of the panel, which asks for the size of the one last shown.
+ * when none does). Each version is laid out at its own height, at the top; the panel asks for the first version's
+ * size. ByWidth: the first that fits the width instead (a row of buttons), laid out over the whole of the panel, which
+ * asks for the size of the one last shown.
  */
 class INTROUNREALPROJECT_API SPixelFit : public SPanel
 {
@@ -304,8 +331,8 @@ private:
 };
 
 /**
- * A slider in the pixel style: a groove in the board, gold up to the value, a coin to drag. Value is 0..1; clicking
- * or dragging anywhere on it moves the coin there.
+ * A slider: a groove cut in the board, brass up to the value, a gold coin to drag. Value is 0..1; clicking or dragging
+ * anywhere on it moves the coin there.
  */
 class INTROUNREALPROJECT_API SPixelSlider : public SLeafWidget
 {
@@ -313,7 +340,7 @@ public:
 	SLATE_BEGIN_ARGS(SPixelSlider) : _Scale(4.f) {}
 		SLATE_ATTRIBUTE(float, Value)
 		SLATE_ARGUMENT(TFunction<void(float)>, OnChanged)
-		/** Art size (the groove is 14 art pixels tall). */
+		/** Size (the slider is 14 design units tall). */
 		SLATE_ARGUMENT(float, Scale)
 	SLATE_END_ARGS()
 
@@ -335,7 +362,7 @@ private:
 	bool bDragging = false;
 };
 
-/** A square of colour in a little wooden frame, to pick (gold frame when Selected, lighter under the mouse). */
+/** A square of colour in a little frame, to pick (brass when Selected, lighter under the mouse). */
 class INTROUNREALPROJECT_API SPixelSwatch : public SLeafWidget
 {
 public:

@@ -1,272 +1,48 @@
 #include "OceanPixelUI.h"
 
-#include "OceanTitleArt.h"
-
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
 #include "Engine/UserInterfaceSettings.h"
+#include "Fonts/CompositeFont.h"
+#include "Fonts/FontMeasure.h"
+#include "Framework/Application/SlateApplication.h"
+#include "HAL/PlatformMisc.h"
+#include "Misc/Paths.h"
 #include "Rendering/DrawElements.h"
+#include "Rendering/SlateRenderer.h"
 #include "Styling/CoreStyle.h"
 #include "TextureResource.h"
 #include "UObject/Package.h"
 #include "Widgets/Input/SButton.h"
 
-// Everything here is drawn in fine pixels: one art pixel per screen pixel (two on a 4K screen). The sizes callers
-// ask for (Scale) are the old chunky sizes; the art is made at that size with Res(Scale) times as many pixels.
+// The captain's-cabin look: every piece of art is made here in code, at the resolution it is shown (K screen pixels
+// per design unit), smooth and anti-aliased, and drawn one texel to one screen pixel so it stays sharp.
 
 namespace OceanPixelUI
 {
 namespace
 {
-	// ------------------------------------------------------------------------------------------------
-	// The font's design: 5 x 7 capitals and digits, lower case with descenders, 9 rows in all. Each glyph is its
-	// rows separated by '|', '#' = ink; the width is the first row's. It is drawn 2, 3 or 4 times finer than this,
-	// smoothed with the Scale2x / Scale3x pixel-art scalers (round curves and clean diagonals instead of steps).
-	// ------------------------------------------------------------------------------------------------
-
-	constexpr int32 GlyphH = 9;
-	constexpr int32 LineGap = 2;
-	constexpr int32 AtlasCols = 16, AtlasRows = 6;
-
-	constexpr int32 NumGlyphs = 96; // ASCII 32..126, then the degree sign
-
-	const TCHAR* const GlyphRows[NumGlyphs] = {
-		TEXT("...|...|...|...|...|...|..."),                                   // space
-		TEXT("#|#|#|#|#|.|#"),                                                 // !
-		TEXT("#.#|#.#|...|...|...|...|..."),                                   // "
-		TEXT(".#.#.|.#.#.|#####|.#.#.|#####|.#.#.|.#.#."),                     // #
-		TEXT("..#..|.####|#.#..|.###.|..#.#|####.|..#.."),                     // $
-		TEXT("##...|##..#|...#.|..#..|.#...|#..##|...##"),                     // %
-		TEXT(".##..|#..#.|#.#..|.#...|#.#.#|#..#.|.##.#"),                     // &
-		TEXT("#|#|.|.|.|.|."),                                                 // '
-		TEXT(".#|#.|#.|#.|#.|#.|.#"),                                          // (
-		TEXT("#.|.#|.#|.#|.#|.#|#."),                                          // )
-		TEXT(".....|#.#.#|.###.|#####|.###.|#.#.#|....."),                     // *
-		TEXT(".....|..#..|..#..|#####|..#..|..#..|....."),                     // +
-		TEXT("..|..|..|..|..|.#|.#|#."),                                       // ,
-		TEXT("....|....|....|####|....|....|...."),                            // -
-		TEXT(".|.|.|.|.|.|#"),                                                 // .
-		TEXT("....#|....#|...#.|..#..|.#...|#....|#...."),                     // /
-		TEXT(".###.|#...#|#..##|#.#.#|##..#|#...#|.###."),                     // 0
-		TEXT(".#.|##.|.#.|.#.|.#.|.#.|###"),                                   // 1
-		TEXT(".###.|#...#|....#|...#.|..#..|.#...|#####"),                     // 2
-		TEXT("####.|....#|....#|.###.|....#|....#|####."),                     // 3
-		TEXT("...#.|..##.|.#.#.|#..#.|#####|...#.|...#."),                     // 4
-		TEXT("#####|#....|####.|....#|....#|#...#|.###."),                     // 5
-		TEXT("..##.|.#...|#....|####.|#...#|#...#|.###."),                     // 6
-		TEXT("#####|....#|...#.|..#..|.#...|.#...|.#..."),                     // 7
-		TEXT(".###.|#...#|#...#|.###.|#...#|#...#|.###."),                     // 8
-		TEXT(".###.|#...#|#...#|.####|....#|...#.|.##.."),                     // 9
-		TEXT(".|.|#|.|.|#|."),                                                 // :
-		TEXT("..|..|.#|..|..|.#|.#|#."),                                       // ;
-		TEXT("...#|..#.|.#..|#...|.#..|..#.|...#"),                            // <
-		TEXT("....|....|####|....|####|....|...."),                            // =
-		TEXT("#...|.#..|..#.|...#|..#.|.#..|#..."),                            // >
-		TEXT(".###.|#...#|....#|...#.|..#..|.....|..#.."),                     // ?
-		TEXT(".###.|#...#|#.###|#.#.#|#.###|#....|.###."),                     // @
-		TEXT(".###.|#...#|#...#|#####|#...#|#...#|#...#"),                     // A
-		TEXT("####.|#...#|#...#|####.|#...#|#...#|####."),                     // B
-		TEXT(".###.|#...#|#....|#....|#....|#...#|.###."),                     // C
-		TEXT("####.|#...#|#...#|#...#|#...#|#...#|####."),                     // D
-		TEXT("#####|#....|#....|####.|#....|#....|#####"),                     // E
-		TEXT("#####|#....|#....|####.|#....|#....|#...."),                     // F
-		TEXT(".###.|#...#|#....|#.###|#...#|#...#|.####"),                     // G
-		TEXT("#...#|#...#|#...#|#####|#...#|#...#|#...#"),                     // H
-		TEXT("###|.#.|.#.|.#.|.#.|.#.|###"),                                   // I
-		TEXT("..###|...#.|...#.|...#.|...#.|#..#.|.##.."),                     // J
-		TEXT("#...#|#..#.|#.#..|##...|#.#..|#..#.|#...#"),                     // K
-		TEXT("#....|#....|#....|#....|#....|#....|#####"),                     // L
-		TEXT("#...#|##.##|#.#.#|#.#.#|#...#|#...#|#...#"),                     // M
-		TEXT("#...#|#...#|##..#|#.#.#|#..##|#...#|#...#"),                     // N
-		TEXT(".###.|#...#|#...#|#...#|#...#|#...#|.###."),                     // O
-		TEXT("####.|#...#|#...#|####.|#....|#....|#...."),                     // P
-		TEXT(".###.|#...#|#...#|#...#|#.#.#|#..#.|.##.#"),                     // Q
-		TEXT("####.|#...#|#...#|####.|#.#..|#..#.|#...#"),                     // R
-		TEXT(".####|#....|#....|.###.|....#|....#|####."),                     // S
-		TEXT("#####|..#..|..#..|..#..|..#..|..#..|..#.."),                     // T
-		TEXT("#...#|#...#|#...#|#...#|#...#|#...#|.###."),                     // U
-		TEXT("#...#|#...#|#...#|#...#|#...#|.#.#.|..#.."),                     // V
-		TEXT("#...#|#...#|#...#|#.#.#|#.#.#|#.#.#|.#.#."),                     // W
-		TEXT("#...#|#...#|.#.#.|..#..|.#.#.|#...#|#...#"),                     // X
-		TEXT("#...#|#...#|.#.#.|..#..|..#..|..#..|..#.."),                     // Y
-		TEXT("#####|....#|...#.|..#..|.#...|#....|#####"),                     // Z
-		TEXT("##|#.|#.|#.|#.|#.|##"),                                          // [
-		TEXT("#....|#....|.#...|..#..|...#.|....#|....#"),                     // backslash
-		TEXT("##|.#|.#|.#|.#|.#|##"),                                          // ]
-		TEXT("..#..|.#.#.|#...#|.....|.....|.....|....."),                     // ^
-		TEXT(".....|.....|.....|.....|.....|.....|.....|#####"),               // _
-		TEXT("#.|.#|..|..|..|..|.."),                                          // `
-		TEXT(".....|.....|.###.|....#|.####|#...#|.####"),                     // a
-		TEXT("#....|#....|####.|#...#|#...#|#...#|####."),                     // b
-		TEXT(".....|.....|.###.|#....|#....|#...#|.###."),                     // c
-		TEXT("....#|....#|.####|#...#|#...#|#...#|.####"),                     // d
-		TEXT(".....|.....|.###.|#...#|#####|#....|.###."),                     // e
-		TEXT("..##|.#..|####|.#..|.#..|.#..|.#.."),                            // f
-		TEXT(".....|.....|.####|#...#|#...#|#...#|.####|....#|.###."),         // g
-		TEXT("#....|#....|####.|#...#|#...#|#...#|#...#"),                     // h
-		TEXT(".#.|...|##.|.#.|.#.|.#.|###"),                                   // i
-		TEXT("...#|....|..##|...#|...#|...#|...#|#..#|.##."),                  // j
-		TEXT("#...|#...|#..#|#.#.|##..|#.#.|#..#"),                            // k
-		TEXT("##.|.#.|.#.|.#.|.#.|.#.|###"),                                   // l
-		TEXT(".....|.....|##.#.|#.#.#|#.#.#|#.#.#|#.#.#"),                     // m
-		TEXT(".....|.....|####.|#...#|#...#|#...#|#...#"),                     // n
-		TEXT(".....|.....|.###.|#...#|#...#|#...#|.###."),                     // o
-		TEXT(".....|.....|####.|#...#|#...#|#...#|####.|#....|#...."),         // p
-		TEXT(".....|.....|.####|#...#|#...#|#...#|.####|....#|....#"),         // q
-		TEXT(".....|.....|#.##.|##..#|#....|#....|#...."),                     // r
-		TEXT(".....|.....|.####|#....|.###.|....#|####."),                     // s
-		TEXT(".#..|.#..|####|.#..|.#..|.#..|..##"),                            // t
-		TEXT(".....|.....|#...#|#...#|#...#|#...#|.####"),                     // u
-		TEXT(".....|.....|#...#|#...#|#...#|.#.#.|..#.."),                     // v
-		TEXT(".....|.....|#...#|#...#|#.#.#|#.#.#|.#.#."),                     // w
-		TEXT(".....|.....|#...#|.#.#.|..#..|.#.#.|#...#"),                     // x
-		TEXT(".....|.....|#...#|#...#|#...#|#...#|.####|....#|.###."),         // y
-		TEXT(".....|.....|#####|...#.|..#..|.#...|#####"),                     // z
-		TEXT("..#|.#.|.#.|#..|.#.|.#.|..#"),                                   // {
-		TEXT("#|#|#|#|#|#|#"),                                                 // |
-		TEXT("#..|.#.|.#.|..#|.#.|.#.|#.."),                                   // }
-		TEXT(".....|.....|.#...|#.#.#|...#.|.....|....."),                     // ~
-		TEXT(".#.|#.#|.#.|...|...|...|..."),                                   // degree sign
-	};
-
-	int32 GlyphIndex(TCHAR C)
-	{
-		if (C == TCHAR(0xB0))
-		{
-			return 95; // the degree sign
-		}
-		return (C >= 32 && C < 127) ? C - 32 : int32('?') - 32;
-	}
-
-	// ------------------------------------------------------------------------------------------------
-	// Palette
-	// ------------------------------------------------------------------------------------------------
-
 	const FColor Clear(0, 0, 0, 0);
-	const FColor Outline(30, 16, 8);
-	const FColor HoleColor(34, 20, 12);
-	const FColor WoodRamp[8] = { FColor(44, 25, 11), FColor(66, 39, 17), FColor(90, 55, 25), FColor(116, 72, 34), FColor(142, 92, 46), FColor(170, 116, 62),
-		FColor(198, 144, 84), FColor(224, 174, 112) };
-	const FColor GoldRamp[6] = { FColor(96, 58, 14), FColor(150, 100, 24), FColor(204, 150, 40), FColor(236, 188, 62), FColor(252, 222, 118), FColor(255, 247, 200) };
-	const FColor ParchRamp[6] = { FColor(170, 132, 84), FColor(198, 166, 116), FColor(218, 194, 148), FColor(232, 214, 172), FColor(242, 228, 192), FColor(250, 240, 214) };
-	const FColor BoneRamp[5] = { FColor(96, 82, 62), FColor(150, 136, 110), FColor(200, 188, 160), FColor(234, 226, 202), FColor(252, 248, 234) };
-	const FColor RedRamp[5] = { FColor(84, 14, 10), FColor(130, 22, 14), FColor(182, 38, 26), FColor(222, 66, 44), FColor(248, 122, 92) };
-	const FColor RopeRamp[5] = { FColor(82, 56, 28), FColor(122, 88, 48), FColor(162, 124, 74), FColor(200, 162, 104), FColor(234, 202, 142) };
-	const FColor LeafRamp[5] = { FColor(18, 52, 22), FColor(34, 92, 36), FColor(62, 140, 52), FColor(112, 186, 70), FColor(180, 226, 120) };
-	const FColor CloudRamp[5] = { FColor(104, 118, 140), FColor(150, 164, 184), FColor(196, 206, 220), FColor(230, 236, 244), FColor(252, 253, 255) };
-	const FColor IronRamp[4] = { FColor(34, 30, 28), FColor(76, 70, 66), FColor(120, 114, 108), FColor(184, 180, 172) };
-
-	/** Ordered-dither threshold (4 x 4 Bayer matrix), the classic pixel-art way to blend two shades. */
-	float Bayer4(int32 X, int32 Y)
-	{
-		static const int32 M[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
-		return (M[(Y & 3) * 4 + (X & 3)] + 0.5f) / 16.f;
-	}
-
-	/** A shade from a ramp (V = 0 darkest .. 1 lightest), optionally dithered between neighbouring shades. */
-	template <int32 N>
-	FColor Pick(const FColor (&Ramp)[N], float V, int32 X = 0, int32 Y = 0, bool bDither = false)
-	{
-		const float F = FMath::Clamp(V, 0.f, 1.f) * (N - 1);
-		int32 I = FMath::FloorToInt32(F);
-		if (F - I > (bDither ? Bayer4(X, Y) : 0.5f))
-		{
-			++I;
-		}
-		return Ramp[FMath::Clamp(I, 0, N - 1)];
-	}
-
-	FColor WithAlpha(const FColor& C, float A)
-	{
-		return FColor(C.R, C.G, C.B, uint8(FMath::Clamp(A, 0.f, 255.f)));
-	}
-
-	/** Src over Dst. */
-	FColor Over(const FColor& Dst, const FColor& Src)
-	{
-		const float A = Src.A / 255.f, Da = Dst.A / 255.f;
-		const float Oa = A + Da * (1.f - A);
-		if (Oa <= 0.f)
-		{
-			return Clear;
-		}
-		auto Ch = [&](uint8 S, uint8 D) { return uint8(FMath::Clamp((S * A + D * Da * (1.f - A)) / Oa, 0.f, 255.f)); };
-		return FColor(Ch(Src.R, Dst.R), Ch(Src.G, Dst.G), Ch(Src.B, Dst.B), uint8(Oa * 255.f + 0.5f));
-	}
-
-	uint32 PixHash(int32 X, int32 Y, uint32 Salt)
-	{
-		uint32 H = uint32(X) * 374761393u + uint32(Y) * 668265263u + Salt * 2246822519u;
-		H = (H ^ (H >> 13)) * 1274126177u;
-		return H ^ (H >> 16);
-	}
-
-	float Hash01(int32 X, int32 Y, uint32 Salt)
-	{
-		return float(PixHash(X, Y, Salt) & 0xFFFFFFu) / float(0x1000000);
-	}
-
-	int32 Wrap(int32 V, int32 N)
-	{
-		return ((V % N) + N) % N;
-	}
-
-	/** Smooth value noise along a line, repeating every Period (a multiple of Step, the lattice spacing). -1..1 */
-	float Noise1(float S, int32 Step, int32 Period, uint32 Salt)
-	{
-		const int32 Cells = FMath::Max(1, Period / Step);
-		const float X = S / Step;
-		const int32 X0 = FMath::FloorToInt32(X);
-		const float F = X - X0;
-		const float U = F * F * (3.f - 2.f * F);
-		return FMath::Lerp(Hash01(Wrap(X0, Cells), 0, Salt), Hash01(Wrap(X0 + 1, Cells), 0, Salt), U) * 2.f - 1.f;
-	}
-
-	/** Smooth value noise on a plane, repeating every PeriodX by PeriodY. -1..1 */
-	float Noise2(float X, float Y, int32 Step, int32 PeriodX, int32 PeriodY, uint32 Salt)
-	{
-		const int32 Cx = FMath::Max(1, PeriodX / Step), Cy = FMath::Max(1, PeriodY / Step);
-		const float Fx = X / Step, Fy = Y / Step;
-		const int32 X0 = FMath::FloorToInt32(Fx), Y0 = FMath::FloorToInt32(Fy);
-		float Tx = Fx - X0, Ty = Fy - Y0;
-		Tx = Tx * Tx * (3.f - 2.f * Tx);
-		Ty = Ty * Ty * (3.f - 2.f * Ty);
-		auto H = [&](int32 I, int32 J) { return Hash01(Wrap(I, Cx), Wrap(J, Cy), Salt); };
-		return FMath::Lerp(FMath::Lerp(H(X0, Y0), H(X0 + 1, Y0), Tx), FMath::Lerp(H(X0, Y0 + 1), H(X0 + 1, Y0 + 1), Tx), Ty) * 2.f - 1.f;
-	}
-
-	float Fbm2(float X, float Y, int32 Step, int32 PeriodX, int32 PeriodY, uint32 Salt, int32 Octaves)
-	{
-		float Sum = 0.f, Amp = 1.f, Norm = 0.f;
-		for (int32 o = 0; o < Octaves && Step >= 1; ++o)
-		{
-			Sum += Noise2(X, Y, Step, PeriodX, PeriodY, Salt + o * 101u) * Amp;
-			Norm += Amp;
-			Amp *= 0.5f;
-			Step /= 2;
-		}
-		return Norm > 0.f ? Sum / Norm : 0.f;
-	}
 
 	// ------------------------------------------------------------------------------------------------
-	// Images, textures and brushes
+	// Images and textures
 	// ------------------------------------------------------------------------------------------------
 
 	struct FImage
 	{
 		int32 W = 0, H = 0;
 		TArray<FColor> P;
+
 		FImage() = default;
 		FImage(int32 InW, int32 InH) : W(FMath::Max(InW, 1)), H(FMath::Max(InH, 1)) { P.Init(Clear, W * H); }
-		bool In(int32 X, int32 Y) const { return X >= 0 && Y >= 0 && X < W && Y < H; }
-		void Set(int32 X, int32 Y, const FColor& C) { if (In(X, Y)) { P[Y * W + X] = C; } }
-		FColor Get(int32 X, int32 Y) const { return In(X, Y) ? P[Y * W + X] : Clear; }
+		void Set(int32 X, int32 Y, const FColor& C) { if (X >= 0 && Y >= 0 && X < W && Y < H) { P[Y * W + X] = C; } }
+		FColor Get(int32 X, int32 Y) const { return (X >= 0 && Y >= 0 && X < W && Y < H) ? P[Y * W + X] : Clear; }
 	};
 
-	UTexture2D* MakeTexture(const FImage& Img, const FString& Name)
+	UTexture2D* MakeTexture(const FImage& Img, const TCHAR* Name, bool bWrap)
 	{
-		const FName Unique = MakeUniqueObjectName(GetTransientPackage(), UTexture2D::StaticClass(), FName(*Name));
+		const FName Unique = MakeUniqueObjectName(GetTransientPackage(), UTexture2D::StaticClass(), FName(Name));
 		UTexture2D* T = UTexture2D::CreateTransient(Img.W, Img.H, PF_B8G8R8A8, Unique);
 		if (!T)
 		{
@@ -276,623 +52,96 @@ namespace
 		void* Data = Mip.BulkData.Lock(LOCK_READ_WRITE);
 		FMemory::Memcpy(Data, Img.P.GetData(), Img.P.Num() * sizeof(FColor));
 		Mip.BulkData.Unlock();
-		// Square, sharp pixels.
-		T->Filter = TF_Nearest;
+		T->Filter = TF_Bilinear;
 		T->SRGB = true;
-		T->LODGroup = TEXTUREGROUP_Pixels2D;
-		T->AddressX = TA_Wrap;
-		T->AddressY = TA_Wrap;
+		T->LODGroup = TEXTUREGROUP_UI;
+		T->AddressX = bWrap ? TA_Wrap : TA_Clamp;
+		T->AddressY = bWrap ? TA_Wrap : TA_Clamp;
 		T->UpdateResource();
 		T->AddToRoot();
 		return T;
 	}
 
-	FSlateBrush ImageBrush(UTexture2D* Tex, const FImage& Img, ESlateBrushTileType::Type Tiling = ESlateBrushTileType::NoTile)
+	/** A brush over a whole image (Box: nine-slice with these margins, as shares of the image). */
+	FSlateBrush ImageBrush(UTexture2D* Tex, const FImage& Img, ESlateBrushDrawType::Type DrawAs = ESlateBrushDrawType::Image, const FMargin& Margin = FMargin(0.f),
+		ESlateBrushTileType::Type Tiling = ESlateBrushTileType::NoTile)
 	{
 		FSlateBrush B;
 		B.SetResourceObject(Tex);
-		B.DrawAs = ESlateBrushDrawType::Image;
+		B.DrawAs = DrawAs;
+		B.Margin = Margin;
 		B.Tiling = Tiling;
 		B.ImageSize = FVector2D(Img.W, Img.H);
 		return B;
 	}
 
 	// ------------------------------------------------------------------------------------------------
-	// Wood, parchment and rope
+	// Colour and shape helpers
 	// ------------------------------------------------------------------------------------------------
 
-	/** Grain along a board: wavy streaks of darker and lighter wood and the odd fleck. -1 (dark) .. 1 (light). */
-	float BoardGrain(int32 Salt, int32 D, int32 S, int32 Period, int32 Step)
+	float Sat(float V) { return FMath::Clamp(V, 0.f, 1.f); }
+
+	FColor Mix(const FColor& A, const FColor& B, float T)
 	{
-		const float Phase = 2.f * PI * S / Period;
-		const float Row = D + 1.3f * FMath::Sin(Phase * 2.f + Salt * 1.7f) + 0.6f * FMath::Sin(Phase * 5.f + D * 0.37f);
-		const int32 Ri = FMath::FloorToInt32(Row);
-		const float N = Noise1(float(S), Step, Period, uint32(Ri * 131 + Salt * 17 + 5));
-		float G = 0.f;
-		if (N > 0.4f)
-		{
-			G = -1.f;
-		}
-		else if (N < -0.62f)
-		{
-			G = 0.7f;
-		}
-		if (Hash01(S, D, 991u + uint32(Salt)) < 0.03f)
-		{
-			G -= 0.6f;
-		}
-		return G;
+		T = Sat(T);
+		auto L = [T](uint8 X, uint8 Y) { return uint8(FMath::RoundToInt32(FMath::Lerp(float(X), float(Y), T))); };
+		return FColor(L(A.R, B.R), L(A.G, B.G), L(A.B, B.B), L(A.A, B.A));
 	}
 
-	/** Parchment that tiles: mottled, with fibres and specks. */
-	FImage ParchmentImage()
+	template <int32 N>
+	FColor Ramp(const FColor (&Stops)[N], float T)
 	{
-		constexpr int32 S = 128;
-		FImage Img(S, S);
-		for (int32 Y = 0; Y < S; ++Y)
-		{
-			for (int32 X = 0; X < S; ++X)
-			{
-				float V = 0.66f + 0.2f * Fbm2(float(X), float(Y), 32, S, S, 11u, 3) + 0.05f * Noise2(float(X), float(Y), 4, S, S, 23u);
-				// Fibres: short streaks running across.
-				if (Noise1(float(X), 8, S, uint32(Y * 7 + 3)) > 0.62f)
-				{
-					V -= 0.1f;
-				}
-				const float H = Hash01(X, Y, 5u);
-				if (H < 0.004f)
-				{
-					V = 0.08f; // a speck of dirt
-				}
-				else if (H > 0.996f)
-				{
-					V += 0.15f;
-				}
-				Img.Set(X, Y, Pick(ParchRamp, V, X, Y, true));
-			}
-		}
-		return Img;
+		const float S = Sat(T) * (N - 1);
+		const int32 I = FMath::Min(FMath::FloorToInt32(S), N - 2);
+		return Mix(Stops[I], Stops[I + 1], S - I);
 	}
 
-	/** Board height of the planks for art K times finer than the old design. */
-	int32 PlankBoardHeight(int32 K)
+	FColor WithAlpha(FColor C, float A)
 	{
-		return FMath::Max(6, FMath::RoundToInt32(7.5f * K));
+		C.A = uint8(FMath::RoundToInt32(Sat(A) * float(C.A)));
+		return C;
 	}
 
-	/** Two rows of planks that tile, with butt joints, nails and knots. */
-	FImage PlanksImage(int32 K)
+	/** Top over Bottom (straight alpha). */
+	FColor Over(const FColor& Top, const FColor& Bottom)
 	{
-		const int32 Bh = PlankBoardHeight(K);
-		constexpr int32 W = 128;
-		FImage Img(W, Bh * 2);
-		for (int32 Y = 0; Y < Bh * 2; ++Y)
+		const float Ta = Top.A / 255.f, Ba = Bottom.A / 255.f;
+		const float Oa = Ta + Ba * (1.f - Ta);
+		if (Oa <= 0.f)
 		{
-			const int32 Bi = Y / Bh, Yb = Y % Bh;
-			const int32 Joint = Bi == 0 ? 37 : 101;
-			for (int32 X = 0; X < W; ++X)
-			{
-				float V;
-				if (Yb == 0)
-				{
-					V = 0.74f; // the top edge of a board catches the light
-				}
-				else if (Yb == Bh - 1)
-				{
-					V = 0.02f; // the gap below it
-				}
-				else if (Yb == Bh - 2)
-				{
-					V = 0.3f;
-				}
-				else
-				{
-					V = (Bi == 0 ? 0.54f : 0.47f) + 0.17f * BoardGrain(Bi + 3, Yb, X, W, 8);
-					// A knot.
-					const float Kx = (Bi == 0 ? 84.f : 22.f), Ky = Bh * 0.5f;
-					const float Kd = FMath::Square((X + 0.5f - Kx) / (1.6f * K)) + FMath::Square((Yb + 0.5f - Ky) / (0.8f * K));
-					if (Kd < 1.f)
-					{
-						V = Kd < 0.35f ? 0.1f : 0.26f;
-					}
-				}
-				if (Yb < Bh - 1)
-				{
-					if (X == Joint)
-					{
-						V = 0.04f; // the end of a board
-					}
-					else if (X == Joint + 1)
-					{
-						V = FMath::Max(V, 0.68f);
-					}
-				}
-				Img.Set(X, Y, Pick(WoodRamp, V, X, Y));
-			}
-			// Nails either side of the joint.
-			const int32 Nr = FMath::Max(1, K / 2);
-			for (const int32 Nx : { Joint - 2 - Nr, Joint + 3 + Nr })
-			{
-				for (const int32 Ny : { Bi * Bh + Bh / 4, Bi * Bh + (Bh * 3) / 4 - 1 })
-				{
-					for (int32 Dy = -Nr; Dy <= Nr; ++Dy)
-					{
-						for (int32 Dx = -Nr; Dx <= Nr; ++Dx)
-						{
-							if (Dx * Dx + Dy * Dy <= Nr * Nr + (Nr > 1 ? 1 : 0))
-							{
-								const bool bLit = Dx < 0 && Dy < 0;
-								Img.Set(Wrap(Nx + Dx, W), Ny + Dy, bLit ? IronRamp[3] : (Dx + Dy > 0 ? IronRamp[0] : IronRamp[1]));
-							}
-						}
-					}
-				}
-			}
-		}
-		return Img;
-	}
-
-	/** The dark, see-through board behind the debug screen. */
-	FImage LogBoardImage()
-	{
-		constexpr int32 W = 128, Bh = 16;
-		FImage Img(W, Bh * 2);
-		for (int32 Y = 0; Y < Bh * 2; ++Y)
-		{
-			const int32 Bi = Y / Bh, Yb = Y % Bh;
-			for (int32 X = 0; X < W; ++X)
-			{
-				float V = 0.5f + 0.35f * BoardGrain(Bi + 7, Yb, X, W, 8);
-				if (Yb == Bh - 1)
-				{
-					V = 0.f;
-				}
-				else if (Yb == 0)
-				{
-					V = 0.8f;
-				}
-				const FColor Dark(16, 10, 6), Light(46, 31, 19);
-				const float T = FMath::Clamp(V, 0.f, 1.f);
-				Img.Set(X, Y, FColor(uint8(FMath::Lerp(float(Dark.R), float(Light.R), T)), uint8(FMath::Lerp(float(Dark.G), float(Light.G), T)),
-					uint8(FMath::Lerp(float(Dark.B), float(Light.B), T)), uint8(FMath::Lerp(214.f, 188.f, T))));
-			}
-		}
-		return Img;
-	}
-
-	/** Twisted three-strand rope that tiles along its length, H pixels thick. */
-	FImage RopeImage(int32 K)
-	{
-		const int32 H = 5 * K;
-		const int32 P = 2 * K + 1; // pixels per strand along the rope
-		const int32 W = P * 4;
-		FImage Img(W, H);
-		for (int32 Y = 0; Y < H; ++Y)
-		{
-			for (int32 X = 0; X < W; ++X)
-			{
-				const float Yc = (Y + 0.5f) / H;
-				const float Ph = (X + Y * 0.9f) / P;
-				const float F = Ph - FMath::FloorToFloat(Ph);
-				const float Half = 0.36f + 0.08f * FMath::Sin(PI * F);
-				const float Dy = FMath::Abs(Yc - 0.5f);
-				if (Dy > Half + 1.f / H)
-				{
-					continue;
-				}
-				if (Dy > Half)
-				{
-					Img.Set(X, Y, Outline);
-					continue;
-				}
-				float V = (0.15f + 0.85f * FMath::Sin(PI * F)) * (1.15f - 0.6f * Yc);
-				if (F < 0.12f)
-				{
-					V = 0.02f; // the groove between two strands
-				}
-				Img.Set(X, Y, Pick(RopeRamp, V));
-			}
-		}
-		return Img;
-	}
-
-	// ------------------------------------------------------------------------------------------------
-	// Frames: each is drawn as a virtual frame one edge tile long on every side, then cut into a corner
-	// texture (all four corners) and four edge textures that tile along their length.
-	// ------------------------------------------------------------------------------------------------
-
-	struct FFrameArt
-	{
-		FSlateBrush Corner;
-		FSlateBrush Edge[4]; // top, bottom, left, right
-		FSlateBrush Fill;
-		FIntPoint CornerSize = FIntPoint(1, 1);
-		int32 Border[4] = { 0, 0, 0, 0 }; // left, top, right, bottom (fine pixels)
-		int32 EdgeTile = 1;
-		FIntPoint FillSize = FIntPoint(1, 1);
-		FMargin FillInset; // fine pixels
-	};
-
-	FFrameArt BuildFrameArt(const FString& Name, int32 Lb, int32 Tb, int32 Rb, int32 Bb, int32 E, TFunctionRef<FColor(int32, int32, int32, int32)> Pixel,
-		const FImage& FillImg, UTexture2D* FillTex, const FMargin& FillInset)
-	{
-		const int32 VW = Lb + E + Rb, VH = Tb + E + Bb;
-		FImage V(VW, VH);
-		for (int32 Y = 0; Y < VH; ++Y)
-		{
-			for (int32 X = 0; X < VW; ++X)
-			{
-				if (X < Lb || X >= Lb + E || Y < Tb || Y >= Tb + E)
-				{
-					V.Set(X, Y, Pixel(X, Y, VW, VH));
-				}
-			}
-		}
-		FImage Corner(Lb + Rb, Tb + Bb), Top(E, Tb), Bottom(E, Bb), Left(Lb, E), Right(Rb, E);
-		for (int32 Y = 0; Y < Tb + Bb; ++Y)
-		{
-			for (int32 X = 0; X < Lb + Rb; ++X)
-			{
-				Corner.Set(X, Y, V.Get(X < Lb ? X : VW - Rb + (X - Lb), Y < Tb ? Y : VH - Bb + (Y - Tb)));
-			}
-		}
-		for (int32 X = 0; X < E; ++X)
-		{
-			for (int32 Y = 0; Y < Tb; ++Y) { Top.Set(X, Y, V.Get(Lb + X, Y)); }
-			for (int32 Y = 0; Y < Bb; ++Y) { Bottom.Set(X, Y, V.Get(Lb + X, VH - Bb + Y)); }
-		}
-		for (int32 Y = 0; Y < E; ++Y)
-		{
-			for (int32 X = 0; X < Lb; ++X) { Left.Set(X, Y, V.Get(X, Tb + Y)); }
-			for (int32 X = 0; X < Rb; ++X) { Right.Set(X, Y, V.Get(VW - Rb + X, Tb + Y)); }
-		}
-		FFrameArt A;
-		A.Corner = ImageBrush(MakeTexture(Corner, Name + TEXT("_Corners")), Corner);
-		A.Edge[0] = ImageBrush(MakeTexture(Top, Name + TEXT("_Top")), Top, ESlateBrushTileType::Horizontal);
-		A.Edge[1] = ImageBrush(MakeTexture(Bottom, Name + TEXT("_Bottom")), Bottom, ESlateBrushTileType::Horizontal);
-		A.Edge[2] = ImageBrush(MakeTexture(Left, Name + TEXT("_Left")), Left, ESlateBrushTileType::Vertical);
-		A.Edge[3] = ImageBrush(MakeTexture(Right, Name + TEXT("_Right")), Right, ESlateBrushTileType::Vertical);
-		A.Fill = ImageBrush(FillTex, FillImg, ESlateBrushTileType::Both);
-		A.CornerSize = FIntPoint(Lb + Rb, Tb + Bb);
-		A.Border[0] = Lb;
-		A.Border[1] = Tb;
-		A.Border[2] = Rb;
-		A.Border[3] = Bb;
-		A.EdgeTile = E;
-		A.FillSize = FIntPoint(FillImg.W, FillImg.H);
-		A.FillInset = FillInset;
-		return A;
-	}
-
-	/** The gold bracket over a corner of the menu frame (U, V: from the corner's two outer edges). */
-	bool CornerPlate(int32 U, int32 V, int32 B)
-	{
-		if (U < 0 || V < 0 || U >= B || V >= B)
-		{
-			return false;
-		}
-		const int32 Aw = FMath::Max(3, FMath::RoundToInt32(B * 0.44f));
-		const float Mid = (1 + Aw) * 0.5f;
-		auto Arm = [&](int32 Along, int32 Across)
-		{
-			return Across >= 1 && Across <= Aw && Along >= 1 && Along + 0.5f <= (B - 1.5f) - FMath::Abs(Across - Mid) * 1.1f;
-		};
-		return Arm(U, V) || Arm(V, U);
-	}
-
-	/**
-	 * The wooden frame of the menu: a moulding with a rounded outer edge, a flat face with grain, a groove and a bead,
-	 * mitred at the corners under gold brackets with rivets; it casts a soft shadow onto what it frames.
-	 */
-	FColor PanelPixel(int32 X, int32 Y, int32 VW, int32 VH, int32 K, int32 E)
-	{
-		const int32 B = 8 * K;
-		const int32 DL = X, DR = VW - 1 - X, DT = Y, DB = VH - 1 - Y;
-		const int32 U = FMath::Min(DL, DR), V = FMath::Min(DT, DB);
-		const int32 InnerLine = B - K - 1;
-		auto Plate = [&](int32 Px, int32 Py)
-		{
-			return Px >= 0 && Py >= 0 && Px < VW && Py < VH && CornerPlate(FMath::Min(Px, VW - 1 - Px), FMath::Min(Py, VH - 1 - Py), B);
-		};
-		if (U < B && V < B)
-		{
-			if (Plate(X, Y))
-			{
-				const bool Up = Plate(X, Y - 1), Lf = Plate(X - 1, Y), Dn = Plate(X, Y + 1), Rt = Plate(X + 1, Y);
-				FColor C;
-				if (!Up && !Lf)
-				{
-					C = GoldRamp[5];
-				}
-				else if (!Up || !Lf)
-				{
-					C = GoldRamp[4];
-				}
-				else if (!Dn || !Rt)
-				{
-					C = GoldRamp[1];
-				}
-				else if (!Plate(X, Y + 2) || !Plate(X + 2, Y))
-				{
-					C = GoldRamp[2];
-				}
-				else
-				{
-					C = Pick(GoldRamp, 0.7f - 0.32f * float(U + V) / (2.f * B), X, Y, true);
-				}
-				// Rivets: domed, lit from the top left.
-				const int32 Aw = FMath::Max(3, FMath::RoundToInt32(B * 0.44f));
-				const float Mid = (1 + Aw) * 0.5f;
-				const float Rr = FMath::Max(1.2f, K * 0.9f);
-				const FVector2f Rivets[3] = { FVector2f(Mid, Mid), FVector2f(B - 2.f - Aw * 0.8f, Mid), FVector2f(Mid, B - 2.f - Aw * 0.8f) };
-				for (const FVector2f& Rv : Rivets)
-				{
-					const float Du = U + 0.5f - Rv.X, Dv = V + 0.5f - Rv.Y;
-					const float Dist = FMath::Sqrt(Du * Du + Dv * Dv);
-					if (Dist <= Rr)
-					{
-						const float Dx = DL <= DR ? Du : -Du, Dy = DT <= DB ? Dv : -Dv; // as seen on screen
-						C = Dist > Rr - 0.85f ? GoldRamp[0] : (Dx + Dy < -Rr * 0.25f ? GoldRamp[5] : GoldRamp[3]);
-					}
-				}
-				return C;
-			}
-			for (int32 Dy = -1; Dy <= 1; ++Dy)
-			{
-				for (int32 Dx = -1; Dx <= 1; ++Dx)
-				{
-					if ((Dx || Dy) && Plate(X + Dx, Y + Dy))
-					{
-						return Outline;
-					}
-				}
-			}
-		}
-		// The board this pixel is on (the nearer edge), and where along it.
-		int32 Side, D, S;
-		if (V < U || (V == U && (U < 1 || U >= InnerLine)))
-		{
-			Side = DT <= DB ? 0 : 1;
-			D = V;
-			S = X - B;
-		}
-		else if (U < V)
-		{
-			Side = DL <= DR ? 2 : 3;
-			D = U;
-			S = Y - B;
-		}
-		else
-		{
-			return WoodRamp[0]; // the mitre joint
-		}
-		S = Wrap(S, E);
-		const float Lit = Side == 0 ? 1.f : (Side == 2 ? 0.6f : (Side == 3 ? -0.6f : -1.f)); // light from the top left
-		const int32 BevelEnd = 1 + K;
-		const int32 BeadStart = InnerLine - (K + 1);
-		const int32 Groove = BeadStart - 2;
-		if (D <= 0 || D == InnerLine)
-		{
-			return Outline;
-		}
-		if (D > InnerLine)
-		{
-			// The frame's shadow on the parchment, below the top board and right of the left one.
-			if (Lit <= 0.f)
-			{
-				return Clear;
-			}
-			return FColor(20, 10, 4, uint8(FMath::Clamp((1.f - float(D - InnerLine - 1) / FMath::Max(K, 1)) * 130.f * Lit, 0.f, 255.f)));
-		}
-		const float G = BoardGrain(Side, D, S, E, 6);
-		float Val;
-		if (D < BevelEnd)
-		{
-			const float T = (D - 0.5f) / K; // 0 outside .. 1 inside
-			Val = 0.55f + 0.42f * Lit * (1.f - T) + 0.08f * G;
-		}
-		else if (D < Groove)
-		{
-			const float T = float(D - BevelEnd) / FMath::Max(Groove - BevelEnd, 1);
-			Val = 0.52f + 0.1f * Lit - 0.07f * T + 0.2f * G;
-			// A knot in each board.
-			const float Kx = Wrap(int32(E * 0.62f) + Side * 23, E) + 0.5f, Ky = (BevelEnd + Groove) * 0.5f;
-			const float Kd = FMath::Square((S + 0.5f - Kx) / (2.2f * K)) + FMath::Square((D + 0.5f - Ky) / FMath::Max(0.9f * K, 1.f));
-			if (Kd < 1.f)
-			{
-				Val = Kd < 0.3f ? 0.08f : 0.24f;
-			}
-		}
-		else if (D == Groove)
-		{
-			Val = 0.04f;
-		}
-		else if (D == Groove + 1)
-		{
-			Val = 0.5f + 0.32f * Lit;
-		}
-		else
-		{
-			const float T = (D - BeadStart + 0.5f) / FMath::Max(InnerLine - BeadStart, 1); // across the bead
-			Val = 0.5f + 0.4f * Lit * (1.f - 2.f * T) + 0.08f * G;
-		}
-		return Pick(WoodRamp, Val, X, Y);
-	}
-
-	/**
-	 * A wooden plank button's edge (the planks themselves are its fill): rounded corners, a bevel of light and shade
-	 * laid over the paint, and an iron nail in each corner. Kind 0 normal, 1 under the mouse (gold), 2 pressed in.
-	 */
-	FColor PlankPixel(int32 X, int32 Y, int32 VW, int32 VH, int32 K, int32 Kind)
-	{
-		const int32 B = 3 * K;
-		const int32 Rr = FMath::Min(5, K + 2);
-		const int32 DL = X, DR = VW - 1 - X, DT = Y, DB = VH - 1 - Y;
-		const int32 Ux = FMath::Min(DL, DR), Uy = FMath::Min(DT, DB);
-		int32 D;
-		FVector2f Nrm; // outward, on screen
-		if (Ux < Rr && Uy < Rr)
-		{
-			const float Cx = Rr - (Ux + 0.5f), Cy = Rr - (Uy + 0.5f);
-			const float R = FMath::Sqrt(Cx * Cx + Cy * Cy);
-			if (R > Rr)
-			{
-				return Clear;
-			}
-			D = FMath::FloorToInt32(Rr - R);
-			Nrm = FVector2f(DL <= DR ? -Cx : Cx, DT <= DB ? -Cy : Cy).GetSafeNormal();
-		}
-		else if (Ux < Uy)
-		{
-			D = Ux;
-			Nrm = FVector2f(DL <= DR ? -1.f : 1.f, 0.f);
-		}
-		else
-		{
-			D = Uy;
-			Nrm = FVector2f(0.f, DT <= DB ? -1.f : 1.f);
-		}
-		float Lit = -0.7071f * (Nrm.X + Nrm.Y);
-		if (Kind == 2)
-		{
-			Lit = -Lit;
-		}
-		if (D == 0)
-		{
-			return Kind == 1 ? GoldRamp[3] : Outline;
-		}
-		const int32 BevelW = FMath::Max(1, K - 1);
-		if (D <= BevelW)
-		{
-			const float Fade = 1.f - float(D - 1) / (BevelW + 0.5f);
-			if (Kind == 1 && Lit > 0.f)
-			{
-				return WithAlpha(GoldRamp[5], 210.f * Fade);
-			}
-			if (Lit > 0.15f)
-			{
-				return FColor(255, 240, 210, uint8(FMath::Clamp(125.f * Lit * Fade, 0.f, 255.f)));
-			}
-			if (Lit < -0.15f)
-			{
-				return FColor(20, 8, 2, uint8(FMath::Clamp(-155.f * Lit * Fade, 0.f, 255.f)));
-			}
 			return Clear;
 		}
-		// A nail in each corner.
-		const float Cn = B * 0.58f;
-		const float Rn = FMath::Max(1.2f, K * 0.6f);
-		const float Du = Ux + 0.5f - Cn, Dv = Uy + 0.5f - Cn;
-		const float Dn = FMath::Sqrt(Du * Du + Dv * Dv);
-		if (Dn <= Rn)
-		{
-			const float Dx = DL <= DR ? Du : -Du, Dy = DT <= DB ? Dv : -Dv;
-			if (Dn > Rn - 0.8f)
-			{
-				return IronRamp[0];
-			}
-			return Dx + Dy < 0.f ? IronRamp[3] : IronRamp[2];
-		}
-		return Clear;
+		auto Ch = [&](uint8 T, uint8 B) { return uint8(FMath::Clamp(FMath::RoundToInt32((T * Ta + B * Ba * (1.f - Ta)) / Oa), 0, 255)); };
+		return FColor(Ch(Top.R, Bottom.R), Ch(Top.G, Bottom.G), Ch(Top.B, Bottom.B), uint8(FMath::RoundToInt32(Oa * 255.f)));
 	}
 
-	/** A parchment scroll: rolled ends left and right (capped at the top), torn top and bottom edges. */
-	FColor ScrollPixel(int32 X, int32 Y, int32 VW, int32 VH, int32 K, int32 E)
+	FColor Shade(const FColor& C, float F)
 	{
-		const int32 Lw = 6 * K, Tb = 3 * K;
-		const bool bLeft = X < Lw, bRight = X >= VW - Lw;
-		const int32 Rw = Lw - 1; // the roll; the last column towards the sheet is the sheet's
-		const int32 Xi = bLeft ? X : X - (VW - Lw);
-		const int32 C = bLeft ? Xi : Xi - 1; // across the roll
-		const bool bSheetColumn = (bLeft && C >= Rw) || (bRight && C < 0) || (!bLeft && !bRight);
-		auto TornEdge = [&](int32 Row, uint32 Salt)
-		{
-			// Row = distance from the outer edge.
-			const int32 S = Wrap(X - Lw, E);
-			const int32 Ed = FMath::Clamp(FMath::RoundToInt32(K * (Noise1(float(S), 4, E, Salt) * 0.5f + 0.5f)), 0, K);
-			if (Row < Ed)
-			{
-				return Clear;
-			}
-			if (Row == Ed)
-			{
-				return FColor(122, 86, 48);
-			}
-			if (Row == Ed + 1)
-			{
-				return ParchRamp[1];
-			}
-			return Row < K ? ParchRamp[3] : Clear;
-		};
-		if (bSheetColumn)
-		{
-			if (Y < Tb)
-			{
-				return TornEdge(Y, 71u);
-			}
-			if (Y >= VH - Tb)
-			{
-				return TornEdge(VH - 1 - Y, 73u);
-			}
-			return Clear;
-		}
-		// The roll: a cylinder standing up, lit from the left. It ends in a cap at the top and a rounded end below.
-		const float Ex = Rw * 0.5f;
-		const float Ry = FMath::Max(1.2f, Tb * 0.42f);
-		const float CapY = Tb * 0.58f, FootY = VH - 1 - Tb * 0.58f + 0.5f;
-		auto InRoll = [&](int32 Cc, int32 Yy)
-		{
-			if (Cc < 0 || Cc >= Rw || Yy < 0 || Yy >= VH)
-			{
-				return false;
-			}
-			const float Dx = (Cc + 0.5f - Ex) / Ex;
-			if (Yy + 0.5f < CapY)
-			{
-				return Dx * Dx + FMath::Square((Yy + 0.5f - CapY) / Ry) <= 1.f;
-			}
-			if (Yy + 0.5f > FootY)
-			{
-				return Dx * Dx + FMath::Square((Yy + 0.5f - FootY) / Ry) <= 1.f;
-			}
-			return true;
-		};
-		if (!InRoll(C, Y))
-		{
-			return (InRoll(C - 1, Y) || InRoll(C + 1, Y) || InRoll(C, Y - 1) || InRoll(C, Y + 1)) ? Outline : Clear;
-		}
-		const bool bOuter = bLeft ? C == 0 : C == Rw - 1;
-		if (bOuter)
-		{
-			return Outline;
-		}
-		// The end of the roll, seen from above: the paper wound round itself.
-		if (Y + 0.5f < CapY + Ry * 0.35f)
-		{
-			const float Dx = (C + 0.5f - Ex) / Ex, Dy = (Y + 0.5f - CapY) / Ry;
-			const float Rad = FMath::Sqrt(Dx * Dx + Dy * Dy);
-			if (Rad < 0.92f)
-			{
-				return Rad > 0.45f && Rad < 0.62f ? ParchRamp[0] : (Rad < 0.25f ? ParchRamp[0] : ParchRamp[2]);
-			}
-		}
-		const bool bJunction = bLeft ? C == Rw - 1 : C == 0;
-		if (bJunction)
-		{
-			return ParchRamp[0];
-		}
-		const float U = (C + 0.5f) / Rw;
-		float Val = 0.3f + 0.75f * (1.f - FMath::Abs(U - 0.36f) * 1.7f);
-		if (FMath::Abs(U - 0.74f) < 0.5f / Rw)
-		{
-			Val -= 0.25f; // the edge of the sheet wound round the roll
-		}
-		return Pick(ParchRamp, Val, X, Y, true);
+		auto S = [F](uint8 V) { return uint8(FMath::Clamp(FMath::RoundToInt32(V * F), 0, 255)); };
+		return FColor(S(C.R), S(C.G), S(C.B), C.A);
 	}
 
-	// ------------------------------------------------------------------------------------------------
-	// Icons, drawn from distance fields at the size they are shown, shaded and outlined like pixel art
-	// ------------------------------------------------------------------------------------------------
+	/** How much of a pixel a shape covers, from its signed distance in pixels (negative inside). */
+	float Cover(float DistPx) { return Sat(0.5f - DistPx); }
+
+	uint32 Hash(int32 X, int32 Y, int32 S)
+	{
+		uint32 H = uint32(X) * 374761393u + uint32(Y) * 668265263u + uint32(S) * 2246822519u;
+		H = (H ^ (H >> 13)) * 1274126177u;
+		return H ^ (H >> 16);
+	}
+
+	float Rand01(int32 X, int32 Y, int32 S) { return float(Hash(X, Y, S) & 0xFFFFFFu) / float(0xFFFFFF); }
+
+	/** Smooth value noise on a lattice that repeats every PeriodX x PeriodY cells (so the image tiles). */
+	float Noise(float X, float Y, int32 PeriodX, int32 PeriodY, int32 Seed)
+	{
+		const int32 X0 = FMath::FloorToInt32(X), Y0 = FMath::FloorToInt32(Y);
+		const float Fx = X - X0, Fy = Y - Y0;
+		const float Ux = Fx * Fx * (3.f - 2.f * Fx), Uy = Fy * Fy * (3.f - 2.f * Fy);
+		auto L = [&](int32 I, int32 J) { return Rand01(((I % PeriodX) + PeriodX) % PeriodX, ((J % PeriodY) + PeriodY) % PeriodY, Seed); };
+		return FMath::Lerp(FMath::Lerp(L(X0, Y0), L(X0 + 1, Y0), Ux), FMath::Lerp(L(X0, Y0 + 1), L(X0 + 1, Y0 + 1), Ux), Uy);
+	}
 
 	float SdCircle(const FVector2f& P, const FVector2f& C, float R) { return (P - C).Size() - R; }
 
@@ -934,19 +183,363 @@ namespace
 		return FMath::Min(A, B) - H * H * K * 0.25f;
 	}
 
-	/** A rounded shape's shade at P: a dome lit from the top left. Px = one screen pixel in the shape's units. */
-	template <int32 N>
-	FColor ShadeSd(TFunctionRef<float(const FVector2f&)> Sd, const FVector2f& P, float Px, const FColor (&Ramp)[N], float Depth, int32 X, int32 Y)
+	/** How lit a rounded shape is at P (0..1): a dome near its edge, flat inside, lit from the top left. */
+	float Lit(TFunctionRef<float(const FVector2f&)> Sd, const FVector2f& P, float Px, float Bevel, bool bFromBelow = false)
 	{
 		const float H = Px * 0.5f;
 		const FVector2f G(Sd(P + FVector2f(H, 0.f)) - Sd(P - FVector2f(H, 0.f)), Sd(P + FVector2f(0.f, H)) - Sd(P - FVector2f(0.f, H)));
 		const FVector2f N2 = G.GetSafeNormal();
-		const float Inside = FMath::Clamp(-Sd(P) / Depth, 0.f, 1.f);
-		const FVector Nrm = FVector(N2.X * (1.f - Inside), N2.Y * (1.f - Inside), 0.3f + Inside).GetSafeNormal();
-		const FVector L = FVector(-0.55f, -0.65f, 0.52f).GetSafeNormal();
-		const float V = 0.1f + 0.9f * FMath::Max(float(FVector::DotProduct(Nrm, L)), 0.f);
-		return Pick(Ramp, V, X, Y, true);
+		const float In = Sat(-Sd(P) / FMath::Max(Bevel, 0.001f));
+		const FVector N = FVector(N2.X * (1.f - In), N2.Y * (1.f - In), 0.3f + In).GetSafeNormal();
+		FVector L = FVector(-0.5f, -0.7f, 0.55f).GetSafeNormal();
+		if (bFromBelow)
+		{
+			L.X = -L.X;
+			L.Y = -L.Y;
+		}
+		return Sat(float(FVector::DotProduct(N, L)));
 	}
+
+	// The metals and the wood.
+	const FColor BrassStops[] = { FColor(62, 36, 10), FColor(138, 92, 30), FColor(198, 150, 62), FColor(240, 200, 112), FColor(255, 242, 196) };
+	const FColor BrassOutline(40, 22, 6);
+	const FColor WoodStops[] = { FColor(22, 12, 5), FColor(48, 28, 13), FColor(78, 48, 25), FColor(110, 72, 39), FColor(138, 94, 52) };
+	const FColor RopeStops[] = { FColor(44, 28, 12), FColor(100, 72, 38), FColor(160, 124, 76), FColor(210, 180, 126), FColor(236, 214, 168) };
+
+	// ------------------------------------------------------------------------------------------------
+	// The art
+	// ------------------------------------------------------------------------------------------------
+
+	constexpr int32 WoodBoardPx = 72;
+
+	/** Dark varnished planks, four boards to the tile, with butt joints and nails; it tiles both ways. */
+	FImage WoodImage()
+	{
+		constexpr int32 W = 1024, Boards = 4, BH = WoodBoardPx, H = BH * Boards;
+		FImage Img(W, H);
+		for (int32 B = 0; B < Boards; ++B)
+		{
+			const float Tone = (Rand01(B, 7, 11) - 0.5f) * 0.14f;
+			const int32 Seam = FMath::FloorToInt32(Rand01(B, 3, 12) * W);
+			const float Ph1 = Rand01(B, 1, 13), Ph2 = Rand01(B, 2, 14);
+			for (int32 Y = 0; Y < BH; ++Y)
+			{
+				const int32 Iy = B * BH + Y;
+				const float V = (Y + 0.5f) / BH;
+				for (int32 X = 0; X < W; ++X)
+				{
+					const float U = (X + 0.5f) / W;
+					// The grain: long wavy lines along the board.
+					const float Warp = 0.07f * FMath::Sin(2.f * PI * (U + Ph1)) + 0.03f * FMath::Sin(2.f * PI * (3.f * U + Ph2))
+						+ 0.06f * (Noise(X / 32.f, Iy / 18.f, W / 32, H / 18, 21 + B) - 0.5f);
+					const float G = (V + Warp) * 6.f + B * 0.37f;
+					float Ring = 0.5f + 0.5f * FMath::Sin(2.f * PI * G);
+					Ring = Ring * Ring * Ring;
+					const float Fine = Noise(X / 16.f, Iy / 2.f, W / 16, H / 2, 31);
+					float T = 0.5f + Tone + 0.22f * (Fine - 0.5f) - 0.2f * Ring + 0.12f * (Noise(X / 64.f, Iy / 36.f, W / 64, H / 36, 41) - 0.5f);
+					// Varnish: a sheen along the middle of each board.
+					T += 0.07f * (1.f - FMath::Abs(V - 0.42f) * 2.f);
+					// The board's edges: a dark gap, a lit top edge, a shaded bottom one.
+					const float Yp = Y + 0.5f;
+					if (Yp < 2.f)
+					{
+						T = 0.03f;
+					}
+					else if (Yp < 3.5f)
+					{
+						T += 0.22f;
+					}
+					else if (Yp > BH - 3.f)
+					{
+						T -= 0.16f;
+					}
+					// The butt joint.
+					const int32 Dx = FMath::Abs(((X - Seam) % W + W + W / 2) % W - W / 2);
+					if (Dx == 0)
+					{
+						T = 0.04f;
+					}
+					else if (Dx == 1)
+					{
+						T -= 0.18f;
+					}
+					FColor C = Ramp(WoodStops, T);
+					// Two iron nails each side of the joint.
+					for (const float Ny : { BH * 0.27f, BH * 0.73f })
+					{
+						for (const int32 Side : { -6, 6 })
+						{
+							const float Nx = float(((Seam + Side) % W + W) % W) + 0.5f;
+							float Ddx = FMath::Abs((X + 0.5f) - Nx);
+							Ddx = FMath::Min(Ddx, W - Ddx);
+							const float D = FVector2f(Ddx, Yp - Ny).Size() - 2.3f;
+							if (D < 1.f)
+							{
+								const float Hl = Sat(1.f - FVector2f((X + 0.5f) - Nx + 0.8f, Yp - Ny + 0.8f).Size() / 2.2f);
+								C = Over(WithAlpha(Mix(FColor(26, 24, 26), FColor(150, 140, 128), Hl), Cover(D)), C);
+							}
+						}
+					}
+					C.A = 255;
+					Img.Set(X, Iy, C);
+				}
+			}
+		}
+		return Img;
+	}
+
+	/** A twisted rope, K pixels per design unit, 5 units thick, running left to right; it tiles along its length. */
+	FImage RopeImage(int32 K, bool bVertical)
+	{
+		const int32 Th = 5 * K;
+		const int32 Across = Th + 2;
+		const int32 Period = FMath::Max(5, 4 * K);
+		const int32 Along = Period * 8;
+		FImage Img(bVertical ? Across : Along, bVertical ? Along : Across);
+		const float R = Th * 0.5f, Mid = Across * 0.5f;
+		for (int32 A = 0; A < Across; ++A)
+		{
+			const float Ny = (A + 0.5f - Mid) / R; // -1 at the top (left) edge, 1 at the bottom (right)
+			const float EdgePx = (1.f - FMath::Abs(Ny)) * R;
+			const float Alpha = Sat(EdgePx + 0.5f);
+			if (Alpha <= 0.f)
+			{
+				continue;
+			}
+			const float Z = FMath::Sqrt(FMath::Max(0.f, 1.f - Ny * Ny));
+			for (int32 L = 0; L < Along; ++L)
+			{
+				const float S = (L + 0.5f + (A + 0.5f - Mid) * 1.1f) / Period;
+				const float F = S - FMath::FloorToFloat(S);
+				const float Bump = FMath::Sin(PI * F);
+				float V = (0.12f + 0.88f * Bump) * (0.35f + 0.65f * Z) + 0.25f * (-Ny) * Z;
+				V += 0.07f * (Rand01(L, A, 5) - 0.5f);
+				FColor C = Ramp(RopeStops, V);
+				C.A = uint8(FMath::RoundToInt32(Alpha * 255.f));
+				Img.Set(bVertical ? A : L, bVertical ? L : A, C);
+			}
+		}
+		return Img;
+	}
+
+	/** Shades a brass shape (Sd in design units) at the pixel X, Y of an image drawn K pixels per unit. */
+	FColor Brass(TFunctionRef<float(const FVector2f&)> Sd, int32 X, int32 Y, int32 K, float Bevel, float Bright, bool bFromBelow, float Outline)
+	{
+		const float Px = 1.f / K;
+		const FVector2f P((X + 0.5f) * Px, (Y + 0.5f) * Px);
+		const float D = Sd(P);
+		FColor Acc = Clear;
+		if (Outline > 0.f)
+		{
+			Acc = WithAlpha(BrassOutline, Cover((D - Outline) / Px));
+		}
+		const float A = Cover(D / Px);
+		if (A > 0.f)
+		{
+			const float L = Lit(Sd, P, Px, Bevel, bFromBelow);
+			const float Brushed = 0.05f * (Noise(X / float(4 * K), Y * 0.7f, 1 << 20, 1 << 20, 77) - 0.5f);
+			Acc = Over(WithAlpha(Ramp(BrassStops, (0.15f + 0.8f * L + Brushed) * Bright), A), Acc);
+		}
+		return Acc;
+	}
+
+	/** A brass bracket over a frame's corner (Corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right), 10 units. */
+	FImage BracketImage(int32 K, int32 Corner)
+	{
+		constexpr float S = 10.f;
+		FImage Img(FMath::RoundToInt32(S * K), FMath::RoundToInt32(S * K));
+		auto Sd = [Corner](const FVector2f& Q)
+		{
+			const FVector2f P((Corner & 1) ? S - Q.X : Q.X, (Corner & 2) ? S - Q.Y : Q.Y);
+			const float Arm = FMath::Min(SdRoundBox(P, FVector2f(5.f, 2.f), FVector2f(4.5f, 1.55f), 1.2f), SdRoundBox(P, FVector2f(2.f, 5.f), FVector2f(1.55f, 4.5f), 1.2f));
+			return SmoothMin(Arm, SdCircle(P, FVector2f(2.4f, 2.4f), 2.1f), 0.8f);
+		};
+		auto Rivets = [Corner](const FVector2f& Q)
+		{
+			const FVector2f P((Corner & 1) ? S - Q.X : Q.X, (Corner & 2) ? S - Q.Y : Q.Y);
+			return FMath::Min3(SdCircle(P, FVector2f(2.4f, 2.4f), 0.75f), SdCircle(P, FVector2f(7.8f, 2.f), 0.6f), SdCircle(P, FVector2f(2.f, 7.8f), 0.6f));
+		};
+		for (int32 Y = 0; Y < Img.H; ++Y)
+		{
+			for (int32 X = 0; X < Img.W; ++X)
+			{
+				FColor C = Brass(Sd, X, Y, K, 0.7f, 1.f, false, 0.3f);
+				const FColor R = Brass(Rivets, X, Y, K, 0.6f, 1.08f, false, 0.18f);
+				Img.Set(X, Y, Over(R, C));
+			}
+		}
+		return Img;
+	}
+
+	/** A brass plaque (a button), 40 x 16 units, for nine-slicing (margins 4 units). State: 0 plain, 1 hover, 2 pressed. */
+	FImage PlaqueImage(int32 K, int32 State)
+	{
+		constexpr float W = 40.f, H = 16.f;
+		FImage Img(FMath::RoundToInt32(W * K), FMath::RoundToInt32(H * K));
+		const float Px = 1.f / K;
+		const float Bright = State == 1 ? 1.13f : (State == 2 ? 0.84f : 1.f);
+		auto Sd = [](const FVector2f& P) { return SdRoundBox(P, FVector2f(W * 0.5f, H * 0.5f), FVector2f(W * 0.5f - 0.3f, H * 0.5f - 0.3f), 2.6f); };
+		for (int32 Y = 0; Y < Img.H; ++Y)
+		{
+			for (int32 X = 0; X < Img.W; ++X)
+			{
+				const FVector2f P((X + 0.5f) * Px, (Y + 0.5f) * Px);
+				const float D = Sd(P);
+				FColor C = WithAlpha(BrassOutline, Cover((D - 0.3f) / Px));
+				const float A = Cover(D / Px);
+				if (A > 0.f)
+				{
+					FColor Face;
+					if (-D < 1.3f)
+					{
+						// The bevelled rim.
+						Face = Ramp(BrassStops, (0.12f + 0.84f * Lit(Sd, P, Px, 1.3f, State == 2)) * Bright);
+					}
+					else
+					{
+						// The face: lighter at the top, brushed across.
+						const float Brushed = 0.06f * (Noise(X / float(6 * K), Y * 0.8f, 1 << 20, 1 << 20, 91) - 0.5f);
+						const float T = FMath::Lerp(0.74f, 0.5f, P.Y / H) + Brushed + (State == 2 ? -0.08f : 0.f);
+						Face = Ramp(BrassStops, T * Bright);
+					}
+					// An engraved line round the face.
+					const float G = D + 2.3f;
+					if (FMath::Abs(G) < 0.22f)
+					{
+						Face = Mix(Face, Shade(Face, 0.55f), Cover((FMath::Abs(G) - 0.12f) / Px));
+					}
+					else if (G < -0.22f && G > -0.6f)
+					{
+						Face = Mix(Face, Shade(Face, 1.18f), 0.7f);
+					}
+					C = Over(WithAlpha(Face, A), C);
+				}
+				Img.Set(X, Y, C);
+			}
+		}
+		return Img;
+	}
+
+	/** A brass screw head, 2.4 units across. */
+	FImage ScrewImage(int32 K)
+	{
+		constexpr float S = 2.4f;
+		const int32 N = FMath::Max(3, FMath::RoundToInt32(S * K));
+		FImage Img(N, N);
+		const float Px = S / N;
+		auto Sd = [](const FVector2f& P) { return SdCircle(P, FVector2f(S * 0.5f, S * 0.5f), S * 0.5f - 0.15f); };
+		for (int32 Y = 0; Y < N; ++Y)
+		{
+			for (int32 X = 0; X < N; ++X)
+			{
+				const FVector2f P((X + 0.5f) * Px, (Y + 0.5f) * Px);
+				const float D = Sd(P);
+				FColor C = WithAlpha(BrassOutline, Cover((D - 0.12f) / Px));
+				const float A = Cover(D / Px);
+				if (A > 0.f)
+				{
+					FColor Face = Ramp(BrassStops, 0.15f + 0.85f * Lit(Sd, P, Px, 1.2f));
+					// The slot, at a slant.
+					const float Slot = FMath::Abs((P.X - S * 0.5f) * 0.6f - (P.Y - S * 0.5f) * 0.8f) - 0.13f;
+					Face = Mix(Face, FColor(48, 28, 8), Cover(Slot / Px) * Sat(-D / 0.25f));
+					C = Over(WithAlpha(Face, A), C);
+				}
+				Img.Set(X, Y, C);
+			}
+		}
+		return Img;
+	}
+
+	/** A thin brass rim round a dark board (nine-slice, 12 units, margins 4): Log and Scroll frames. */
+	FImage RimImage(int32 K)
+	{
+		constexpr float S = 12.f;
+		const int32 N = FMath::RoundToInt32(S * K);
+		FImage Img(N, N);
+		auto Sd = [](const FVector2f& P)
+		{
+			const float Outer = SdRoundBox(P, FVector2f(S * 0.5f, S * 0.5f), FVector2f(S * 0.5f - 0.25f, S * 0.5f - 0.25f), 2.6f);
+			return FMath::Max(Outer, -(Outer + 1.25f));
+		};
+		for (int32 Y = 0; Y < N; ++Y)
+		{
+			for (int32 X = 0; X < N; ++X)
+			{
+				Img.Set(X, Y, Brass(Sd, X, Y, K, 0.6f, 1.f, false, 0.25f));
+			}
+		}
+		return Img;
+	}
+
+	/** A soft blob (white: tinted black it is a drop shadow, tinted gold a glow; nine-slice, margins half the image). */
+	FImage ShadowImage()
+	{
+		constexpr int32 N = 64;
+		FImage Img(N, N);
+		for (int32 Y = 0; Y < N; ++Y)
+		{
+			for (int32 X = 0; X < N; ++X)
+			{
+				const float D = SdRoundBox(FVector2f(X + 0.5f, Y + 0.5f), FVector2f(32.f, 32.f), FVector2f(18.f, 18.f), 6.f);
+				const float A = Sat(1.f - (D + 6.f) / 20.f);
+				Img.Set(X, Y, FColor(255, 255, 255, uint8(FMath::RoundToInt32(A * A * 255.f))));
+			}
+		}
+		return Img;
+	}
+
+	/** Darkness creeping in from the edges of a board (nine-slice, margins 0.45 of the image). */
+	FImage InnerShadowImage()
+	{
+		constexpr int32 N = 64;
+		FImage Img(N, N);
+		for (int32 Y = 0; Y < N; ++Y)
+		{
+			for (int32 X = 0; X < N; ++X)
+			{
+				const float Edge = FMath::Min(FMath::Min(X + 0.5f, N - X - 0.5f), FMath::Min(Y + 0.5f, N - Y - 0.5f));
+				const float A = FMath::Square(1.f - Sat(Edge / 26.f));
+				Img.Set(X, Y, FColor(0, 0, 0, uint8(FMath::RoundToInt32(A * 255.f))));
+			}
+		}
+		return Img;
+	}
+
+	/** A white pill (nine-slice, margins half the image): grooves, fills, swatches and the scroll bar. */
+	FImage PillImage()
+	{
+		constexpr int32 N = 32;
+		FImage Img(N, N);
+		for (int32 Y = 0; Y < N; ++Y)
+		{
+			for (int32 X = 0; X < N; ++X)
+			{
+				const float D = SdCircle(FVector2f(X + 0.5f, Y + 0.5f), FVector2f(16.f, 16.f), 15.5f);
+				Img.Set(X, Y, FColor(255, 255, 255, uint8(FMath::RoundToInt32(Cover(D) * 255.f))));
+			}
+		}
+		return Img;
+	}
+
+	/** A brass rod standing on end (the scroll bar's thumb), lit as a cylinder. */
+	FImage RodImage(bool bHover)
+	{
+		constexpr int32 W = 16, H = 48;
+		FImage Img(W, H);
+		auto Sd = [](const FVector2f& P) { return SdRoundBox(P, FVector2f(W * 0.5f, H * 0.5f), FVector2f(W * 0.5f - 1.f, H * 0.5f - 1.f), W * 0.5f - 1.f); };
+		for (int32 Y = 0; Y < H; ++Y)
+		{
+			for (int32 X = 0; X < W; ++X)
+			{
+				Img.Set(X, Y, Brass(Sd, X, Y, 1, 5.f, bHover ? 1.14f : 1.f, false, 1.f));
+			}
+		}
+		return Img;
+	}
+
+	// ------------------------------------------------------------------------------------------------
+	// Icons, from distance fields
+	// ------------------------------------------------------------------------------------------------
 
 	FIntPoint BaseIconSize(EIcon Icon)
 	{
@@ -971,7 +564,6 @@ namespace
 		float D = FMath::Min(SdCapsule(P, Ends[0], Ends[1], 0.7f), SdCapsule(P, Ends[2], Ends[3], 0.7f));
 		for (int32 i = 0; i < 4; ++i)
 		{
-			// Knobbly ends: two bumps either side of the bone's end.
 			const FVector2f Other = Ends[i ^ 1];
 			const FVector2f Dir = (Ends[i] - Other).GetSafeNormal();
 			const FVector2f Perp(-Dir.Y, Dir.X);
@@ -986,31 +578,38 @@ namespace
 		return FMath::Min3(SdEllipse(P, FVector2f(6.6f, 6.9f), 1.45f, 1.35f), SdEllipse(P, FVector2f(10.4f, 6.9f), 1.45f, 1.35f), SdEllipse(P, FVector2f(8.5f, 9.15f), 0.55f, 0.8f));
 	}
 
+	float SdTeeth(const FVector2f& P)
+	{
+		// The gaps between the teeth and the line between the rows.
+		float D = FMath::Abs(P.Y - 11.3f) - 0.12f;
+		for (int32 k = -2; k <= 2; ++k)
+		{
+			D = FMath::Min(D, FMath::Abs(P.X - (8.5f + k * 1.15f)) - 0.12f);
+		}
+		return FMath::Max(D, SdRoundBox(P, FVector2f(8.5f, 11.3f), FVector2f(2.3f, 0.8f), 0.1f));
+	}
+
 	float SdAnchor(const FVector2f& P)
 	{
-		float D = FMath::Abs(SdCircle(P, FVector2f(6.5f, 2.2f), 1.45f)) - 0.55f;               // the ring
-		D = FMath::Min(D, SdRoundBox(P, FVector2f(6.5f, 5.f), FVector2f(3.9f, 0.55f), 0.4f));   // the stock
+		float D = FMath::Abs(SdCircle(P, FVector2f(6.5f, 2.2f), 1.45f)) - 0.55f;
+		D = FMath::Min(D, SdRoundBox(P, FVector2f(6.5f, 5.f), FVector2f(3.9f, 0.55f), 0.4f));
 		D = FMath::Min(D, SdCircle(P, FVector2f(2.5f, 5.f), 0.8f));
 		D = FMath::Min(D, SdCircle(P, FVector2f(10.5f, 5.f), 0.8f));
-		D = FMath::Min(D, SdCapsule(P, FVector2f(6.5f, 3.4f), FVector2f(6.5f, 13.2f), 0.72f)); // the shank
-		const float Arc = FMath::Abs(SdCircle(P, FVector2f(6.5f, 8.4f), 4.7f)) - 0.68f;        // the arms
+		D = FMath::Min(D, SdCapsule(P, FVector2f(6.5f, 3.4f), FVector2f(6.5f, 13.2f), 0.72f));
+		const float Arc = FMath::Abs(SdCircle(P, FVector2f(6.5f, 8.4f), 4.7f)) - 0.68f;
 		D = FMath::Min(D, FMath::Max(Arc, 9.f - P.Y));
-		D = FMath::Min(D, SdTriangle(P, FVector2f(0.5f, 7.f), FVector2f(3.4f, 9.6f), FVector2f(0.9f, 10.6f))); // the flukes
+		D = FMath::Min(D, SdTriangle(P, FVector2f(0.5f, 7.f), FVector2f(3.4f, 9.6f), FVector2f(0.9f, 10.6f)));
 		D = FMath::Min(D, SdTriangle(P, FVector2f(12.5f, 7.f), FVector2f(12.1f, 10.6f), FVector2f(9.6f, 9.6f)));
-		return FMath::Min(D, SdCircle(P, FVector2f(6.5f, 13.3f), 0.95f));                     // the crown
+		return FMath::Min(D, SdCircle(P, FVector2f(6.5f, 13.3f), 0.95f));
 	}
 
 	float SdCross(const FVector2f& P)
 	{
-		// Two brush strokes with ragged edges.
-		const float Rough = 0.14f * FMath::Sin(P.X * 5.3f + P.Y * 3.1f) + 0.1f * FMath::Sin(P.Y * 7.7f - P.X * 2.3f);
+		const float Rough = 0.1f * FMath::Sin(P.X * 5.3f + P.Y * 3.1f) + 0.07f * FMath::Sin(P.Y * 7.7f - P.X * 2.3f);
 		return FMath::Min(SdCapsule(P, FVector2f(1.8f, 1.8f), FVector2f(9.2f, 9.2f), 1.12f), SdCapsule(P, FVector2f(9.2f, 1.8f), FVector2f(1.8f, 9.2f), 1.12f)) + Rough;
 	}
 
-	float SdCoin(const FVector2f& P)
-	{
-		return SdCircle(P, FVector2f(5.5f, 5.5f), 4.9f);
-	}
+	float SdCoin(const FVector2f& P) { return SdCircle(P, FVector2f(5.5f, 5.5f), 4.9f); }
 
 	float SdSun(const FVector2f& P)
 	{
@@ -1026,30 +625,22 @@ namespace
 		return D;
 	}
 
-	float SdMoon(const FVector2f& P)
-	{
-		// A crescent: a disc with a smaller one bitten out of its upper right.
-		return FMath::Max(SdCircle(P, FVector2f(5.3f, 5.7f), 4.6f), -SdCircle(P, FVector2f(7.5f, 4.2f), 3.9f));
-	}
+	float SdMoon(const FVector2f& P) { return FMath::Max(SdCircle(P, FVector2f(5.3f, 5.7f), 4.6f), -SdCircle(P, FVector2f(7.5f, 4.2f), 3.9f)); }
 
 	float SdCloud(const FVector2f& P)
 	{
-		// Three puffs on a flat bottom.
 		float D = SmoothMin(SdCircle(P, FVector2f(4.6f, 6.6f), 2.9f), SdCircle(P, FVector2f(8.2f, 4.9f), 3.9f), 1.2f);
 		D = SmoothMin(D, SdCircle(P, FVector2f(11.4f, 6.9f), 2.7f), 1.2f);
-		D = SmoothMin(D, SdRoundBox(P, FVector2f(7.8f, 8.2f), FVector2f(6.3f, 1.6f), 1.5f), 0.8f);
-		return D;
+		return SmoothMin(D, SdRoundBox(P, FVector2f(7.8f, 8.2f), FVector2f(6.3f, 1.6f), 1.5f), 0.8f);
 	}
 
 	float SdPalmTrunk(const FVector2f& P)
 	{
-		// A trunk leaning to the right, standing in a sandy mound.
 		return FMath::Min(SdCapsule(P, FVector2f(6.2f, 13.f), FVector2f(7.6f, 8.4f), 0.75f), SdCapsule(P, FVector2f(7.6f, 8.4f), FVector2f(7.3f, 4.6f), 0.65f));
 	}
 
 	float SdPalmLeaves(const FVector2f& P)
 	{
-		// Five drooping fronds from the crown.
 		const FVector2f Crown(7.3f, 4.2f);
 		const FVector2f Tips[5] = { FVector2f(1.2f, 6.2f), FVector2f(3.f, 1.4f), FVector2f(8.6f, 0.8f), FVector2f(13.4f, 2.6f), FVector2f(13.6f, 7.f) };
 		float D = SdCircle(P, Crown, 1.1f);
@@ -1061,368 +652,95 @@ namespace
 		return D;
 	}
 
-	float SdMound(const FVector2f& P)
-	{
-		return FMath::Max(SdEllipse(P, FVector2f(7.f, 15.4f), 6.4f, 2.6f), P.Y - 14.4f);
-	}
+	float SdMound(const FVector2f& P) { return FMath::Max(SdEllipse(P, FVector2f(7.f, 15.4f), 6.4f, 2.6f), P.Y - 14.4f); }
+
+	const FColor IconOutline(30, 16, 6);
+	const FColor BoneStops[] = { FColor(104, 88, 66), FColor(176, 160, 132), FColor(228, 216, 188), FColor(252, 246, 228) };
+	const FColor GoldStops[] = { FColor(112, 66, 10), FColor(186, 126, 26), FColor(236, 186, 56), FColor(255, 226, 120), FColor(255, 248, 214) };
+	const FColor RedStops[] = { FColor(96, 16, 10), FColor(160, 34, 22), FColor(216, 66, 40), FColor(246, 126, 92) };
+	const FColor CloudStops[] = { FColor(122, 134, 152), FColor(188, 198, 214), FColor(234, 240, 248), FColor(255, 255, 255) };
+	const FColor LeafStops[] = { FColor(18, 58, 22), FColor(44, 104, 40), FColor(86, 158, 62), FColor(146, 204, 94) };
+	const FColor TrunkStops[] = { FColor(58, 34, 14), FColor(104, 68, 34), FColor(152, 106, 60) };
+	const FColor SandStops[] = { FColor(150, 120, 70), FColor(206, 178, 120), FColor(240, 220, 170) };
 
 	FImage IconImage(EIcon Icon, int32 K)
 	{
 		const FIntPoint Base = BaseIconSize(Icon);
 		FImage Img(Base.X * K, Base.Y * K);
-		const float Px = 1.f / K;                       // one pixel in the design's units
-		const float Ot = (K >= 3 ? 1.7f : 0.95f) * Px;  // outline width
+		const float Px = 1.f / K;
+		const float Ot = FMath::Max(0.38f, 1.1f * Px); // the outline
 		for (int32 Y = 0; Y < Img.H; ++Y)
 		{
 			for (int32 X = 0; X < Img.W; ++X)
 			{
 				const FVector2f P((X + 0.5f) * Px, (Y + 0.5f) * Px);
-				FColor C = Clear;
+				FColor Acc = Clear;
+				// A shape over what is there: its outline, then its shaded body.
+				auto Put = [&](TFunctionRef<float(const FVector2f&)> Sd, TFunctionRef<FColor(float)> Paint, float Depth)
+				{
+					const float D = Sd(P);
+					if (D - Ot > Px)
+					{
+						return;
+					}
+					Acc = Over(WithAlpha(IconOutline, Cover((D - Ot) / Px)), Acc);
+					const float A = Cover(D / Px);
+					if (A > 0.f)
+					{
+						Acc = Over(WithAlpha(Paint(0.1f + 0.9f * Lit(Sd, P, Px, Depth)), A), Acc);
+					}
+				};
+				auto Flat = [&](float D, const FColor& C)
+				{
+					Acc = Over(WithAlpha(C, Cover(D / Px) * (C.A / 255.f)), Acc);
+				};
 				switch (Icon)
 				{
 				case EIcon::Skull:
-				{
-					const float Sk = SdSkull(P);
-					if (Sk < 0.f)
-					{
-						bool bHole = SdSkullHoles(P) < 0.f;
-						// Teeth: gaps across the jaw and the line between the upper and lower teeth.
-						if (P.Y > 10.5f && P.Y < 12.1f && FMath::Abs(P.X - 8.5f) < 2.3f)
-						{
-							const int32 Step = FMath::Max(2, FMath::RoundToInt32(1.15f * K));
-							if (Wrap(X - FMath::RoundToInt32(8.5f * K), Step) == 0 || Y == FMath::RoundToInt32(11.3f * K))
-							{
-								bHole = true;
-							}
-						}
-						C = bHole ? HoleColor : ShadeSd([](const FVector2f& Q) { return SdSkull(Q); }, P, Px, BoneRamp, 2.2f, X, Y);
-					}
-					else if (Sk < Ot)
-					{
-						C = Outline;
-					}
-					else
-					{
-						const float Bn = SdBones(P);
-						C = Bn < 0.f ? ShadeSd([](const FVector2f& Q) { return SdBones(Q); }, P, Px, BoneRamp, 0.8f, X, Y) : (Bn < Ot ? Outline : Clear);
-					}
+					Put([](const FVector2f& Q) { return SdBones(Q); }, [](float L) { return Ramp(BoneStops, L); }, 0.8f);
+					Put([](const FVector2f& Q) { return SdSkull(Q); }, [](float L) { return Ramp(BoneStops, L); }, 2.2f);
+					Flat(SdSkullHoles(P), FColor(34, 18, 8));
+					Flat(SdTeeth(P), FColor(60, 40, 22));
 					break;
-				}
 				case EIcon::Anchor:
-				{
-					const float D = SdAnchor(P);
-					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdAnchor(Q); }, P, Px, GoldRamp, 0.8f, X, Y) : (D < Ot ? Outline : Clear);
+					Put([](const FVector2f& Q) { return SdAnchor(Q); }, [](float L) { return Ramp(GoldStops, L); }, 0.8f);
 					break;
-				}
 				case EIcon::XMark:
-				{
-					const float D = SdCross(P);
-					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdCross(Q); }, P, Px, RedRamp, 1.1f, X, Y) : (D < Ot ? Outline : Clear);
+					Put([](const FVector2f& Q) { return SdCross(Q); }, [](float L) { return Ramp(RedStops, L); }, 1.1f);
 					break;
-				}
 				case EIcon::Sun:
-				{
-					const float D = SdSun(P);
-					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdSun(Q); }, P, Px, GoldRamp, 1.6f, X, Y) : (D < Ot ? Outline : Clear);
+					Put([](const FVector2f& Q) { return SdSun(Q); }, [](float L) { return Ramp(GoldStops, L); }, 1.6f);
 					break;
-				}
 				case EIcon::Moon:
-				{
-					const float D = SdMoon(P);
-					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdMoon(Q); }, P, Px, BoneRamp, 1.2f, X, Y) : (D < Ot ? Outline : Clear);
+					Put([](const FVector2f& Q) { return SdMoon(Q); }, [](float L) { return Ramp(BoneStops, L); }, 1.2f);
 					break;
-				}
 				case EIcon::Cloud:
-				{
-					const float D = SdCloud(P);
-					C = D < 0.f ? ShadeSd([](const FVector2f& Q) { return SdCloud(Q); }, P, Px, CloudRamp, 2.2f, X, Y) : (D < Ot ? Outline : Clear);
+					Put([](const FVector2f& Q) { return SdCloud(Q); }, [](float L) { return Ramp(CloudStops, L); }, 2.2f);
 					break;
-				}
 				case EIcon::Palm:
-				{
-					// Leaves over the trunk over the mound, each with its own outline.
-					const float Lv = SdPalmLeaves(P), Tr = SdPalmTrunk(P), Md = SdMound(P);
-					if (Lv < 0.f)
-					{
-						C = ShadeSd([](const FVector2f& Q) { return SdPalmLeaves(Q); }, P, Px, LeafRamp, 0.7f, X, Y);
-					}
-					else if (Lv < Ot)
-					{
-						C = Outline;
-					}
-					else if (Tr < 0.f)
-					{
-						// Rings round the trunk.
-						const bool bRing = FMath::Frac(P.Y * 0.9f) < 0.22f;
-						C = bRing ? WoodRamp[1] : ShadeSd([](const FVector2f& Q) { return SdPalmTrunk(Q); }, P, Px, WoodRamp, 0.6f, X, Y);
-					}
-					else if (Tr < Ot)
-					{
-						C = Outline;
-					}
-					else if (Md < 0.f)
-					{
-						C = ShadeSd([](const FVector2f& Q) { return SdMound(Q); }, P, Px, ParchRamp, 1.4f, X, Y);
-					}
-					else if (Md < Ot)
-					{
-						C = Outline;
-					}
+					Put([](const FVector2f& Q) { return SdMound(Q); }, [](float L) { return Ramp(SandStops, L); }, 1.4f);
+					Put([](const FVector2f& Q) { return SdPalmTrunk(Q); }, [&P](float L) { return FMath::Frac(P.Y * 0.9f) < 0.22f ? TrunkStops[0] : Ramp(TrunkStops, L); }, 0.6f);
+					Put([](const FVector2f& Q) { return SdPalmLeaves(Q); }, [](float L) { return Ramp(LeafStops, L); }, 0.7f);
 					break;
-				}
 				default:
 				{
+					Put([](const FVector2f& Q) { return SdCoin(Q); }, [](float L) { return Ramp(GoldStops, L); }, 4.f);
 					const float D = SdCoin(P);
-					if (D < 0.f)
-					{
-						C = ShadeSd([](const FVector2f& Q) { return SdCoin(Q); }, P, Px, GoldRamp, 4.f, X, Y);
-						if (-D > 0.85f && -D < 0.85f + Px)
-						{
-							C = GoldRamp[1]; // the groove inside the rim
-						}
-						// A cross struck in the middle (a piece of eight): sunk in, its lower right edge lit.
-						auto InCross = [](const FVector2f& Q)
-						{
-							return (FMath::Abs(Q.X - 5.5f) < 0.5f && FMath::Abs(Q.Y - 5.5f) < 2.5f) || (FMath::Abs(Q.Y - 5.5f) < 0.5f && FMath::Abs(Q.X - 5.5f) < 2.5f);
-						};
-						if (InCross(P))
-						{
-							C = InCross(P - FVector2f(Px, Px)) ? GoldRamp[2] : GoldRamp[1];
-						}
-						else if (InCross(P - FVector2f(Px, Px)))
-						{
-							C = GoldRamp[5];
-						}
-					}
-					else if (D < Ot)
-					{
-						C = Outline;
-					}
+					// The groove inside the rim, and a cross struck in the middle (a piece of eight).
+					Flat(FMath::Max(FMath::Abs(D + 0.95f) - 0.13f, D), FColor(150, 96, 18, 200));
+					const float Cross = FMath::Min(SdRoundBox(P, FVector2f(5.5f, 5.5f), FVector2f(0.45f, 2.4f), 0.15f), SdRoundBox(P, FVector2f(5.5f, 5.5f), FVector2f(2.4f, 0.45f), 0.15f));
+					Flat(Cross, FColor(176, 114, 22));
+					Flat(FMath::Max(Cross, -SdRoundBox(P - FVector2f(0.25f, 0.25f), FVector2f(5.5f, 5.5f), FVector2f(2.4f, 2.4f), 0.f)), FColor(255, 236, 150, 160));
 					// A glint.
-					const float Gx = FMath::Abs(P.X - 3.f), Gy = FMath::Abs(P.Y - 2.9f);
-					if ((Gx < 0.5f * Px + 0.01f && Gy < 1.5f) || (Gy < 0.5f * Px + 0.01f && Gx < 1.5f))
-					{
-						C = (Gx + Gy < 0.6f) ? FColor(255, 255, 255) : GoldRamp[5];
-					}
+					const FVector2f G = P - FVector2f(3.1f, 3.f);
+					Flat(FMath::Min(FMath::Abs(G.X) * 3.f + FMath::Abs(G.Y), FMath::Abs(G.Y) * 3.f + FMath::Abs(G.X)) - 1.1f, FColor(255, 255, 240, 230));
 					break;
 				}
 				}
-				Img.Set(X, Y, C);
+				Img.Set(X, Y, Acc);
 			}
 		}
 		return Img;
-	}
-
-	// ------------------------------------------------------------------------------------------------
-	// The font at 2, 3 and 4 times the design's resolution
-	// ------------------------------------------------------------------------------------------------
-
-	struct FBits
-	{
-		int32 W = 0, H = 0;
-		TArray<uint8> B;
-		FBits() = default;
-		FBits(int32 InW, int32 InH) : W(InW), H(InH) { B.Init(0, FMath::Max(W * H, 1)); }
-		bool Get(int32 X, int32 Y) const { return X >= 0 && Y >= 0 && X < W && Y < H && B[Y * W + X] != 0; }
-		void Set(int32 X, int32 Y, bool V) { if (X >= 0 && Y >= 0 && X < W && Y < H) { B[Y * W + X] = V ? 1 : 0; } }
-	};
-
-	/** The glyphs as drawn in the design (built once). */
-	const TArray<FBits>& BaseGlyphs()
-	{
-		static TArray<FBits>* Glyphs = nullptr;
-		if (!Glyphs)
-		{
-			Glyphs = new TArray<FBits>();
-			for (int32 i = 0; i < NumGlyphs; ++i)
-			{
-				TArray<FString> Rows;
-				FString(GlyphRows[i]).ParseIntoArray(Rows, TEXT("|"), false);
-				FBits G(Rows.Num() > 0 ? Rows[0].Len() : 3, GlyphH);
-				for (int32 r = 0; r < Rows.Num() && r < GlyphH; ++r)
-				{
-					for (int32 c = 0; c < Rows[r].Len() && c < G.W; ++c)
-					{
-						G.Set(c, r, Rows[r][c] == TEXT('#'));
-					}
-				}
-				Glyphs->Add(MoveTemp(G));
-			}
-		}
-		return *Glyphs;
-	}
-
-	/**
-	 * The corners of straight stems, which the smoothing must leave square: the left side of B, D, E, F, P and R, the
-	 * foot of L, b, d, u... Rounded, a D reads as an O and a B as an 8. A corner pixel has ink on one side across and
-	 * one side up or down, and the stem it turns from is at least 3 pixels long (shorter turns, as in 7, Z or e, are
-	 * curves and still get rounded).
-	 */
-	FBits SquareCorners(const FBits& In)
-	{
-		FBits O(In.W, In.H);
-		for (int32 Y = 0; Y < In.H; ++Y)
-		{
-			for (int32 X = 0; X < In.W; ++X)
-			{
-				const bool Up = In.Get(X, Y - 1), Down = In.Get(X, Y + 1), Left = In.Get(X - 1, Y), Right = In.Get(X + 1, Y);
-				if (!In.Get(X, Y) || Up == Down || Left == Right)
-				{
-					continue;
-				}
-				const int32 Dy = Down ? 1 : -1;
-				int32 Run = 1;
-				while (In.Get(X, Y + Run * Dy))
-				{
-					++Run;
-				}
-				O.Set(X, Y, Run >= 3);
-			}
-		}
-		return O;
-	}
-
-	/** Scale2x (EPX): twice the pixels, with corners rounded and diagonals smoothed (except the Keep pixels' corners). */
-	FBits Scale2x(const FBits& In, const FBits* Keep = nullptr)
-	{
-		FBits O(In.W * 2, In.H * 2);
-		for (int32 Y = 0; Y < In.H; ++Y)
-		{
-			for (int32 X = 0; X < In.W; ++X)
-			{
-				const bool E = In.Get(X, Y), A = In.Get(X, Y - 1), B = In.Get(X + 1, Y), C = In.Get(X - 1, Y), D = In.Get(X, Y + 1);
-				if (Keep && Keep->Get(X, Y))
-				{
-					O.Set(2 * X, 2 * Y, E);
-					O.Set(2 * X + 1, 2 * Y, E);
-					O.Set(2 * X, 2 * Y + 1, E);
-					O.Set(2 * X + 1, 2 * Y + 1, E);
-					continue;
-				}
-				O.Set(2 * X, 2 * Y, (C == A && C != D && A != B) ? A : E);
-				O.Set(2 * X + 1, 2 * Y, (A == B && A != C && B != D) ? B : E);
-				O.Set(2 * X, 2 * Y + 1, (D == C && D != B && C != A) ? C : E);
-				O.Set(2 * X + 1, 2 * Y + 1, (B == D && B != A && D != C) ? D : E);
-			}
-		}
-		return O;
-	}
-
-	/** Scale3x (AdvMAME3x), except the Keep pixels' corners. */
-	FBits Scale3x(const FBits& In, const FBits* Keep = nullptr)
-	{
-		FBits O(In.W * 3, In.H * 3);
-		for (int32 Y = 0; Y < In.H; ++Y)
-		{
-			for (int32 X = 0; X < In.W; ++X)
-			{
-				const bool A = In.Get(X - 1, Y - 1), B = In.Get(X, Y - 1), C = In.Get(X + 1, Y - 1);
-				const bool D = In.Get(X - 1, Y), E = In.Get(X, Y), F = In.Get(X + 1, Y);
-				const bool G = In.Get(X - 1, Y + 1), H = In.Get(X, Y + 1), I = In.Get(X + 1, Y + 1);
-				bool Px[9] = { E, E, E, E, E, E, E, E, E };
-				if (B != H && D != F && !(Keep && Keep->Get(X, Y)))
-				{
-					Px[0] = D == B ? D : E;
-					Px[1] = ((D == B && E != C) || (B == F && E != A)) ? B : E;
-					Px[2] = B == F ? F : E;
-					Px[3] = ((D == B && E != G) || (D == H && E != A)) ? D : E;
-					Px[5] = ((B == F && E != I) || (H == F && E != C)) ? F : E;
-					Px[6] = D == H ? D : E;
-					Px[7] = ((D == H && E != I) || (H == F && E != G)) ? H : E;
-					Px[8] = H == F ? F : E;
-				}
-				for (int32 k = 0; k < 9; ++k)
-				{
-					O.Set(3 * X + k % 3, 3 * Y + k / 3, Px[k]);
-				}
-			}
-		}
-		return O;
-	}
-
-	FBits Upscale(const FBits& In, int32 R)
-	{
-		// The stem corners are kept square in the design's pixels; 4x smooths the result once more, which only takes
-		// one fine pixel off those corners.
-		const FBits Keep = SquareCorners(In);
-		switch (R)
-		{
-		case 2: return Scale2x(In, &Keep);
-		case 3: return Scale3x(In, &Keep);
-		case 4: return Scale2x(Scale2x(In, &Keep));
-		default: return In;
-		}
-	}
-
-	/** Outline / shadow thickness of text drawn R times finer than the design. */
-	int32 OutlineT(int32 R)
-	{
-		return R >= 3 ? 2 : 1;
-	}
-
-	struct FFont
-	{
-		int32 R = 1, T = 1, CellW = 1, CellH = 1;
-		FSlateBrush Fill[NumGlyphs];
-		FSlateBrush Edge[NumGlyphs]; // the glyph grown by T all round, for outlines
-	};
-
-	const FFont& GetFont(int32 R)
-	{
-		static TMap<int32, FFont*>* Fonts = new TMap<int32, FFont*>();
-		if (FFont* const* Found = Fonts->Find(R))
-		{
-			return **Found;
-		}
-		FFont* F = new FFont();
-		Fonts->Add(R, F);
-		F->R = R;
-		F->T = OutlineT(R);
-		const int32 T = F->T;
-		F->CellW = 6 * R + 2 * T + 1;
-		F->CellH = GlyphH * R + 2 * T + 1;
-		FImage FillImg(F->CellW * AtlasCols, F->CellH * AtlasRows), EdgeImg(F->CellW * AtlasCols, F->CellH * AtlasRows);
-		TArray<int32> Widths;
-		for (int32 i = 0; i < NumGlyphs; ++i)
-		{
-			const FBits Big = Upscale(BaseGlyphs()[i], R);
-			Widths.Add(Big.W);
-			const int32 X0 = (i % AtlasCols) * F->CellW + T, Y0 = (i / AtlasCols) * F->CellH + T;
-			for (int32 Y = -T; Y < Big.H + T; ++Y)
-			{
-				for (int32 X = -T; X < Big.W + T; ++X)
-				{
-					if (Big.Get(X, Y))
-					{
-						FillImg.Set(X0 + X, Y0 + Y, FColor::White);
-					}
-					bool bNear = false;
-					for (int32 Dy = -T; Dy <= T && !bNear; ++Dy)
-					{
-						for (int32 Dx = -T; Dx <= T && !bNear; ++Dx)
-						{
-							bNear = Dx * Dx + Dy * Dy <= T * T + 1 && Big.Get(X + Dx, Y + Dy);
-						}
-					}
-					if (bNear)
-					{
-						EdgeImg.Set(X0 + X, Y0 + Y, FColor::White);
-					}
-				}
-			}
-		}
-		UTexture2D* FillTex = MakeTexture(FillImg, FString::Printf(TEXT("OceanPixelFont%d"), R));
-		UTexture2D* EdgeTex = MakeTexture(EdgeImg, FString::Printf(TEXT("OceanPixelFontOutline%d"), R));
-		for (int32 i = 0; i < NumGlyphs; ++i)
-		{
-			const float X0 = float((i % AtlasCols) * F->CellW), Y0 = float((i / AtlasCols) * F->CellH);
-			const FBox2f Uv(FVector2f(X0 / FillImg.W, Y0 / FillImg.H), FVector2f((X0 + Widths[i] + 2 * T) / FillImg.W, (Y0 + GlyphH * R + 2 * T) / FillImg.H));
-			F->Fill[i] = ImageBrush(FillTex, FillImg);
-			F->Fill[i].SetUVRegion(Uv);
-			F->Edge[i] = ImageBrush(EdgeTex, EdgeImg);
-			F->Edge[i].SetUVRegion(Uv);
-		}
-		return *F;
 	}
 
 	// ------------------------------------------------------------------------------------------------
@@ -1453,87 +771,108 @@ namespace
 
 	struct FShared
 	{
-		UTexture2D* ParchTex = nullptr;
-		FImage ParchImg;
-		UTexture2D* LogTex = nullptr;
-		FImage LogImg;
-		TMap<int32, FFrameArt> Frames;
-		TMap<int32, FSlateBrush> Icons;
-		TMap<int32, FSlateBrush> Ropes;
-		TMap<uint32, FSlateBrush> Titles;
+		FSlateBrush Wood;
+		FSlateBrush Shadow;
+		FSlateBrush InnerShadow;
+		FSlateBrush Pill;
+		FSlateBrush Rod, RodHover;
+		TMap<int32, FSlateBrush> Ropes;      // K * 2 + vertical
+		TMap<int32, FSlateBrush> Brackets;   // K * 4 + corner
+		TMap<int32, FSlateBrush> Plaques;    // K * 4 + state
+		TMap<int32, FSlateBrush> Screws;     // K
+		TMap<int32, FSlateBrush> Rims;       // K
+		TMap<int32, FSlateBrush> Icons;      // icon * 1000 + K
 	};
 
 	FShared& Shared()
 	{
+		// (Never deleted: the textures are rooted and the engine is gone by the time statics are.)
 		static FShared* S = nullptr;
 		if (!S)
 		{
 			S = new FShared();
-			S->ParchImg = ParchmentImage();
-			S->ParchTex = MakeTexture(S->ParchImg, TEXT("OceanPixelParchment"));
-			S->LogImg = LogBoardImage();
-			S->LogTex = MakeTexture(S->LogImg, TEXT("OceanPixelLogBoard"));
+			{
+				const FImage Img = WoodImage();
+				S->Wood = ImageBrush(MakeTexture(Img, TEXT("OceanUIWood"), true), Img, ESlateBrushDrawType::Image, FMargin(0.f), ESlateBrushTileType::Both);
+			}
+			{
+				const FImage Img = ShadowImage();
+				S->Shadow = ImageBrush(MakeTexture(Img, TEXT("OceanUIShadow"), false), Img, ESlateBrushDrawType::Box, FMargin(0.5f));
+			}
+			{
+				const FImage Img = InnerShadowImage();
+				S->InnerShadow = ImageBrush(MakeTexture(Img, TEXT("OceanUIInnerShadow"), false), Img, ESlateBrushDrawType::Box, FMargin(0.45f));
+			}
+			{
+				const FImage Img = PillImage();
+				S->Pill = ImageBrush(MakeTexture(Img, TEXT("OceanUIPill"), false), Img, ESlateBrushDrawType::Box, FMargin(0.5f));
+			}
+			for (const bool bHover : { false, true })
+			{
+				const FImage Img = RodImage(bHover);
+				(bHover ? S->RodHover : S->Rod) = ImageBrush(MakeTexture(Img, TEXT("OceanUIRod"), false), Img, ESlateBrushDrawType::Box, FMargin(0.f, 0.34f, 0.f, 0.34f));
+			}
 		}
 		return *S;
 	}
 
-	const FFrameArt& GetFrameArt(EFrame Frame, int32 K)
+	const FSlateBrush& GetRope(int32 K, bool bVertical)
 	{
 		FShared& S = Shared();
-		const int32 Key = int32(Frame) * 1000 + K;
-		if (const FFrameArt* Found = S.Frames.Find(Key))
+		const int32 Key = K * 2 + (bVertical ? 1 : 0);
+		if (const FSlateBrush* Found = S.Ropes.Find(Key))
 		{
 			return *Found;
 		}
-		const FString Name = FString::Printf(TEXT("OceanPixelFrame%d_%d"), int32(Frame), K);
-		FFrameArt Art;
-		switch (Frame)
+		const FImage Img = RopeImage(K, bVertical);
+		return S.Ropes.Add(Key, ImageBrush(MakeTexture(Img, TEXT("OceanUIRope"), true), Img, ESlateBrushDrawType::Image, FMargin(0.f),
+			bVertical ? ESlateBrushTileType::Vertical : ESlateBrushTileType::Horizontal));
+	}
+
+	const FSlateBrush& GetBracket(int32 K, int32 Corner)
+	{
+		FShared& S = Shared();
+		const int32 Key = K * 4 + Corner;
+		if (const FSlateBrush* Found = S.Brackets.Find(Key))
 		{
-		case EFrame::Panel:
-		case EFrame::Log:
+			return *Found;
+		}
+		const FImage Img = BracketImage(K, Corner);
+		return S.Brackets.Add(Key, ImageBrush(MakeTexture(Img, TEXT("OceanUIBracket"), false), Img));
+	}
+
+	const FSlateBrush& GetPlaque(int32 K, int32 State)
+	{
+		FShared& S = Shared();
+		const int32 Key = K * 4 + State;
+		if (const FSlateBrush* Found = S.Plaques.Find(Key))
 		{
-			const int32 B = 8 * K;
-			const int32 E = 96;
-			const float Inset = float(B - K - 1);
-			const bool bLog = Frame == EFrame::Log;
-			Art = BuildFrameArt(Name, B, B, B, B, E, [K, E](int32 X, int32 Y, int32 VW, int32 VH) { return PanelPixel(X, Y, VW, VH, K, E); },
-				bLog ? S.LogImg : S.ParchImg, bLog ? S.LogTex : S.ParchTex, FMargin(Inset));
-			break;
+			return *Found;
 		}
-		case EFrame::Plank:
-		case EFrame::PlankHover:
-		case EFrame::PlankPressed:
+		const FImage Img = PlaqueImage(K, State);
+		return S.Plaques.Add(Key, ImageBrush(MakeTexture(Img, TEXT("OceanUIPlaque"), false), Img, ESlateBrushDrawType::Box, FMargin(4.f / 40.f, 4.f / 16.f)));
+	}
+
+	const FSlateBrush& GetScrew(int32 K)
+	{
+		FShared& S = Shared();
+		if (const FSlateBrush* Found = S.Screws.Find(K))
 		{
-			// The planks under every kind of button are the same, made once per size.
-			const FFrameArt* Normal = Frame == EFrame::Plank ? nullptr : &GetFrameArt(EFrame::Plank, K);
-			const int32 Kind = int32(Frame) - int32(EFrame::Plank);
-			const int32 B = 3 * K;
-			FImage PlankImg;
-			UTexture2D* PlankTex = nullptr;
-			if (Normal)
-			{
-				PlankImg = FImage(Normal->FillSize.X, Normal->FillSize.Y);
-				PlankTex = Cast<UTexture2D>(Normal->Fill.GetResourceObject());
-			}
-			else
-			{
-				PlankImg = PlanksImage(K);
-				PlankTex = MakeTexture(PlankImg, FString::Printf(TEXT("OceanPixelPlanks%d"), K));
-			}
-			Art = BuildFrameArt(Name, B, B, B, B, 48, [K, Kind](int32 X, int32 Y, int32 VW, int32 VH) { return PlankPixel(X, Y, VW, VH, K, Kind); },
-				PlankImg, PlankTex, FMargin(1.f));
-			break;
+			return *Found;
 		}
-		default: // Scroll
+		const FImage Img = ScrewImage(K);
+		return S.Screws.Add(K, ImageBrush(MakeTexture(Img, TEXT("OceanUIScrew"), false), Img));
+	}
+
+	const FSlateBrush& GetRim(int32 K)
+	{
+		FShared& S = Shared();
+		if (const FSlateBrush* Found = S.Rims.Find(K))
 		{
-			const int32 Lw = 6 * K, Tb = 3 * K;
-			const int32 E = 48;
-			Art = BuildFrameArt(Name, Lw, Tb, Lw, Tb, E, [K, E](int32 X, int32 Y, int32 VW, int32 VH) { return ScrollPixel(X, Y, VW, VH, K, E); },
-				S.ParchImg, S.ParchTex, FMargin(float(Lw - 1), float(K), float(Lw - 1), float(K)));
-			break;
+			return *Found;
 		}
-		}
-		return S.Frames.Add(Key, Art);
+		const FImage Img = RimImage(K);
+		return S.Rims.Add(K, ImageBrush(MakeTexture(Img, TEXT("OceanUIRim"), false), Img, ESlateBrushDrawType::Box, FMargin(4.f / 12.f)));
 	}
 
 	const FSlateBrush& GetIcon(EIcon Icon, int32 K)
@@ -1545,36 +884,10 @@ namespace
 			return *Found;
 		}
 		const FImage Img = IconImage(Icon, K);
-		return S.Icons.Add(Key, ImageBrush(MakeTexture(Img, FString::Printf(TEXT("OceanPixelIcon%d_%d"), int32(Icon), K)), Img));
+		return S.Icons.Add(Key, ImageBrush(MakeTexture(Img, TEXT("OceanUIIcon"), false), Img));
 	}
 
-	const FSlateBrush& GetRope(int32 K)
-	{
-		FShared& S = Shared();
-		if (const FSlateBrush* Found = S.Ropes.Find(K))
-		{
-			return *Found;
-		}
-		const FImage Img = RopeImage(K);
-		return S.Ropes.Add(K, ImageBrush(MakeTexture(Img, FString::Printf(TEXT("OceanPixelRope%d"), K)), Img, ESlateBrushTileType::Horizontal));
-	}
-
-	/** A line of title lettering, made once for each text, size and style. */
-	const FSlateBrush& GetTitle(const FString& Text, int32 K, bool bInk)
-	{
-		FShared& S = Shared();
-		const uint32 Key = FCrc::StrCrc32(*FString::Printf(TEXT("%d %d %s"), K, bInk ? 1 : 0, *Text));
-		if (const FSlateBrush* Found = S.Titles.Find(Key))
-		{
-			return *Found;
-		}
-		OceanTitleArt::FArt Art = OceanTitleArt::Draw(Text, K, bInk ? OceanTitleArt::EStyle::Ink : OceanTitleArt::EStyle::Gold);
-		FImage Img(Art.W, Art.H);
-		Img.P = MoveTemp(Art.Pixels);
-		return S.Titles.Add(Key, ImageBrush(MakeTexture(Img, TEXT("OceanPixelTitle")), Img));
-	}
-
-	/** Local offset that puts the widget's top left corner on a whole screen pixel (so no art pixel is split). */
+	/** Local offset that puts the widget's top left corner on a whole screen pixel. */
 	FVector2f SnapOffset(const FGeometry& G)
 	{
 		const FVector2f Abs = G.GetAbsolutePosition();
@@ -1583,8 +896,8 @@ namespace
 	}
 
 	/**
-	 * Draws Brush over the rectangle (X, Y, W, H) of the widget, F local units per texel. (Slate tiles a brush once per
-	 * texel per local unit whatever its ImageSize, so the element is drawn in a space scaled by F.)
+	 * Draws Brush over the rectangle (X, Y, W, H) of the widget, F local units per texel. (Slate lays a brush out in its
+	 * own local units, so the element is drawn in a space scaled by F: tiles and nine-slice margins come out in texels.)
 	 */
 	void DrawArt(FSlateWindowElementList& Out, int32 Layer, const FGeometry& Geometry, const FSlateBrush& Brush, const FVector2f& Origin, float X, float Y, float W, float H,
 		float F, const FLinearColor& Tint = FLinearColor::White)
@@ -1597,32 +910,59 @@ namespace
 			ESlateDrawEffect::None, Tint);
 	}
 
-	/** Text drawn R times finer than the design, G local units per text pixel. */
-	void TextMetrics(float Scale, int32& OutR, float& OutG)
+	// ------------------------------------------------------------------------------------------------
+	// Fonts
+	// ------------------------------------------------------------------------------------------------
+
+	struct FFonts
 	{
-		// The finest font (R) and the whole number of fine pixels per font pixel (G) that come nearest the size asked
-		// for (exactly, when they can).
-		const int32 K = Res(Scale);
-		int32 R = 1, Gp = K, BestErr = MAX_int32;
-		for (const int32 Cand : { 4, 3, 2 })
+		FSlateFontInfo Serif, SerifBold, Mono;
+	};
+
+	const FFonts& Fonts()
+	{
+		static FFonts* F = nullptr;
+		if (!F)
 		{
-			if (Cand > K)
+			F = new FFonts();
+			const FString Windows = FPaths::Combine(FPlatformMisc::GetEnvironmentVariable(TEXT("WINDIR")), TEXT("Fonts"));
+			const FString EngineFonts = FPaths::EngineContentDir() / TEXT("Slate/Fonts");
+			auto Pick = [&](std::initializer_list<const TCHAR*> Names, const TCHAR* Fallback)
 			{
-				continue;
-			}
-			const int32 G = FMath::Max(1, FMath::RoundToInt32(float(K) / Cand));
-			const int32 Err = FMath::Abs(Cand * G - K);
-			if (Err < BestErr)
+				for (const TCHAR* N : Names)
+				{
+					const FString Path = Windows / N;
+					if (!Windows.IsEmpty() && FPaths::FileExists(Path))
+					{
+						return Path;
+					}
+				}
+				return EngineFonts / Fallback;
+			};
+			auto Make = [](const FString& Path)
 			{
-				BestErr = Err;
-				R = Cand;
-				Gp = G;
-			}
+				return FSlateFontInfo(MakeShared<FStandaloneCompositeFont>(NAME_None, Path, EFontHinting::Default, EFontLoadingPolicy::LazyLoad), 10.f);
+			};
+			F->Serif = Make(Pick({ TEXT("pala.ttf"), TEXT("georgia.ttf"), TEXT("constan.ttf") }, TEXT("Roboto-Regular.ttf")));
+			F->SerifBold = Make(Pick({ TEXT("palab.ttf"), TEXT("georgiab.ttf"), TEXT("constanb.ttf") }, TEXT("Roboto-Bold.ttf")));
+			F->Mono = Make(EngineFonts / TEXT("DroidSansMono.ttf"));
 		}
-		OutR = R;
-		OutG = FinePx() * float(Gp);
+		return *F;
+	}
+
+	TSharedPtr<FSlateFontMeasure> Measurer()
+	{
+		if (!FSlateApplication::IsInitialized())
+		{
+			return nullptr;
+		}
+		return FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
 	}
 } // namespace
+
+// ----------------------------------------------------------------------------------------------------
+// The public helpers
+// ----------------------------------------------------------------------------------------------------
 
 float FinePx()
 {
@@ -1649,12 +989,25 @@ void NoteGeometryScale(float Scale)
 	}
 }
 
+float FontSize(float Scale)
+{
+	return 5.6f * Scale;
+}
+
+FSlateFontInfo Font(float Scale, bool bBold, bool bMono)
+{
+	const FFonts& F = Fonts();
+	FSlateFontInfo Info = bMono ? F.Mono : (bBold ? F.SerifBold : F.Serif);
+	Info.Size = FMath::Max(4.f, FontSize(Scale) * (bMono ? 0.86f : 1.f));
+	return Info;
+}
+
 FMargin FrameBorder(EFrame Frame)
 {
 	switch (Frame)
 	{
-	case EFrame::Panel:
-	case EFrame::Log: return FMargin(8.f);
+	case EFrame::Panel: return FMargin(8.f);
+	case EFrame::Log: return FMargin(5.f);
 	case EFrame::Scroll: return FMargin(6.f, 3.f);
 	default: return FMargin(3.f);
 	}
@@ -1667,31 +1020,108 @@ void PaintFrame(EFrame Frame, const FGeometry& Geometry, FSlateWindowElementList
 		return;
 	}
 	NoteGeometryScale(Geometry.Scale);
+	FShared& S = Shared();
 	const int32 K = Res(Scale);
-	const FFrameArt& Art = GetFrameArt(Frame, K);
 	const float F = FinePx();
+	const float U = Unit(Scale);
 	const FVector2f Size = FVector2f(Geometry.GetLocalSize());
 	const FVector2f O = SnapOffset(Geometry);
-	const FMargin& In = Art.FillInset;
-	DrawArt(Out, Layer, Geometry, Art.Fill, O, In.Left * F, In.Top * F, Size.X - (In.Left + In.Right) * F, Size.Y - (In.Top + In.Bottom) * F, F, FillTint);
-
-	const float L = Art.Border[0] * F, T = Art.Border[1] * F, R = Art.Border[2] * F, B = Art.Border[3] * F;
-	const float Cw = float(Art.CornerSize.X), Ch = float(Art.CornerSize.Y);
-	const float Lu = Art.Border[0] / Cw, Tv = Art.Border[1] / Ch;
-	auto Corner = [&](float X, float Y, float W, float H, float U0, float V0, float U1, float V1)
+	const float Alpha = FillTint.A;
+	const float WoodTexel = F * Res(1.f);
+	auto Shadow = [&](float Grow, float Dy, float A)
 	{
-		FSlateBrush Piece = Art.Corner;
-		Piece.SetUVRegion(FBox2f(FVector2f(U0, V0), FVector2f(U1, V1)));
-		DrawArt(Out, Layer + 1, Geometry, Piece, O, X, Y, W, H, F);
+		// (The blob's soft edge is half its image: drawn so it fades over Grow * 2.)
+		const float E = FMath::Max(Grow, 1.f);
+		FSlateBrush B = S.Shadow;
+		B.ImageSize = FVector2D(E * 2.f, E * 2.f);
+		FSlateDrawElement::MakeBox(Out, Layer, Geometry.ToPaintGeometry(Size + FVector2f(E * 2.f, E * 2.f), FSlateLayoutTransform(FVector2f(-E, -E + Dy))), &B,
+			ESlateDrawEffect::None, FLinearColor(0.f, 0.f, 0.f, A * Alpha));
 	};
-	Corner(0.f, 0.f, L, T, 0.f, 0.f, Lu, Tv);
-	Corner(Size.X - R, 0.f, R, T, Lu, 0.f, 1.f, Tv);
-	Corner(0.f, Size.Y - B, L, B, 0.f, Tv, Lu, 1.f);
-	Corner(Size.X - R, Size.Y - B, R, B, Lu, Tv, 1.f, 1.f);
-	DrawArt(Out, Layer + 1, Geometry, Art.Edge[0], O, L, 0.f, Size.X - L - R, T, F);
-	DrawArt(Out, Layer + 1, Geometry, Art.Edge[1], O, L, Size.Y - B, Size.X - L - R, B, F);
-	DrawArt(Out, Layer + 1, Geometry, Art.Edge[2], O, 0.f, T, L, Size.Y - T - B, F);
-	DrawArt(Out, Layer + 1, Geometry, Art.Edge[3], O, Size.X - R, T, R, Size.Y - T - B, F);
+	switch (Frame)
+	{
+	case EFrame::Panel:
+	{
+		const float B = 8.f * U;
+		Shadow(B * 0.9f, B * 0.35f, 0.7f);
+		// Planks, then shade creeping in from the edges, then the rope, then the brackets.
+		DrawArt(Out, Layer, Geometry, S.Wood, O, B * 0.3f, B * 0.3f, Size.X - B * 0.6f, Size.Y - B * 0.6f, WoodTexel, FillTint);
+		{
+			FSlateBrush In = S.InnerShadow;
+			const float E = B * 1.6f;
+			In.ImageSize = FVector2D(E / 0.45f, E / 0.45f);
+			FSlateDrawElement::MakeBox(Out, Layer + 1, Geometry.ToPaintGeometry(Size - FVector2f(B, B), FSlateLayoutTransform(O + FVector2f(B * 0.5f, B * 0.5f))), &In,
+				ESlateDrawEffect::None, FLinearColor(0.f, 0.f, 0.f, 0.75f * Alpha));
+		}
+		const FSlateBrush& RopeH = GetRope(K, false);
+		const FSlateBrush& RopeV = GetRope(K, true);
+		const float Across = RopeH.ImageSize.Y * F;
+		const float Mid = B * 0.42f;
+		const float Ends = B * 0.6f;
+		const FLinearColor RopeTint(1.f, 1.f, 1.f, Alpha);
+		DrawArt(Out, Layer + 2, Geometry, RopeH, O, Ends, Mid - Across * 0.5f, Size.X - Ends * 2.f, Across, F, RopeTint);
+		DrawArt(Out, Layer + 2, Geometry, RopeH, O, Ends, Size.Y - Mid - Across * 0.5f, Size.X - Ends * 2.f, Across, F, RopeTint);
+		DrawArt(Out, Layer + 2, Geometry, RopeV, O, Mid - Across * 0.5f, Ends, Across, Size.Y - Ends * 2.f, F, RopeTint);
+		DrawArt(Out, Layer + 2, Geometry, RopeV, O, Size.X - Mid - Across * 0.5f, Ends, Across, Size.Y - Ends * 2.f, F, RopeTint);
+		for (int32 c = 0; c < 4; ++c)
+		{
+			const FSlateBrush& Br = GetBracket(K, c);
+			const float W = Br.ImageSize.X * F;
+			DrawArt(Out, Layer + 3, Geometry, Br, O, (c & 1) ? Size.X - W : 0.f, (c & 2) ? Size.Y - W : 0.f, W, W, F, RopeTint);
+		}
+		break;
+	}
+	case EFrame::Log:
+	case EFrame::Scroll:
+	{
+		const bool bScroll = Frame == EFrame::Scroll;
+		Shadow(4.f * U, 1.5f * U, bScroll ? 0.6f : 0.45f);
+		const FLinearColor WoodTint = bScroll ? FLinearColor(0.85f * FillTint.R, 0.82f * FillTint.G, 0.8f * FillTint.B, 0.95f * Alpha)
+			: FLinearColor(0.6f * FillTint.R, 0.57f * FillTint.G, 0.55f * FillTint.B, 0.88f * Alpha);
+		DrawArt(Out, Layer, Geometry, S.Wood, O, U, U, Size.X - 2.f * U, Size.Y - 2.f * U, WoodTexel, WoodTint);
+		DrawArt(Out, Layer + 1, Geometry, GetRim(K), O, 0.f, 0.f, Size.X, Size.Y, F, FLinearColor(1.f, 1.f, 1.f, Alpha));
+		if (bScroll && Size.Y > 7.f * U)
+		{
+			// A screw at each end.
+			const FSlateBrush& Sc = GetScrew(K);
+			const float W = Sc.ImageSize.X * F;
+			for (const float X : { 3.f * U - W * 0.5f, Size.X - 3.f * U - W * 0.5f })
+			{
+				DrawArt(Out, Layer + 2, Geometry, Sc, O, FMath::RoundToFloat(X / F) * F, FMath::RoundToFloat((Size.Y - W) * 0.5f / F) * F, W, W, F,
+					FLinearColor(1.f, 1.f, 1.f, Alpha));
+			}
+		}
+		break;
+	}
+	default:
+	{
+		// A brass plaque: polished (and glowing) under the mouse, pressed in when clicked.
+		const int32 State = Frame == EFrame::PlankHover ? 1 : (Frame == EFrame::PlankPressed ? 2 : 0);
+		if (State == 1)
+		{
+			FSlateBrush Glow = S.Shadow;
+			const float E = 5.f * U;
+			Glow.ImageSize = FVector2D(E * 2.f, E * 2.f);
+			FSlateDrawElement::MakeBox(Out, Layer, Geometry.ToPaintGeometry(Size + FVector2f(E * 2.f, E * 2.f), FSlateLayoutTransform(FVector2f(-E, -E))), &Glow,
+				ESlateDrawEffect::None, FLinearColor(1.f, 0.64f, 0.14f, 0.55f * Alpha));
+		}
+		else
+		{
+			Shadow(2.5f * U, State == 2 ? 0.3f * U : 1.2f * U, 0.55f);
+		}
+		DrawArt(Out, Layer + 1, Geometry, GetPlaque(K, State), O, 0.f, 0.f, Size.X, Size.Y, F, FillTint);
+		if (Size.Y > 7.f * U && Size.X > 14.f * U)
+		{
+			const FSlateBrush& Sc = GetScrew(K);
+			const float W = Sc.ImageSize.X * F;
+			for (const float X : { 2.4f * U - W * 0.5f, Size.X - 2.4f * U - W * 0.5f })
+			{
+				DrawArt(Out, Layer + 2, Geometry, Sc, O, FMath::RoundToFloat(X / F) * F, FMath::RoundToFloat((Size.Y - W) * 0.5f / F) * F, W, W, F,
+					FLinearColor(1.f, 1.f, 1.f, Alpha));
+			}
+		}
+		break;
+	}
+	}
 }
 
 FIntPoint IconSize(EIcon Icon)
@@ -1721,7 +1151,8 @@ void PaintRope(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 La
 	NoteGeometryScale(Geometry.Scale);
 	const int32 K = Res(Scale);
 	const float F = FinePx();
-	DrawArt(Out, Layer, Geometry, GetRope(K), SnapOffset(Geometry), 0.f, 0.f, Geometry.GetLocalSize().X, 5 * K * F, F);
+	const FSlateBrush& Rope = GetRope(K, false);
+	DrawArt(Out, Layer, Geometry, Rope, SnapOffset(Geometry), 0.f, 0.f, Geometry.GetLocalSize().X, Rope.ImageSize.Y * F, F);
 }
 
 const FButtonStyle& InvisibleButtonStyle()
@@ -1748,34 +1179,47 @@ const FScrollBarStyle& ScrollBarStyle()
 	{
 		bMade = true;
 		Style = FCoreStyle::Get().GetWidgetStyle<FScrollBarStyle>("ScrollBar");
-		// A wooden peg (a little plank standing on end) in a dark groove.
-		auto Peg = [](bool bHover)
-		{
-			constexpr int32 W = 12, H = 36;
-			FImage Img(W, H);
-			for (int32 Y = 0; Y < H; ++Y)
-			{
-				for (int32 X = 0; X < W; ++X)
-				{
-					const FColor Edge = PlankPixel(X, Y, W, H, 2, bHover ? 1 : 0);
-					const bool bInside = !(Edge.A == 0 && (X == 0 || Y == 0 || X == W - 1 || Y == H - 1));
-					const FColor Wood = bInside ? Pick(WoodRamp, 0.5f + 0.15f * BoardGrain(9, X, Y, H, 6) + (bHover ? 0.12f : 0.f), X, Y) : Clear;
-					Img.Set(X, Y, Over(Wood, Edge));
-				}
-			}
-			FSlateBrush B = ImageBrush(MakeTexture(Img, bHover ? TEXT("OceanPixelPegHover") : TEXT("OceanPixelPeg")), Img);
-			B.DrawAs = ESlateBrushDrawType::Box;
-			B.Margin = FMargin(0.f, 1.f / 3.f, 0.f, 1.f / 3.f);
-			return B;
-		};
-		const FSlateBrush Thumb = Peg(false), ThumbHover = Peg(true);
-		FSlateBrush Groove = ImageBrush(Shared().LogTex, Shared().LogImg, ESlateBrushTileType::Both);
+		FShared& S = Shared();
+		FSlateBrush Groove = S.Pill;
+		Groove.TintColor = FSlateColor(FLinearColor(0.f, 0.f, 0.f, 0.45f));
+		Groove.ImageSize = FVector2D(14.0, 14.0);
+		FSlateBrush Thumb = S.Rod, ThumbHover = S.RodHover;
 		Style.SetNormalThumbImage(Thumb).SetHoveredThumbImage(ThumbHover).SetDraggedThumbImage(ThumbHover)
 			.SetVerticalBackgroundImage(Groove).SetHorizontalBackgroundImage(Groove)
 			.SetVerticalTopSlotImage(FSlateNoResource()).SetVerticalBottomSlotImage(FSlateNoResource())
 			.SetHorizontalTopSlotImage(FSlateNoResource()).SetHorizontalBottomSlotImage(FSlateNoResource());
 	}
 	return Style;
+}
+
+TSharedRef<SPixelText> PlaqueLabel(const FString& Text, float Scale, ETextJustify::Type Justify)
+{
+	return SNew(SPixelText).Text(Text).Scale(Scale).Bold(true).Color(Color::Engraved()).ShadowColor(Color::EngravedLight()).Justification(Justify);
+}
+
+void Warm()
+{
+	if (!IsInGameThread())
+	{
+		return;
+	}
+	Shared();
+	Fonts();
+	ScrollBarStyle();
+	const int32 K = Res(4.f);
+	GetRope(K, false);
+	GetRope(K, true);
+	for (int32 c = 0; c < 4; ++c)
+	{
+		GetBracket(K, c);
+	}
+	for (int32 s = 0; s < 3; ++s)
+	{
+		GetPlaque(Res(3.f), s);
+		GetPlaque(K, s);
+	}
+	GetScrew(K);
+	GetRim(Res(3.f));
 }
 } // namespace OceanPixelUI
 
@@ -1793,6 +1237,8 @@ void SPixelText::Construct(const FArguments& InArgs)
 	Justification = InArgs._Justification;
 	WrapWidth = InArgs._WrapWidth;
 	bMono = InArgs._Mono;
+	bBold = InArgs._Bold;
+	FontInfo = OceanPixelUI::Font(Scale, bBold || OutlineColor.A > 0.f, bMono);
 }
 
 void SPixelText::SetText(const FString& InText)
@@ -1800,6 +1246,7 @@ void SPixelText::SetText(const FString& InText)
 	if (InText != Text)
 	{
 		Text = InText;
+		bLayoutValid = false;
 		Invalidate(EInvalidateWidgetReason::Layout);
 	}
 }
@@ -1810,220 +1257,230 @@ void SPixelText::SetColor(const FLinearColor& InColor)
 	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
-int32 SPixelText::Advance(TCHAR C, int32 R) const
+float SPixelText::OutlineSize() const
 {
-	using namespace OceanPixelUI;
-	if (bMono)
+	return OutlineColor.A > 0.f ? FMath::Max(1.f, FMath::RoundToFloat(FontInfo.Size * 0.07f)) : 0.f;
+}
+
+float SPixelText::ShadowOffset() const
+{
+	return ShadowColor.A > 0.f ? FMath::Max(1.f, FMath::RoundToFloat(FontInfo.Size * 0.06f)) : 0.f;
+}
+
+float SPixelText::Margin() const
+{
+	return OutlineSize() + ShadowOffset();
+}
+
+void SPixelText::EnsureLayout() const
+{
+	if (bLayoutValid)
 	{
-		return 6 * R;
+		return;
 	}
-	// Outlined letters (titles) get extra room so their outlines do not run together.
-	return (BaseGlyphs()[GlyphIndex(C)].W + 1) * R + (OutlineColor.A > 0.f ? OutlineT(R) : 0);
-}
-
-int32 SPixelText::Margin(int32 R) const
-{
-	return (OutlineColor.A > 0.f || ShadowColor.A > 0.f) ? OceanPixelUI::OutlineT(R) : 0;
-}
-
-void SPixelText::Layout(int32 R, int32 WrapPx, TArray<FLine>& Out) const
-{
-	Out.Reset();
-	const int32 N = Text.Len();
-	auto Measure = [this, R](int32 Start, int32 Len)
+	const TSharedPtr<FSlateFontMeasure> M = OceanPixelUI::Measurer();
+	if (!M.IsValid())
 	{
-		int32 W = 0;
-		for (int32 k = 0; k < Len; ++k)
-		{
-			W += Advance(Text[Start + k], R);
-		}
-		return FMath::Max(W - R, 0);
-	};
-	int32 P0 = 0;
-	while (P0 <= N)
+		return;
+	}
+	bLayoutValid = true;
+	Lines.Reset();
+	LineHeight = float(M->GetMaxCharacterHeight(FontInfo));
+	auto Width = [&M, this](const FString& S) { return S.IsEmpty() ? 0.f : float(M->Measure(S, FontInfo).X); };
+	const float Wrap = WrapWidth > 0.f ? FMath::Max(WrapWidth - 2.f * Margin(), 1.f) : 0.f;
+	TArray<FString> Paras;
+	Text.ParseIntoArray(Paras, TEXT("\n"), false);
+	if (Paras.Num() == 0)
 	{
-		int32 P1 = P0;
-		while (P1 < N && Text[P1] != TEXT('\n'))
+		Paras.Add(FString());
+	}
+	for (FString& P : Paras)
+	{
+		P.ReplaceInline(TEXT("\r"), TEXT(""));
+		if (Wrap <= 0.f || Width(P) <= Wrap)
 		{
-			++P1;
+			Lines.Add({ P, Width(P) });
+			continue;
 		}
-		// One paragraph [P0, P1): lines no wider than WrapPx, broken at spaces.
-		int32 S = P0;
-		do
+		// Words onto the line while they fit.
+		TArray<FString> Words;
+		P.ParseIntoArray(Words, TEXT(" "), true);
+		FString Cur;
+		float CurW = 0.f;
+		for (const FString& Word : Words)
 		{
-			int32 W = 0, E = S, Break = -1;
-			while (E < P1)
+			const FString Try = Cur.IsEmpty() ? Word : Cur + TEXT(" ") + Word;
+			const float TryW = Width(Try);
+			if (!Cur.IsEmpty() && TryW > Wrap)
 			{
-				const int32 Adv = Advance(Text[E], R);
-				if (WrapPx > 0 && E > S && W + Adv - R > WrapPx)
-				{
-					break;
-				}
-				if (Text[E] == TEXT(' '))
-				{
-					Break = E;
-				}
-				W += Adv;
-				++E;
+				Lines.Add({ Cur, CurW });
+				Cur = Word;
+				CurW = Width(Word);
 			}
-			if (E < P1 && Break > S)
+			else
 			{
-				E = Break;
+				Cur = Try;
+				CurW = TryW;
 			}
-			FLine L;
-			L.Start = S;
-			L.Len = E - S;
-			L.Width = Measure(S, E - S);
-			Out.Add(L);
-			S = E;
-			while (S < P1 && E < P1 && Text[S] == TEXT(' '))
-			{
-				++S;
-			}
-		} while (S < P1);
-		P0 = P1 + 1;
+		}
+		Lines.Add({ Cur, CurW });
+	}
+	MaxWidth = 0.f;
+	for (const FLine& L : Lines)
+	{
+		MaxWidth = FMath::Max(MaxWidth, L.Width);
 	}
 }
 
 FVector2D SPixelText::ComputeDesiredSize(float) const
 {
-	using namespace OceanPixelUI;
-	int32 R;
-	float G;
-	TextMetrics(Scale, R, G);
-	const int32 M = Margin(R);
-	const int32 WrapPx = WrapWidth > 0.f ? FMath::Max(1, FMath::FloorToInt(WrapWidth / G) - 2 * M) : 0;
-	TArray<FLine> Lines;
-	Layout(R, WrapPx, Lines);
-	int32 W = 0;
-	for (const FLine& L : Lines)
-	{
-		W = FMath::Max(W, L.Width);
-	}
-	const int32 H = Lines.Num() * GlyphH * R + FMath::Max(Lines.Num() - 1, 0) * LineGap * R;
-	return FVector2D((W + 2 * M) * G, (H + 2 * M) * G);
+	EnsureLayout();
+	const float M = Margin();
+	return FVector2D(MaxWidth + 2.f * M, FMath::Max(Lines.Num(), 1) * LineHeight + 2.f * M);
 }
 
 int32 SPixelText::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
 	int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
 {
-	using namespace OceanPixelUI;
-	if (!IsInGameThread())
-	{
-		return LayerId;
-	}
-	NoteGeometryScale(AllottedGeometry.Scale);
-	int32 R;
-	float G;
-	TextMetrics(Scale, R, G);
-	const FFont& Font = GetFont(R);
-	const int32 T = Font.T;
-	const int32 M = Margin(R);
-	const int32 AvailPx = FMath::FloorToInt(float(AllottedGeometry.GetLocalSize().X) / G) - 2 * M;
-	const int32 WrapPx = WrapWidth > 0.f ? FMath::Max(1, FMath::FloorToInt(WrapWidth / G) - 2 * M) : 0;
-	TArray<FLine> Lines;
-	Layout(R, WrapPx, Lines);
-	const FVector2f Origin = SnapOffset(AllottedGeometry);
-
+	OceanPixelUI::NoteGeometryScale(AllottedGeometry.Scale);
+	EnsureLayout();
 	const float Opacity = InWidgetStyle.GetColorAndOpacityTint().A;
 	FLinearColor Main = Color.Get();
 	Main.A *= Opacity;
-	FLinearColor Shadow = ShadowColor;
-	Shadow.A *= Opacity;
+	FLinearColor Sh = ShadowColor;
+	Sh.A *= Opacity;
 	FLinearColor Edge = OutlineColor;
 	Edge.A *= Opacity;
-	// Outlined titles are shaded like metal: lighter at the top of each letter, darker at the bottom.
-	const bool bShade = Edge.A > 0.f;
-	FLinearColor Light = Main +(FLinearColor(1.f, 1.f, 1.f, Main.A) - Main) * 0.38f;
+	const float O = OutlineSize(), S = ShadowOffset(), M = O + S;
+	const float Avail = float(AllottedGeometry.GetLocalSize().X) - 2.f * M;
+	FSlateFontInfo Outlined = FontInfo;
+	if (O > 0.f)
+	{
+		Outlined.OutlineSettings.OutlineSize = int32(O);
+		Outlined.OutlineSettings.OutlineColor = Edge;
+	}
+	FSlateFontInfo ShadowFont = Outlined;
+	ShadowFont.OutlineSettings.OutlineColor = Sh;
+	FLinearColor Light = FMath::Lerp(Main, FLinearColor(1.f, 1.f, 0.92f, Main.A), 0.34f);
 	Light.A = Main.A;
-	FLinearColor Dark = Main * 0.55f;
-	Dark.A = Main.A;
-	const int32 TopRows = FMath::RoundToInt32(2.5f * R), BottomRow = FMath::RoundToInt32(5.3f * R), CapRows = 7 * R;
-
-	auto Cell = [&](const FSlateBrush& Brush, int32 Glyph, int32 Px, int32 Py, int32 Row0, int32 Rows, int32 Layer, const FLinearColor& Tint)
+	for (int32 i = 0; i < Lines.Num(); ++i)
 	{
-		// Px, Py: where the glyph's ink box starts (text pixels); Row0 / Rows: a band of rows of the cell, or all of it.
-		const int32 W = BaseGlyphs()[Glyph].W * R + 2 * T;
-		const int32 CellRows = GlyphH * R + 2 * T;
-		const int32 R0 = Rows > 0 ? T + Row0 : 0;
-		const int32 Rn = Rows > 0 ? Rows : CellRows;
-		FSlateBrush Piece = Brush;
-		const FBox2f& Full = Brush.GetUVRegion();
-		const float Vh = Full.Max.Y - Full.Min.Y;
-		Piece.SetUVRegion(FBox2f(FVector2f(Full.Min.X, Full.Min.Y + Vh * R0 / CellRows), FVector2f(Full.Max.X, Full.Min.Y + Vh * (R0 + Rn) / CellRows)));
-		DrawArt(OutDrawElements, Layer, AllottedGeometry, Piece, Origin, (Px - T) * G, (Py - T + R0) * G, W * G, Rn * G, G, Tint);
-	};
-
-	for (int32 li = 0; li < Lines.Num(); ++li)
-	{
-		const FLine& L = Lines[li];
-		int32 X = M;
+		const FLine& L = Lines[i];
+		if (L.Text.IsEmpty())
+		{
+			continue;
+		}
+		float X = M;
 		if (Justification == ETextJustify::Center)
 		{
-			X = M + FMath::Max((AvailPx - L.Width) / 2, 0);
+			X = M + FMath::Max((Avail - L.Width) * 0.5f, 0.f);
 		}
 		else if (Justification == ETextJustify::Right)
 		{
-			X = M + FMath::Max(AvailPx - L.Width, 0);
+			X = M + FMath::Max(Avail - L.Width, 0.f);
 		}
-		const int32 Y = M + li * (GlyphH + LineGap) * R;
-		for (int32 k = 0; k < L.Len; ++k)
+		const float Y = M + i * LineHeight;
+		// (Slate moves outlined letters right by their outline: drawn that much to the left, they sit at X.)
+		auto Geo = [&](float Px, float Py) { return AllottedGeometry.ToPaintGeometry(FVector2f(L.Width + 2.f * O + 2.f, LineHeight), FSlateLayoutTransform(FVector2f(Px, Py))); };
+		if (Sh.A > 0.f)
 		{
-			const TCHAR C = Text[L.Start + k];
-			const int32 Gi = GlyphIndex(C);
-			if (C != TEXT(' '))
-			{
-				const int32 Gx = X + (bMono ? FMath::Max((5 - BaseGlyphs()[Gi].W) * R / 2, 0) : 0);
-				if (Shadow.A > 0.f)
-				{
-					Cell(Edge.A > 0.f ? Font.Edge[Gi] : Font.Fill[Gi], Gi, Gx + T, Y + T, 0, 0, LayerId, Shadow);
-				}
-				if (Edge.A > 0.f)
-				{
-					Cell(Font.Edge[Gi], Gi, Gx, Y, 0, 0, LayerId, Edge);
-				}
-				Cell(Font.Fill[Gi], Gi, Gx, Y, 0, 0, LayerId + 1, Main);
-				if (bShade)
-				{
-					Cell(Font.Fill[Gi], Gi, Gx, Y, 0, TopRows, LayerId + 2, Light);
-					Cell(Font.Fill[Gi], Gi, Gx, Y, BottomRow, CapRows - BottomRow, LayerId + 2, Dark);
-				}
-			}
-			X += Advance(C, R);
+			FSlateDrawElement::MakeText(OutDrawElements, LayerId, Geo(X - O + S, Y + S), L.Text, ShadowFont, ESlateDrawEffect::None, Sh);
+		}
+		FSlateDrawElement::MakeText(OutDrawElements, LayerId + 1, Geo(X - O, Y), L.Text, Outlined, ESlateDrawEffect::None, Main);
+		if (O > 0.f && Edge.A > 0.f)
+		{
+			// Lit like metal: the upper part of the letters lighter.
+			OutDrawElements.PushClip(FSlateClippingZone(AllottedGeometry.ToPaintGeometry(FVector2f(L.Width + 2.f * O, LineHeight * 0.5f), FSlateLayoutTransform(FVector2f(X - O, Y)))));
+			FSlateDrawElement::MakeText(OutDrawElements, LayerId + 3, Geo(X, Y), L.Text, FontInfo, ESlateDrawEffect::None, Light);
+			OutDrawElements.PopClip();
 		}
 	}
-	return LayerId + 2;
+	return LayerId + 3;
 }
 
 // ----------------------------------------------------------------------------------------------------
 // SPixelTitle
 // ----------------------------------------------------------------------------------------------------
 
+namespace
+{
+	float TitleOutline(const FSlateFontInfo& F) { return FMath::Max(1.f, FMath::RoundToFloat(F.Size * 0.06f)); }
+	float TitleShadow(const FSlateFontInfo& F) { return FMath::Max(1.f, FMath::RoundToFloat(F.Size * 0.07f)); }
+}
+
+void SPixelTitle::Construct(const FArguments& InArgs)
+{
+	Text = InArgs._Text;
+	Scale = InArgs._Scale;
+	bInk = InArgs._Ink;
+	FontInfo = OceanPixelUI::Font(Scale * (bInk ? 1.f : 1.12f), true);
+	FontInfo.LetterSpacing = bInk ? 20 : 40;
+}
+
+void SPixelTitle::SetText(const FString& InText)
+{
+	if (InText != Text)
+	{
+		Text = InText;
+		Invalidate(EInvalidateWidgetReason::Layout);
+	}
+}
+
 FVector2D SPixelTitle::ComputeDesiredSize(float) const
 {
-	using namespace OceanPixelUI;
-	if (!IsInGameThread())
+	const TSharedPtr<FSlateFontMeasure> M = OceanPixelUI::Measurer();
+	if (!M.IsValid())
 	{
-		return FVector2D::ZeroVector;
+		return FVector2D(100.0, 40.0);
 	}
-	return FVector2D(GetTitle(Text, Res(Scale), bInk).GetImageSize()) * FinePx();
+	const float Pad = TitleOutline(FontInfo) + TitleShadow(FontInfo);
+	return FVector2D(float(M->Measure(Text, FontInfo).X) + 2.f * Pad, float(M->GetMaxCharacterHeight(FontInfo)) + 2.f * Pad);
 }
 
 int32 SPixelTitle::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
 	int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
 {
 	using namespace OceanPixelUI;
-	if (!IsInGameThread())
+	NoteGeometryScale(AllottedGeometry.Scale);
+	const TSharedPtr<FSlateFontMeasure> M = Measurer();
+	if (!M.IsValid() || Text.IsEmpty())
 	{
 		return LayerId;
 	}
-	NoteGeometryScale(AllottedGeometry.Scale);
-	const FSlateBrush& Brush = GetTitle(Text, Res(Scale), bInk);
-	const float F = FinePx();
-	const FVector2f Size = Brush.GetImageSize() * F;
-	DrawArt(OutDrawElements, LayerId, AllottedGeometry, Brush, SnapOffset(AllottedGeometry), 0.f, 0.f, Size.X, Size.Y, F,
-		FLinearColor(1.f, 1.f, 1.f, InWidgetStyle.GetColorAndOpacityTint().A));
-	return LayerId;
+	const float A = InWidgetStyle.GetColorAndOpacityTint().A;
+	const float O = TitleOutline(FontInfo), S = TitleShadow(FontInfo), Pad = O + S;
+	const float W = float(M->Measure(Text, FontInfo).X), H = float(M->GetMaxCharacterHeight(FontInfo));
+	auto Geo = [&](float X, float Y) { return AllottedGeometry.ToPaintGeometry(FVector2f(W + 2.f * O + 4.f, H), FSlateLayoutTransform(FVector2f(X, Y))); };
+	FLinearColor Shadow(0.f, 0.f, 0.f, 0.7f * A);
+	if (bInk)
+	{
+		FSlateDrawElement::MakeText(OutDrawElements, LayerId, Geo(Pad + S * 0.6f, Pad + S * 0.6f), Text, FontInfo, ESlateDrawEffect::None, Shadow);
+		FLinearColor Ink = Color::Ink();
+		Ink.A *= A;
+		FSlateDrawElement::MakeText(OutDrawElements, LayerId + 1, Geo(Pad, Pad), Text, FontInfo, ESlateDrawEffect::None, Ink);
+		return LayerId + 1;
+	}
+	// Carved gold: a deep shadow, a dark outline, the gold, and the light on the upper half of the letters.
+	FSlateFontInfo Outlined = FontInfo;
+	Outlined.OutlineSettings.OutlineSize = int32(O);
+	Outlined.OutlineSettings.OutlineColor = FLinearColor(Color::DarkOutline().R, Color::DarkOutline().G, Color::DarkOutline().B, A);
+	FSlateFontInfo ShadowFont = Outlined;
+	ShadowFont.OutlineSettings.OutlineColor = Shadow;
+	FSlateDrawElement::MakeText(OutDrawElements, LayerId, Geo(Pad - O + S, Pad + S), Text, ShadowFont, ESlateDrawEffect::None, Shadow);
+	FLinearColor Gold = Color::Srgb(222, 160, 44);
+	Gold.A = A;
+	FSlateDrawElement::MakeText(OutDrawElements, LayerId + 1, Geo(Pad - O, Pad), Text, Outlined, ESlateDrawEffect::None, Gold);
+	FLinearColor Light = Color::Srgb(255, 226, 128);
+	Light.A = A;
+	OutDrawElements.PushClip(FSlateClippingZone(AllottedGeometry.ToPaintGeometry(FVector2f(W + 4.f, H * 0.52f), FSlateLayoutTransform(FVector2f(Pad, Pad)))));
+	FSlateDrawElement::MakeText(OutDrawElements, LayerId + 3, Geo(Pad, Pad), Text, FontInfo, ESlateDrawEffect::None, Light);
+	OutDrawElements.PopClip();
+	FLinearColor Glint = Color::Srgb(255, 250, 220);
+	Glint.A = 0.55f * A;
+	OutDrawElements.PushClip(FSlateClippingZone(AllottedGeometry.ToPaintGeometry(FVector2f(W + 4.f, H * 0.3f), FSlateLayoutTransform(FVector2f(Pad, Pad)))));
+	FSlateDrawElement::MakeText(OutDrawElements, LayerId + 4, Geo(Pad, Pad), Text, FontInfo, ESlateDrawEffect::None, Glint);
+	OutDrawElements.PopClip();
+	return LayerId + 4;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -2055,7 +1512,7 @@ int32 SPixelFrame::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeom
 	FLinearColor Tint = FillTint;
 	Tint.A *= InWidgetStyle.GetColorAndOpacityTint().A;
 	OceanPixelUI::PaintFrame(Frame, AllottedGeometry, OutDrawElements, LayerId, Scale, Tint);
-	return SCompoundWidget::OnPaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId + 2, InWidgetStyle, bParentEnabled);
+	return SCompoundWidget::OnPaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId + 4, InWidgetStyle, bParentEnabled);
 }
 
 void SPixelButton::Construct(const FArguments& InArgs)
@@ -2089,30 +1546,37 @@ bool SPixelButton::IsButtonPressed() const
 
 FMargin SPixelButton::GetContentPadding() const
 {
-	// Pressed in: the label moves down and right a little.
+	// Pressed in: the label moves down a little.
 	const float U = OceanPixelUI::Unit(Scale);
 	const FMargin B = OceanPixelUI::FrameBorder(OceanPixelUI::EFrame::Plank);
-	const float Push = IsButtonPressed() ? FMath::Max(1, OceanPixelUI::Res(Scale) / 2) * OceanPixelUI::FinePx() : 0.f;
-	return FMargin((B.Left + Padding.Left) * U + Push, (B.Top + Padding.Top) * U + Push, (B.Right + Padding.Right) * U - Push, (B.Bottom + Padding.Bottom) * U - Push);
+	const float Push = IsButtonPressed() ? FMath::Max(1.f, 0.4f * U) : 0.f;
+	return FMargin((B.Left + Padding.Left) * U, (B.Top + Padding.Top) * U + Push, (B.Right + Padding.Right) * U, (B.Bottom + Padding.Bottom) * U - Push);
 }
 
 int32 SPixelButton::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements,
 	int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
 {
 	using namespace OceanPixelUI;
-	const EFrame F = IsButtonPressed() ? EFrame::PlankPressed : (IsButtonHovered() ? EFrame::PlankHover : EFrame::Plank);
+	// A tint brighter than white lights the plaque up (the page that is open, the choice that is made): it glows as if
+	// the mouse were on it.
 	FLinearColor Fill = Tint.Get();
-	if (IsButtonPressed())
+	const bool bLit = Fill.R > 1.05f;
+	const float Opacity = InWidgetStyle.GetColorAndOpacityTint().A;
+	if (bLit)
 	{
-		Fill *= 0.78f;
+		// A lantern's glow round it, and the brass polished bright.
+		Fill = FLinearColor(1.12f, 1.07f, 0.98f, Fill.A);
+		FSlateBrush Glow = Shared().Shadow;
+		const float E = 7.f * Unit(Scale);
+		Glow.ImageSize = FVector2D(E * 2.f, E * 2.f);
+		const FVector2f Size = FVector2f(AllottedGeometry.GetLocalSize());
+		FSlateDrawElement::MakeBox(OutDrawElements, LayerId, AllottedGeometry.ToPaintGeometry(Size + FVector2f(E * 2.f, E * 2.f), FSlateLayoutTransform(FVector2f(-E, -E))), &Glow,
+			ESlateDrawEffect::None, FLinearColor(1.f, 0.7f, 0.18f, 0.85f * Opacity));
 	}
-	else if (IsButtonHovered())
-	{
-		Fill *= 1.12f;
-	}
-	Fill.A = Tint.Get().A * InWidgetStyle.GetColorAndOpacityTint().A;
+	const EFrame F = IsButtonPressed() ? EFrame::PlankPressed : ((IsButtonHovered() || bLit) ? EFrame::PlankHover : EFrame::Plank);
+	Fill.A *= Opacity;
 	PaintFrame(F, AllottedGeometry, OutDrawElements, LayerId, Scale, Fill);
-	return SCompoundWidget::OnPaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId + 2, InWidgetStyle, bParentEnabled);
+	return SCompoundWidget::OnPaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId + 4, InWidgetStyle, bParentEnabled);
 }
 
 void SPixelIcon::SetIcon(OceanPixelUI::EIcon InIcon)
@@ -2147,8 +1611,12 @@ int32 SPixelRope::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeome
 
 FVector2D SPixelRope::ComputeDesiredSize(float) const
 {
-	return FVector2D(8.0, 5.0 * OceanPixelUI::Unit(Scale));
+	return FVector2D(8.0, (5.0 * OceanPixelUI::Res(Scale) + 2.0) * OceanPixelUI::FinePx());
 }
+
+// ----------------------------------------------------------------------------------------------------
+// SPixelFit
+// ----------------------------------------------------------------------------------------------------
 
 SPixelFit::SPixelFit()
 	: Versions(this)
@@ -2197,15 +1665,29 @@ FVector2D SPixelFit::ComputeDesiredSize(float) const
 	{
 		return FVector2D::ZeroVector;
 	}
-	// By width, the height of the version shown last time (the smaller ones are lower), and no more width than the narrowest needs.
 	return bByWidth ? FVector2D(Versions.GetChildAt(N - 1)->GetDesiredSize().X, Versions.GetChildAt(FMath::Clamp(LastPick, 0, N - 1))->GetDesiredSize().Y)
 		: Versions.GetChildAt(0)->GetDesiredSize();
 }
 
-
 // ----------------------------------------------------------------------------------------------------
 // SPixelSlider, SPixelSwatch
 // ----------------------------------------------------------------------------------------------------
+
+namespace
+{
+	/** A pill-shaped box (round ends) of a colour. */
+	void Pill(FSlateWindowElementList& Out, int32 Layer, const FGeometry& Geo, float X, float Y, float W, float H, const FLinearColor& C)
+	{
+		if (W <= 0.f || H <= 0.f)
+		{
+			return;
+		}
+		FSlateBrush B = OceanPixelUI::Shared().Pill;
+		const float R = FMath::Min(W, H);
+		B.ImageSize = FVector2D(R, R);
+		FSlateDrawElement::MakeBox(Out, Layer, Geo.ToPaintGeometry(FVector2f(W, H), FSlateLayoutTransform(FVector2f(X, Y))), &B, ESlateDrawEffect::None, C);
+	}
+}
 
 void SPixelSlider::Construct(const FArguments& InArgs)
 {
@@ -2224,32 +1706,30 @@ int32 SPixelSlider::OnPaint(const FPaintArgs& Args, const FGeometry& Geo, const 
 {
 	using namespace OceanPixelUI;
 	NoteGeometryScale(Geo.Scale);
-	const FSlateBrush* White = FCoreStyle::Get().GetBrush("WhiteBrush");
 	const FVector2f Size = FVector2f(Geo.GetLocalSize());
 	const float U = Unit(Scale);
 	const float Knob = 11.f * U;
 	const float X0 = Knob * 0.5f, X1 = Size.X - Knob * 0.5f;
 	const float V = FMath::Clamp(Value.Get(), 0.f, 1.f);
 	const float Kx = FMath::Lerp(X0, X1, V);
-	const float Ty = Size.Y * 0.5f - 2.f * U, Th = 4.f * U;
-	auto Box = [&](float X, float Y, float W, float H, const FLinearColor& C, int32 L)
-	{
-		FSlateDrawElement::MakeBox(Out, L, Geo.ToPaintGeometry(FVector2f(W, H), FSlateLayoutTransform(FVector2f(X, Y))), White, ESlateDrawEffect::None, C);
-	};
-	// The groove (dark, with a light lower lip), gold up to the coin.
-	Box(X0 - U, Ty - U, X1 - X0 + 2.f * U, Th + 2.f * U, Color::DarkOutline(), Layer);
-	Box(X0, Ty, X1 - X0, Th, Color::Srgb(70, 44, 22), Layer + 1);
-	Box(X0, Ty + Th - U, X1 - X0, U, Color::Srgb(120, 84, 48), Layer + 1);
-	Box(X0, Ty, Kx - X0, Th, Color::Srgb(236, 188, 62), Layer + 2);
-	Box(X0, Ty, Kx - X0, U, Color::Srgb(255, 236, 150), Layer + 2);
+	const float Th = 4.f * U, Ty = Size.Y * 0.5f - Th * 0.5f;
+	// The groove cut in the board (dark, with a light lower lip), brass up to the coin.
+	Pill(Out, Layer, Geo, X0 - U, Ty - U, X1 - X0 + 2.f * U, Th + 2.f * U, Color::Srgb(200, 170, 120, 90));
+	Pill(Out, Layer + 1, Geo, X0 - U, Ty - U, X1 - X0 + 2.f * U, Th + U, Color::Srgb(12, 6, 2, 230));
+	Pill(Out, Layer + 2, Geo, X0, Ty, Kx - X0 + Th * 0.5f, Th, Color::Srgb(214, 160, 58));
+	Pill(Out, Layer + 3, Geo, X0 + U * 0.5f, Ty + U * 0.4f, Kx - X0, Th * 0.35f, Color::Srgb(255, 232, 150, 200));
 	// Ten notches along it.
+	const FSlateBrush* White = FCoreStyle::Get().GetBrush("WhiteBrush");
 	for (int32 i = 0; i <= 10; ++i)
 	{
-		Box(FMath::RoundToFloat(FMath::Lerp(X0, X1, i / 10.f)), Ty + Th + 2.f * U, U, (i % 5 == 0 ? 3.f : 2.f) * U, Color::FadedInk(), Layer + 1);
+		const float Nx = FMath::Lerp(X0, X1, i / 10.f);
+		const float Nh = (i % 5 == 0 ? 3.f : 2.f) * U;
+		FSlateDrawElement::MakeBox(Out, Layer + 1, Geo.ToPaintGeometry(FVector2f(FMath::Max(1.f, U * 0.5f), Nh), FSlateLayoutTransform(FVector2f(Nx, Ty + Th + 2.f * U))), White,
+			ESlateDrawEffect::None, Color::FadedInk());
 	}
 	const FIntPoint Ic = IconSize(EIcon::Coin);
-	PaintIcon(EIcon::Coin, Geo, Out, Layer + 3, Scale, FVector2f(Kx - Ic.X * U * 0.5f, Size.Y * 0.5f - Ic.Y * U * 0.5f));
-	return Layer + 3;
+	PaintIcon(EIcon::Coin, Geo, Out, Layer + 4, Scale, FVector2f(Kx - Ic.X * U * 0.5f, Size.Y * 0.5f - Ic.Y * U * 0.5f));
+	return Layer + 4;
 }
 
 FReply SPixelSlider::OnMouseButtonDown(const FGeometry& Geo, const FPointerEvent& E)
@@ -2320,28 +1800,20 @@ int32 SPixelSwatch::OnPaint(const FPaintArgs& Args, const FGeometry& Geo, const 
 {
 	using namespace OceanPixelUI;
 	NoteGeometryScale(Geo.Scale);
-	const FSlateBrush* White = FCoreStyle::Get().GetBrush("WhiteBrush");
 	const float U = Unit(Scale);
 	const float S = FMath::Min(float(Geo.GetLocalSize().X), float(Geo.GetLocalSize().Y));
-	auto Box = [&](float X, float Y, float W, float H, const FLinearColor& C, int32 L)
-	{
-		FSlateDrawElement::MakeBox(Out, L, Geo.ToPaintGeometry(FVector2f(W, H), FSlateLayoutTransform(FVector2f(X, Y))), White, ESlateDrawEffect::None, C);
-	};
 	const bool bOn = Selected.Get(false);
 	const bool bHover = IsHovered();
-	// Dark outline, a wooden (or gold, when chosen) frame two pixels wide, then the colour with a light top edge.
-	Box(0.f, 0.f, S, S, Color::DarkOutline(), Layer);
-	const FLinearColor Frame = bOn ? Color::Gold() : (bHover ? Color::Srgb(196, 150, 96) : Color::Srgb(132, 92, 52));
-	Box(U, U, S - 2.f * U, S - 2.f * U, Frame, Layer + 1);
-	if (bOn)
-	{
-		Box(U, U, S - 2.f * U, U, Color::Srgb(255, 236, 150), Layer + 2);
-	}
+	// A dark rim, a brass (chosen) or dark wood ring, then the colour with light on its top.
+	Pill(Out, Layer, Geo, 0.f, 0.f, S, S, Color::DarkOutline());
+	Pill(Out, Layer + 1, Geo, U, U, S - 2.f * U, S - 2.f * U, bOn ? Color::Srgb(236, 190, 84) : (bHover ? Color::Srgb(150, 110, 66) : Color::Srgb(86, 58, 32)));
 	const float In = 3.f * U;
-	Box(In, In, S - 2.f * In, S - 2.f * In, Color::DarkOutline(), Layer + 2);
+	Pill(Out, Layer + 2, Geo, In, In, S - 2.f * In, S - 2.f * In, Color::DarkOutline());
 	const FLinearColor Lin = FLinearColor::FromSRGBColor(Colour.ToFColor(false));
-	Box(In + U, In + U, S - 2.f * In - 2.f * U, S - 2.f * In - 2.f * U, Lin, Layer + 3);
-	Box(In + U, In + U, S - 2.f * In - 2.f * U, U, FMath::Lerp(Lin, FLinearColor::White, 0.35f), Layer + 4);
+	Pill(Out, Layer + 3, Geo, In + U * 0.6f, In + U * 0.6f, S - 2.f * In - 1.2f * U, S - 2.f * In - 1.2f * U, Lin);
+	FLinearColor Shine = FMath::Lerp(Lin, FLinearColor::White, 0.45f);
+	Shine.A = 0.6f;
+	Pill(Out, Layer + 4, Geo, In + 1.6f * U, In + 1.2f * U, S - 2.f * In - 3.2f * U, (S - 2.f * In) * 0.28f, Shine);
 	return Layer + 4;
 }
 

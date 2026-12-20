@@ -874,9 +874,15 @@ void ProcTextures::CloudCover(int32 Size, TArray<FColor>& Out)
 
 void ProcTextures::CloudNoise(int32 Size, TArray<FColor>& Out)
 {
-	Out.SetNumUninitialized(Size * Size * Size);
-	ParallelFor(Size, [&](int32 Z)
+	CloudNoiseSlices(Size, 0, Size, Out);
+}
+
+void ProcTextures::CloudNoiseSlices(int32 Size, int32 FirstZ, int32 NumZ, TArray<FColor>& Out)
+{
+	Out.SetNumUninitialized(Size * Size * NumZ);
+	ParallelFor(NumZ, [&](int32 Slice)
 	{
+		const int32 Z = ((FirstZ + Slice) % Size + Size) % Size;
 		for (int32 Y = 0; Y < Size; ++Y)
 		{
 			for (int32 X = 0; X < Size; ++X)
@@ -896,7 +902,7 @@ void ProcTextures::CloudNoise(int32 Size, TArray<FColor>& Out)
 				const float Lo = WorleyLow - 1.f;
 				const float PerlinWorley = FMath::Clamp((Perlin - Lo) / (1.f - Lo), 0.f, 1.f);
 				const float WorleyHigh = W8 * 0.625f + W16 * 0.25f + W32 * 0.125f;
-				Out[(Z * Size + Y) * Size + X] = FColor(uint8(FMath::RoundToInt32(PerlinWorley * 255.f)), uint8(FMath::RoundToInt32(WorleyHigh * 255.f)),
+				Out[(Slice * Size + Y) * Size + X] = FColor(uint8(FMath::RoundToInt32(PerlinWorley * 255.f)), uint8(FMath::RoundToInt32(WorleyHigh * 255.f)),
 					uint8(FMath::RoundToInt32(Perlin * 255.f)), 255);
 			}
 		}

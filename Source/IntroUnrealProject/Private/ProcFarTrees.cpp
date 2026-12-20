@@ -445,6 +445,10 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 	if (const FOceanSettlementMap* Map = Gen.GetSettlements())
 	{
 		Map->SitesTouching(FBox2D(FVector2D(X0, Y0), FVector2D(X0 + CellCm, Y0 + CellCm)), Towns);
+		for (FOceanSettlement& T : Towns)
+		{
+			T.Center = Map->GetLayout(T)->Middle; // (where it really stands)
+		}
 	}
 	const int32 Grid = FMath::RoundToInt32(CellCm / SpacingCm);
 	const double SquareM2 = (SpacingCm / 100.0) * (SpacingCm / 100.0);
@@ -471,7 +475,7 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 			}
 			const FProcWorldSample Smp = Gen.Sample(X, Y);
 			const float Hm = float(Smp.HeightCm * 0.01);
-			if (Hm < 0.5f)
+			if (Hm < 0.5f || Smp.WaterBed > 0.3f)
 			{
 				continue;
 			}
@@ -519,7 +523,7 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 			{
 				continue;
 			}
-			const float Woods = ProcForest::WoodsPer100m2(TablePer * 100.f, Smp.TreeCover, WoodsSpacingM, WoodsFill) * 0.01f;
+			const float Woods = ProcForest::WoodsPer100m2(TablePer * 100.f, Smp.TreeCover, WoodsSpacingM, WoodsFill) * ProcForest::OpenCountry(Smp) * 0.01f;
 			const float Leafy = Per[0] + Per[1] + Per[3];
 			const float Broad = Per[0] + Per[3];
 			// (the evergreens only where it is cold enough for them, and only where they grow at all)

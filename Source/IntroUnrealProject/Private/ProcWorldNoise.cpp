@@ -93,6 +93,88 @@ float FProcNoise::Noise2(double X, double Y) const
 	return float(Lerp(X1, X2, V) * 0.7071);
 }
 
+float FProcNoise::Noise2D(double X, double Y, double& OutDx, double& OutDy) const
+{
+	using namespace ProcNoiseImpl;
+	const double Fx = FMath::FloorToDouble(X);
+	const double Fy = FMath::FloorToDouble(Y);
+	const int32 Xi = int32(int64(Fx) & 255);
+	const int32 Yi = int32(int64(Fy) & 255);
+	const double Xf = X - Fx;
+	const double Yf = Y - Fy;
+	const double U = Fade(Xf);
+	const double V = Fade(Yf);
+	const double Du = 30.0 * Xf * Xf * (Xf - 1.0) * (Xf - 1.0);
+	const double Dv = 30.0 * Yf * Yf * (Yf - 1.0) * (Yf - 1.0);
+	// The corners' gradients (as Grad2 has them).
+	auto G = [](int32 H, double& Gx, double& Gy)
+	{
+		switch (H & 7)
+		{
+		case 0: Gx = 1.0; Gy = 1.0; break;
+		case 1: Gx = -1.0; Gy = 1.0; break;
+		case 2: Gx = 1.0; Gy = -1.0; break;
+		case 3: Gx = -1.0; Gy = -1.0; break;
+		case 4: Gx = 1.41421356; Gy = 0.0; break;
+		case 5: Gx = -1.41421356; Gy = 0.0; break;
+		case 6: Gx = 0.0; Gy = 1.41421356; break;
+		default: Gx = 0.0; Gy = -1.41421356; break;
+		}
+	};
+	const int32 A = Perm[Xi] + Yi;
+	const int32 B = Perm[Xi + 1] + Yi;
+	double Ax, Ay, Bx, By, Cx, Cy, Dx, Dy;
+	G(Perm[A], Ax, Ay);
+	G(Perm[B], Bx, By);
+	G(Perm[A + 1], Cx, Cy);
+	G(Perm[B + 1], Dx, Dy);
+	const double Va = Ax * Xf + Ay * Yf;
+	const double Vb = Bx * (Xf - 1.0) + By * Yf;
+	const double Vc = Cx * Xf + Cy * (Yf - 1.0);
+	const double Vd = Dx * (Xf - 1.0) + Dy * (Yf - 1.0);
+	const double K = Va - Vb - Vc + Vd;
+	const double N = Va + U * (Vb - Va) + V * (Vc - Va) + U * V * K;
+	OutDx = (Ax + U * (Bx - Ax) + V * (Cx - Ax) + U * V * (Ax - Bx - Cx + Dx) + Du * ((Vb - Va) + V * K)) * 0.7071;
+	OutDy = (Ay + U * (By - Ay) + V * (Cy - Ay) + U * V * (Ay - By - Cy + Dy) + Dv * ((Vc - Va) + U * K)) * 0.7071;
+	return float(N * 0.7071);
+}
+
+float FProcNoise::ErodedFbm2(double X, double Y, int32 Octaves, double Erosion, double* OutDx, double* OutDy) const
+{
+	// Each octave is damped where the ones before it are steep: smooth valleys and slopes, the detail kept on the tops
+	// and in the hollows, as on worn-down hills (the derivative trick). The slope fed forward is the sum's own.
+	double Sum = 0.0, Amp = 1.0, Norm = 0.0, Freq = 1.0;
+	double Sx = 0.0, Sy = 0.0;    // the octaves' raw slopes so far (what damps the next ones)
+	double Gx = 0.0, Gy = 0.0;    // the sum's slope, per unit of X and Y
+	for (int32 o = 0; o < Octaves; ++o)
+	{
+		const double Ox = (X * 0.8 - Y * 0.6) * Freq + o * 17.137;
+		const double Oy = (X * 0.6 + Y * 0.8) * Freq - o * 31.519;
+		double Nx, Ny;
+		const double N = Noise2D(Ox, Oy, Nx, Ny);
+		// Back to X and Y (the lattice is turned by the same rotation every octave).
+		const double Dx = (Nx * 0.8 + Ny * 0.6), Dy = (-Nx * 0.6 + Ny * 0.8);
+		Sx += Dx;
+		Sy += Dy;
+		const double Damp = 1.0 / (1.0 + Erosion * (Sx * Sx + Sy * Sy));
+		Sum += Amp * N * Damp;
+		Gx += Amp * Dx * Damp * Freq;
+		Gy += Amp * Dy * Damp * Freq;
+		Norm += Amp;
+		Amp *= 0.5;
+		Freq *= 2.0;
+	}
+	if (OutDx)
+	{
+		*OutDx = Gx / Norm;
+	}
+	if (OutDy)
+	{
+		*OutDy = Gy / Norm;
+	}
+	return float(Sum / Norm);
+}
+
 float FProcNoise::Noise3(double X, double Y, double Z) const
 {
 	using namespace ProcNoiseImpl;

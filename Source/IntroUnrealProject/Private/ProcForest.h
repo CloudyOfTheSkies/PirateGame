@@ -64,6 +64,12 @@ namespace ProcForest
 
 	/** Spots per 100 m2 the pattern has at a spacing (m). */
 	float SpotsPer100m2(float SpacingM);
+
+	/** How close the spots are for a spacing asked for (closer: the thick of the woods is thicker than the spacing allows). */
+	float SpotSpacing(float SpacingM);
+
+	/** 0..1: the share of the trees the woods would have here that open country keeps (fewer on grassland, none in water). */
+	float OpenCountry(const FProcWorldSample& Smp);
 }
 
 /** The woods' spots and which kind of tree stands on each, shared by the cells of all the tree rows (thread safe). */
@@ -93,7 +99,7 @@ public:
 	/** Made with these settings (a change of any of them needs a new one). */
 	bool Matches(float InDensityScale, float InSpacingM, float InFill, int32 NumRows) const
 	{
-		return DensityScale == InDensityScale && SpacingM == InSpacingM && Fill == InFill && NumTypes == NumRows;
+		return DensityScale == InDensityScale && AskedSpacingM == InSpacingM && Fill == InFill && NumTypes == NumRows;
 	}
 
 private:
@@ -135,7 +141,8 @@ private:
 	TMap<int32, int32> RowOfType;
 	int32 NumTypes = 0;
 	float DensityScale = 1.f;
-	float SpacingM = 3.5f;
+	float AskedSpacingM = 3.5f;
+	float SpacingM = 3.5f; // the spots' own (ProcForest::SpotSpacing)
 	float Fill = 0.92f;
 	float TreeLineM = 1450.f;
 	double CandidateCm = 250.0; // the candidates' grid

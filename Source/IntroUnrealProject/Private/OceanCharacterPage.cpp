@@ -12,9 +12,9 @@ namespace
 {
 using namespace OceanPixelUI;
 
-const FLinearColor ChosenTint(1.3f, 1.08f, 0.55f); // a plank that is chosen: lit gold, like the rail's open page
+const FLinearColor ChosenTint(1.25f, 1.1f, 0.9f); // a plaque that is chosen: it glows, like the menu's open page
 const FLinearColor PlainTint(1.f, 1.f, 1.f);
-const FLinearColor DiceTint(0.8f, 1.f, 0.72f);
+const FLinearColor DiceTint(0.84f, 1.f, 0.8f);
 
 /** The board's tabs, and what the camera frames for each (AProceduralOceanWorld::FocusCharacterView). */
 enum class ETab : int32
@@ -216,7 +216,7 @@ TSharedRef<SWidget> MakeBoard(const TSharedRef<FPageState>& State, const FBoardS
 			.Padding(FMargin(4.f, 2.f))
 			.OnClicked_Lambda([Click]() { Click(); return FReply::Handled(); })
 			[
-				SNew(SPixelText).Text(Text).Scale(TextScale).Color(Color::Bone()).ShadowColor(Color::DarkOutline()).Justification(ETextJustify::Center)
+				PlaqueLabel(Text, TextScale)
 			];
 	};
 	auto Slider = [&S, &Plank, Change, State](FGetF Get, FPutF Put) -> TSharedRef<SWidget>
@@ -424,7 +424,7 @@ TSharedRef<SWidget> MakeBoard(const TSharedRef<FPageState>& State, const FBoardS
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
 				[
-					SNew(SPixelText).Text(TEXT("YOUR PIRATE")).Scale(S.Heading).Color(Color::Gold()).ShadowColor(Color::DarkOutline())
+					SNew(SPixelText).Text(TEXT("Your Pirate")).Scale(S.Heading).Color(Color::Gold()).OutlineColor(Color::DarkOutline()).ShadowColor(Color::Shadow())
 				]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 				[

@@ -234,6 +234,126 @@ int32 OceanCalendar::ConesInYear(uint32 Hash, float Age)
 	return FMath::Min(2 + FMath::FloorToInt32((Age - First) * 1.6f), 60);
 }
 
+// ------------------------------------------------------------------------------------------------
+// The moon and the tides
+// ------------------------------------------------------------------------------------------------
+
+namespace
+{
+	uint32 MoonHash(int32 Seed, uint32 Salt)
+	{
+		return FProcNoise::Hash(uint32(Seed), Salt, 0x300Bu);
+	}
+
+	/** Where in the world's chain of lunar cycles a day falls: the cycle's number and the days into it. */
+	void CycleOf(int32 Seed, double WorldDay, int64& OutIndex, double& OutT)
+	{
+		const int32 Len = OceanMoon::CycleDays(Seed);
+		// (A new world does not always begin at new moon.)
+		const double Shifted = WorldDay + double(MoonHash(Seed, 2u) % uint32(Len));
+		OutIndex = int64(FMath::FloorToDouble(Shifted / Len));
+		OutT = Shifted - double(OutIndex) * Len;
+	}
+
+	/** Hours after the world began that the tides count from (a high water). */
+	double TideOrigin(int32 Seed)
+	{
+		return Unit(MoonHash(Seed, 3u), 7u) * OceanMoon::TideHours(Seed);
+	}
+}
+
+const TCHAR* FOceanMoon::PhaseName() const
+{
+	if (CycleDay == CentreDay)
+	{
+		return TEXT("Full moon");
+	}
+	if (CycleDay == 1 || CycleDay == CycleDays)
+	{
+		return TEXT("New moon");
+	}
+	if (Phase < 0.22) return TEXT("Waxing crescent");
+	if (Phase < 0.28) return TEXT("First quarter");
+	if (Phase < 0.5) return TEXT("Waxing gibbous");
+	if (Phase < 0.72) return TEXT("Waning gibbous");
+	if (Phase < 0.78) return TEXT("Last quarter");
+	return TEXT("Waning crescent");
+}
+
+int32 OceanMoon::CycleDays(int32 Seed)
+{
+	return 17 + int32(MoonHash(Seed, 1u) % 6u);
+}
+
+double OceanMoon::TideHours(int32 Seed)
+{
+	// (To a tenth of an hour, so the captain's log can say it plainly.)
+	return FMath::RoundToDouble(50.0 + 70.0 * Unit(MoonHash(Seed, 4u), 8u)) / 10.0;
+}
+
+float OceanMoon::SpringRangeM(int32 Seed)
+{
+	return 1.2f + 0.6f * Unit(MoonHash(Seed, 5u), 9u);
+}
+
+FOceanMoon OceanMoon::At(int32 Seed, double WorldDay)
+{
+	FOceanMoon M;
+	M.CycleDays = CycleDays(Seed);
+	M.CentreDay = (M.CycleDays + 1) / 2;
+	int64 Index = 0;
+	CycleOf(Seed, WorldDay, Index, M.CycleT);
+	M.CycleDay = FMath::Clamp(int32(M.CycleT) + 1, 1, M.CycleDays);
+	// Full exactly at the middle of the middle day.
+	const double Full = M.CentreDay - 0.5;
+	M.Phase = FMath::Frac(0.5 + (M.CycleT - Full) / M.CycleDays);
+	M.Lit = float(0.5 - 0.5 * FMath::Cos(2.0 * PI * M.Phase));
+	// The waves: at their biggest all through the middle day, building over the last few hours before it and dying away
+	// over the first few after; a little bigger for a couple of days either side.
+	const double FromFull = FMath::Abs(M.CycleT - Full);
+	auto Smooth = [](double A, double B, double X) { const double T = FMath::Clamp((X - A) / (B - A), 0.0, 1.0); return T * T * (3.0 - 2.0 * T); };
+	M.WaveBoost = float(1.0 + 0.65 * (1.0 - Smooth(0.5, 0.75, FromFull)) + 0.15 * (1.0 - Smooth(0.5, 2.5, FromFull)));
+	// The tide: biggest at full moon, about half that at new moon.
+	M.TideHours = TideHours(Seed);
+	M.TideRangeM = SpringRangeM(Seed) * (0.45f + 0.55f * M.Lit);
+	const double A = FMath::Frac((WorldDay * 24.0 - TideOrigin(Seed)) / M.TideHours); // 0 high water, 0.5 low water
+	M.TideM = float(0.5 * M.TideRangeM * FMath::Cos(2.0 * PI * A));
+	M.TideLevel = float(0.5 + 0.5 * FMath::Cos(2.0 * PI * A));
+	M.bRising = A >= 0.5;
+	M.HoursToTurn = (M.bRising ? 1.0 - A : 0.5 - A) * M.TideHours;
+	return M;
+}
+
+double OceanMoon::CycleDayStart(int32 Seed, double WorldDay, int32 CycleDay)
+{
+	int64 Index = 0;
+	double T = 0.0;
+	CycleOf(Seed, WorldDay, Index, T);
+	return WorldDay - T + FMath::Clamp(CycleDay, 1, CycleDays(Seed)) - 1;
+}
+
+double OceanMoon::NextTide(int32 Seed, double WorldDay, bool bHigh)
+{
+	const double Hours = TideHours(Seed);
+	const double A = (WorldDay * 24.0 - TideOrigin(Seed)) / Hours + (bHigh ? 0.0 : 0.5);
+	const double Next = FMath::FloorToDouble(A) + 1.0; // the next whole turn after now
+	return ((Next - (bHigh ? 0.0 : 0.5)) * Hours + TideOrigin(Seed)) / 24.0;
+}
+
+FString OceanMoon::TideText(const FOceanMoon& Moon)
+{
+	const int32 Minutes = FMath::RoundToInt32(Moon.HoursToTurn * 60.0);
+	const FString When = Minutes >= 60 ? FString::Printf(TEXT("%d h %02d min"), Minutes / 60, Minutes % 60) : FString::Printf(TEXT("%d min"), Minutes);
+	if (Moon.HoursToTurn < 0.25 || Moon.HoursToTurn > Moon.TideHours * 0.5 - 0.25)
+	{
+		// (Within a quarter of an hour of the turn: the water is slack.)
+		const bool bHighNow = Moon.TideLevel > 0.5f;
+		return FString::Printf(TEXT("%s water (%+.1f m), turning"), bHighNow ? TEXT("High") : TEXT("Low"), Moon.TideM);
+	}
+	return FString::Printf(TEXT("%s, %+.1f m: %s water in %s"), Moon.bRising ? TEXT("Coming in") : TEXT("Going out"), Moon.TideM,
+		Moon.bRising ? TEXT("high") : TEXT("low"), *When);
+}
+
 float OceanCalendar::SaplingHeightCm(uint32 Hash, double Years, float FullHeightCm)
 {
 	if (Years <= 0.0)

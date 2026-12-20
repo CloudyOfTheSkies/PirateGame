@@ -5,6 +5,8 @@
 #include "ProcPlantMeshes.h"
 #include "ProcTextures.h"
 #include "OceanWaves.h"
+#include "OceanRainField.h"
+#include "Materials/MaterialExpressionCameraPositionWS.h"
 #include "ProcWorldGenerator.h"
 #include "ProceduralOceanWorld.h"
 #include "ProcPirate.h"
@@ -22,6 +24,7 @@
 
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
+#include "Engine/Texture2DArray.h"
 #include "StaticMeshAttributes.h"
 #include "MeshDescription.h"
 #include "PhysicsEngine/BodySetup.h"
@@ -53,6 +56,8 @@
 #include "Materials/MaterialExpressionTwoSidedSign.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionLocalPosition.h"
+#include "Materials/MaterialExpressionMax.h"
+#include "Materials/MaterialExpressionPixelDepth.h"
 #include "Materials/MaterialExpressionTransform.h"
 #include "Materials/MaterialExpressionSingleLayerWaterMaterialOutput.h"
 #include "Materials/MaterialExpressionPreSkinnedPosition.h"
@@ -430,7 +435,9 @@ UMaterialExpression* FromPoint(FGraph& G, const TCHAR* Name)
 // The same for the sea, which is seen edge on out to the horizon, where a pixel covers several tiles: from how the
 // position itself changes across the screen (the rounding above can't tell one whole tile from none).
 const TCHAR* SeaGradHelpers = TEXT(R"(
-float3 posX = float3(ddx(Cam.xy), 0.0), posY = float3(ddy(Cam.xy), 0.0);
+// (Through float2s: where a shader stage has no derivatives ddx is a plain 0, and float3(0, 0.0) won't compile.)
+float2 camDx = ddx(Cam.xy), camDy = ddy(Cam.xy);
+float3 posX = float3(camDx, 0.0), posY = float3(camDy, 0.0);
 float3 dAx = posX / 1900.0, dAy = posY / 1900.0;
 float3 dBx = posX / 560.0, dBy = posY / 560.0;
 )");
@@ -448,326 +455,328 @@ UMaterial* BuildTerrainMaterial(const TArray<UTexture2D*>& SandTex, const TArray
 	// (The textures' gradients come from how the position itself changes across the screen: worked out from the frac()'d
 	// tiling coordinates they could not tell one whole tile from none, which far off, where a pixel covers several,
 	// drew fine stripes across distant mountains and rows of dots across the sea.)
-	// 
-	const FString Code = TEXT("test");
-//	const FString Code = TEXT(R"(
-//float3 relX = ddx(Rel), relY = ddy(Rel);
-//float3 dAx = relX / 400.0, dAy = relY / 400.0;
-//float3 dBx = relX / 1500.0, dBy = relY / 1500.0;
-//float3 dCx = relX / 12000.0, dCy = relY / 12000.0;
-//float2 dDx = relX.xy / 150000.0, dDy = relY.xy / 150000.0;
-//float3 n = normalize(N);
-//float h = WP.z;
-//float dist = length(Rel);
-//// Close up the 4 m tiles, further away the 15 m tiles (hides the repeats).
-//float far = saturate((dist - 2500.0) / 20000.0);
-//float vfar = saturate((dist - 40000.0) / 160000.0);
-//const float3 lum = float3(0.3, 0.59, 0.11);
-//#define TEX2(T) lerp(Texture2DSampleGrad(T, T##Sampler, A.xy, dAx.xy, dAy.xy).rgb, Texture2DSampleGrad(T, T##Sampler, B.xy, dBx.xy, dBy.xy).rgb, far)
-//
-//float treeCover = VC.r;
-//float sandW = VC.g;
-//float rockW = VC.b;
-//float snowW = VA;
-//float dryness = UV0.x;
-//float quick = saturate(UV0.y);
-//float desert = UV1.x;
-//float alpine = UV1.y;
-//float island = UV2.x;
-//float hills = UV2.y;
-//
-//float3 macro = Texture2DSampleGrad(Macro, MacroSampler, C.xy, dCx.xy, dCy.xy).rgb;
-//float mv = saturate(dot(macro, float3(0.333, 0.333, 0.334)));
-//float3 macroBig = Texture2DSampleGrad(Macro, MacroSampler, D.xy, dDx, dDy).rgb;
-//float mb = saturate(dot(macroBig, float3(0.333, 0.333, 0.334)));
-//
-//// Rock: triplanar, grey-brown, red-brown sandstone in the deserts.
-//float3 tw = pow(abs(n), 6.0); tw /= (tw.x + tw.y + tw.z);
-//float3 rNear = Texture2DSampleGrad(RockBC, RockBCSampler, B.yz, dBx.yz, dBy.yz).rgb * tw.x
-//             + Texture2DSampleGrad(RockBC, RockBCSampler, B.xz, dBx.xz, dBy.xz).rgb * tw.y
-//             + Texture2DSampleGrad(RockBC, RockBCSampler, B.xy, dBx.xy, dBy.xy).rgb * tw.z;
-//float3 rFar = Texture2DSampleGrad(RockBC, RockBCSampler, C.yz, dCx.yz, dCy.yz).rgb * tw.x
-//            + Texture2DSampleGrad(RockBC, RockBCSampler, C.xz, dCx.xz, dCy.xz).rgb * tw.y
-//            + Texture2DSampleGrad(RockBC, RockBCSampler, C.xy, dCx.xy, dCy.xy).rgb * tw.z;
-//// Right up close the 4 m tiles, so a rock face you stand by is sharp.
-//float closeUp = 1.0 - smoothstep(1500.0, 4000.0, dist);
-//[branch] if (closeUp > 0.01)
-//{
-//	float3 rClose = Texture2DSampleGrad(RockBC, RockBCSampler, A.yz, dAx.yz, dAy.yz).rgb * tw.x
-//	              + Texture2DSampleGrad(RockBC, RockBCSampler, A.xz, dAx.xz, dAy.xz).rgb * tw.y
-//	              + Texture2DSampleGrad(RockBC, RockBCSampler, A.xy, dAx.xy, dAy.xy).rgb * tw.z;
-//	rNear = lerp(rNear, rClose, closeUp);
-//}
-//float rMean = max(dot(Texture2DSampleLevel(RockBC, RockBCSampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
-//float rockT = dot(lerp(rNear, rFar, far), lum) / rMean;
-//float warm = saturate(mb * 1.4 - 0.2 + (mv - 0.5) * 0.6);
-//// Mountain rock: dark grey to brown, with more contrast in the cliff texture, laid down in strata (bands that
-//// wander up and down the mountain, some of them rusty brown).
-//float rockD = clamp(lerp(pow(max(rockT, 0.01), 1.35), 1.0, vfar * 0.6), 0.25, 2.6);
-//float sz = h / 2600.0 + (mb - 0.5) * 2.2 + (mv - 0.5) * 0.7;
-//float band = 0.5 + 0.5 * sin(sz * 6.2831853);
-//float rust = smoothstep(0.55, 0.85, 0.5 + 0.5 * sin(sz * 2.7 + 1.3));
-//// The strata are 26 m apart: once a pixel spans a good part of one they only flicker as thin stripes across the
-//// mountain, so they fade out with distance (by how much height a pixel covers), the rust bands a little later.
-//float hFoot = (abs(ddx(h)) + abs(ddy(h))) / 2600.0;
-//band = lerp(0.5, band, 1.0 - smoothstep(0.1, 0.35, hFoot));
-//rust *= 1.0 - smoothstep(0.25, 0.8, hFoot);
-//float3 rock = lerp(float3(0.135, 0.13, 0.125), float3(0.19, 0.165, 0.135), warm) * lerp(0.8, 1.14, band) * lerp(0.86, 1.1, mv) * rockD;
-//rock = lerp(rock, rock * float3(0.92, 0.8, 0.66), rust * 0.6);
-//float3 sandstone = lerp(float3(0.40, 0.24, 0.14), float3(0.48, 0.33, 0.20), warm) * lerp(0.85, 1.15, mv) * clamp(lerp(rockT, 1.0, vfar * 0.7), 0.3, 2.2);
-//rock = lerp(rock, sandstone, desert);
-//// Scree: broken, paler rock fanning out below the cliffs on slopes too steep for turf but not sheer, high on the
-//// mountains; it sets the dark crags apart from a long way off.
-//float slopeN = 1.0 - saturate(n.z);
-//float scree = rockW * smoothstep(0.14, 0.24, slopeN) * (1.0 - smoothstep(0.36, 0.48, slopeN)) * saturate(alpine * 1.5 + (h - 50000.0) / 50000.0)
-//	* (1.0 - desert) * smoothstep(0.35, 0.6, mv + (mb - 0.5) * 0.6);
-//[branch] if (scree > 0.01)
-//{
-//	float peb = dot(TEX2(S4), lum) / max(dot(Texture2DSampleLevel(S4, S4Sampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
-//	float3 screeCol = float3(0.27, 0.26, 0.245) * lerp(0.7, 1.25, saturate(peb * 0.5)) * lerp(0.9, 1.1, mv);
-//	rock = lerp(rock, screeCol, scree * 0.85);
-//}
-//
-//// Grass: lush meadow, dry gold, forest floor under the trees, alpine turf up high, clover in the hills.
-//float dry = saturate(dryness + (mb - 0.5) * 0.5 + (mv - 0.5) * 0.3);
-//float wF = smoothstep(0.3, 0.75, treeCover);
-//float wA = alpine * (1.0 - wF);
-//float rest = 1.0 - wF - wA;
-//float wD = smoothstep(0.3, 0.85, dry) * rest;
-//rest -= wD;
-//float wC = saturate(hills * 0.5 + smoothstep(0.6, 0.85, mv) * 0.35) * rest;
-//float wL = max(rest - wC, 0.0);
-//// Close round the viewer the 3D lawn stands on this ground (it grows wherever these grasses show). Under it is the
-//// shaded bottom of the grass, green all over: only rain churns the worst trodden places in it to mud (dry earth under
-//// dry grass, gritty soil up high). Out where the lawn sinks away into the ground the grass textures take over again.
-//float lawn = 1.0 - smoothstep(2600.0, 4200.0, dist);
-//float grassW = wL + wD + wA + wC;
-//float soilDry = saturate((wD + wA * 0.7) / max(grassW, 0.001));
-//float3 grass = float3(0.0, 0.0, 0.0);
-//[branch] if (wL > 0.01) grass += TEX2(G0) * wL;
-//[branch] if (wD > 0.01) grass += TEX2(G1) * wD;
-//[branch] if (wA > 0.01) grass += TEX2(G3) * wA;
-//[branch] if (wC > 0.01) grass += TEX2(G4) * wC;
-//float patchN = dot(Texture2DSampleGrad(Macro, MacroSampler, B.xy, dBx.xy, dBy.xy).rgb, float3(0.333, 0.333, 0.334));
-//float bare = smoothstep(0.66, 0.78, patchN + (mv - 0.5) * 0.3) * lawn * smoothstep(0.3, 0.8, saturate(RainWet));
-//grass *= lerp(1.0, 0.7, lawn);
-//[branch] if (bare > 0.001 && grassW > 0.01)
-//{
-//	float3 soil = lerp(TEX2(M0), TEX2(M1), soilDry);
-//	soil = lerp(soil, dot(soil, lum) * float3(1.0, 0.97, 0.92) * 1.15, alpine * 0.6);
-//	grass = lerp(grass, soil * grassW, bare);
-//}
-//float3 meadow = grass;
-//[branch] if (wF > 0.01) meadow += TEX2(G2) * wF;
-//meadow *= lerp(0.85, 1.12, mb) * lerp(1.0, 0.8, wF);
-//
-//// Sand: beach sand, orange desert dunes, white coral sand on the desert islands, wet and dark at the
-//// waterline and in quicksand, pebbles on the deeper sea floor.
-//float wet = saturate((120.0 - h) / 240.0);
-//float wDes = saturate(desert * 1.5) * (1.0 - island);
-//float wPeb = saturate((-h - 3000.0) / 6000.0);
-//float3 sand = TEX2(S0);
-//[branch] if (wDes > 0.01) sand = lerp(sand, TEX2(S1), wDes);
-//[branch] if (island > 0.01) sand = lerp(sand, TEX2(S3), island);
-//float wWet = max(wet * (1.0 - wDes * 0.7), quick);
-//[branch] if (wWet > 0.01) sand = lerp(sand, TEX2(S2) * lerp(1.0, 0.8, quick), wWet * 0.85);
-//[branch] if (wPeb > 0.01) sand = lerp(sand, TEX2(S4), wPeb);
-//sand *= lerp(0.9, 1.1, mv);
-//
-//float3 col = lerp(meadow, sand, sandW);
-//col = lerp(col, rock, rockW);
-//
-//// Past the distance where the trees are drawn, woodland shows as dark canopy instead of bare ground.
-//float trees = smoothstep(0.3, 0.5, treeCover) * (1.0 - rockW) * (1.0 - snowW) * (1.0 - sandW);
-//float3 canopy = lerp(float3(0.035, 0.065, 0.02), float3(0.02, 0.04, 0.025), smoothstep(30000.0, 60000.0, h)) * lerp(0.7, 1.3, mv);
-//col = lerp(col, canopy, trees * smoothstep(110000.0, 145000.0, dist));
-//
-//// Under water: sand except on steep rock faces, which pick up an algae tint.
-//float under = saturate(-h / 150.0);
-//float slope = 1.0 - saturate(n.z);
-//float3 seabed = lerp(sand, rock * float3(0.62, 0.72, 0.6), smoothstep(0.22, 0.42, slope));
-//col = lerp(col, seabed, under);
-//
-//// Snow with crisp, broken edges (not a soft blur between the vertices): where it thins out it lies in patches
-//// following the bumps of the rock, as real snow does.
-//float sBreak = (mv - 0.5) * 0.55 + (rockT - 1.0) * 0.25 + (mb - 0.5) * 0.3;
-//float snowC = saturate((snowW - 0.5 + sBreak * 0.45) * 3.2 + 0.5);
-//float3 snow = float3(0.86, 0.89, 0.93) * lerp(0.92, 1.03, mv) * lerp(0.93, 1.03, saturate(rockT * 0.5));
-//// (Close up, wind-packed grain from the white coral sand's texture, so a snowfield isn't one flat smear of white.)
-//[branch] if (snowC > 0.01 && dist < 6000.0)
-//{
-//	float grain = dot(TEX2(S3), lum) / max(dot(Texture2DSampleLevel(S3, S3Sampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
-//	snow *= lerp(1.0, lerp(0.8, 1.08, saturate(grain * 0.5)), 1.0 - smoothstep(2500.0, 6000.0, dist));
-//}
-//col = lerp(col, snow, snowC);
-//
-//// The seasons: the grass dies back to straw in late autumn and winter, fallen leaves lie in drifts under the trees from
-//// mid autumn into winter, and frost whitens the open ground (the flatter, the more) in the depths of winter.
-//float landOk = (1.0 - under) * (1.0 - snowC);
-//[branch] if (GrassDead > 0.01)
-//{
-//	float grassy = saturate(grassW) * (1.0 - sandW) * (1.0 - rockW) * landOk;
-//	float3 straw = dot(col, lum) * float3(1.85, 1.45, 0.72) + float3(0.025, 0.018, 0.006);
-//	col = lerp(col, straw, grassy * GrassDead * lerp(0.55, 1.0, mv));
-//}
-//[branch] if (Litter > 0.01)
-//{
-//	float litterW = saturate(treeCover * 2.2 - 0.35) * landOk * (1.0 - rockW) * (1.0 - sandW * 0.85);
-//	float drift = smoothstep(0.3, 0.7, mb * 0.6 + mv * 0.6 + Litter * 0.45 - 0.35);
-//	float3 fallen = lerp(lerp(float3(0.17, 0.07, 0.025), float3(0.25, 0.14, 0.035), mv), float3(0.11, 0.07, 0.04), saturate(1.0 - Litter * 1.4) + (1.0 - mb) * 0.3);
-//	col = lerp(col, fallen, litterW * drift * saturate(Litter * 1.5));
-//}
-//float frostW = 0.0;
-//[branch] if (Frost > 0.01)
-//{
-//	frostW = Frost * landOk * saturate(n.z * 1.6 - 0.35) * lerp(0.65, 1.0, mv) * (1.0 - sandW * 0.6) * (1.0 - wet);
-//	col = lerp(col, float3(0.70, 0.74, 0.79) * lerp(0.9, 1.05, mb), frostW * 0.8);
-//}
-//
-//// Up close, rock and the soil under the lawn get the bumps of the cliff texture's normal map (triplanar, added to
-//// the surface normal in each projection's plane).
-//float3 nOut = n;
-//float bumps = max(rockW, snowW * 0.8) * (1.0 - sandW * 0.8) + bare * grassW * (1.0 - sandW) * 0.6;
-//bumps *= (1.0 - snowC * 0.45) * (1.0 - saturate((dist - 6000.0) / 6000.0)) * (1.0 - under);
-//[branch] if (bumps > 0.01)
-//{
-//	float2 bx = Texture2DSampleGrad(RockN, RockNSampler, B.yz, dBx.yz, dBy.yz).xy * 2.0 - 1.0;
-//	float2 by = Texture2DSampleGrad(RockN, RockNSampler, B.xz, dBx.xz, dBy.xz).xy * 2.0 - 1.0;
-//	float2 bz = Texture2DSampleGrad(RockN, RockNSampler, B.xy, dBx.xy, dBy.xy).xy * 2.0 - 1.0;
-//	// (Right up close the 4 m tiles' bumps, like the colour.)
-//	[branch] if (closeUp > 0.01)
-//	{
-//		bx = lerp(bx, Texture2DSampleGrad(RockN, RockNSampler, A.yz, dAx.yz, dAy.yz).xy * 2.0 - 1.0, closeUp);
-//		by = lerp(by, Texture2DSampleGrad(RockN, RockNSampler, A.xz, dAx.xz, dAy.xz).xy * 2.0 - 1.0, closeUp);
-//		bz = lerp(bz, Texture2DSampleGrad(RockN, RockNSampler, A.xy, dAx.xy, dAy.xy).xy * 2.0 - 1.0, closeUp);
-//	}
-//	float s = 0.8 * bumps;
-//	float3 nd = float3(n.x, n.y + bx.x * s, n.z + bx.y * s) * tw.x
-//	          + float3(n.x + by.x * s, n.y, n.z + by.y * s) * tw.y
-//	          + float3(n.x + bz.x * s, n.y + bz.y * s, n.z) * tw.z;
-//	nOut = normalize(nd);
-//}
-//NormalWS = nOut;
-//
-//// Caustics: a moving net of light lines on the shallow sea floor (after Dave Hoskins' tileable water caustic).
-//float depthM = max(-h, 0.0) / 100.0;
-//if (depthM > 0.0 && depthM < 40.0 && dist < 6000.0)
-//{
-//	float2 p = A.xy * 6.2831853 - 250.0;
-//	float t = T * 0.35 + 23.0;
-//	float2 i = p;
-//	float c = 1.0;
-//	for (int kk = 0; kk < 4; kk++)
-//	{
-//		float tt = t * (1.0 - (3.5 / float(kk + 1)));
-//		i = p + float2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
-//		c += 1.0 / length(float2(p.x / (sin(i.x + tt) / 0.005), p.y / (cos(i.y + tt) / 0.005)));
-//	}
-//	c /= 4.0;
-//	c = 1.17 - pow(abs(c), 1.4);
-//	float caust = saturate(pow(abs(c), 8.0));
-//	float fade = saturate(depthM / 0.6) * exp(-depthM / 18.0) * saturate(n.z) * (1.0 - saturate((dist - 2500.0) / 3500.0));
-//	col *= 1.0 + caust * 2.5 * fade;
-//}
-//
-//// Sunlight loses its red, then its green, on the way down: deep sea floor is dim and blue.
-//col *= exp(-depthM * float3(0.06, 0.022, 0.014));
-//
-//float rough = lerp(0.9, 0.95, treeCover);
-//rough = lerp(rough, 0.88, lawn * grassW); // matt earth and grass (a wet sheen made it look like a swamp)
-//rough = lerp(rough, lerp(0.92, 0.45, wet), sandW);
-//rough = lerp(rough, 0.32, quick);
-//rough = lerp(rough, 0.78, rockW);
-//rough = lerp(rough, 0.8, under);
-//rough = lerp(rough, 0.5, snowC);
-//rough = lerp(rough, 0.6, frostW * 0.6);
-//// After rain the ground is darker and shines; flat ground stays wet longest, steep rock drains.
-//float rainWet = saturate(RainWet) * (1.0 - snowC) * (1.0 - under) * lerp(0.55, 1.0, saturate(n.z * 1.4 - 0.2));
-//col *= lerp(1.0, lerp(0.7, 0.8, sandW), rainWet);
-//rough = lerp(rough, lerp(0.5, 0.58, treeCover), rainWet * 0.85);
-//// Mud: the patches of bare earth soak up the rain and stay wet longest: dark, rich and glossy.
-//float mud = bare * grassW * (1.0 - sandW) * (1.0 - rockW) * (1.0 - snowC) * (1.0 - under) * (1.0 - soilDry * 0.5);
-//float mudWet = saturate(saturate(RainWet) * 1.6) * mud;
-//col = lerp(col, dot(col, lum) * float3(0.62, 0.45, 0.3), mudWet);
-//rough = lerp(rough, 0.36, mudWet);
-//// Puddles: in steady rain water gathers on flat ground in the hollows of the bare patches, the deepest first, and
-//// lies dark and still, mirroring the sky, with rings where the drops land.
-//float puddle = 0.0;
-//float pool = max(Puddles, Ice * 0.55);
-//float puddleOk = saturate(pool * 8.0) * smoothstep(0.975, 0.995, n.z) * (1.0 - sandW * 0.85) * (1.0 - rockW) * (1.0 - snowC)
-//	* (1.0 - under) * (1.0 - quick) * (1.0 - smoothstep(6000.0, 12000.0, dist));
-//[branch] if (puddleOk > 0.001)
-//{
-//	// The lie of the land, too fine for the terrain mesh: smooth hollows 5 m and 2 m across (repeating every 120 m).
-//	float hollow = 0.0;
-//	[unroll] for (int po = 0; po < 2; po++)
-//	{
-//		float cells = po == 0 ? 24.0 : 60.0;
-//		float2 hg = C.xy * cells;
-//		float2 hi = floor(hg);
-//		float2 hf = hg - hi;
-//		hf = hf * hf * hf * (hf * (hf * 6.0 - 15.0) + 10.0);
-//		float4 hx = float4(hi.x, hi.x + 1.0, hi.x, hi.x + 1.0);
-//		float4 hy = float4(hi.y, hi.y, hi.y + 1.0, hi.y + 1.0);
-//		hx -= cells * step(cells, hx);
-//		hy -= cells * step(cells, hy);
-//		float4 hr = frac(sin(hx * 127.1 + hy * 311.7 + po * 74.7) * 43758.5453);
-//		hollow += lerp(lerp(hr.x, hr.y, hf.x), lerp(hr.z, hr.w, hf.x), hf.y) * (po == 0 ? 0.65 : 0.35);
-//	}
-//	// The deepest hollows fill first; round each puddle the ground is soaked dark.
-//	float puddleLevel = lerp(0.95, 0.6, saturate(pool));
-//	puddle = smoothstep(puddleLevel, puddleLevel + 0.03, hollow) * puddleOk;
-//	float damp = smoothstep(puddleLevel - 0.08, puddleLevel, hollow) * puddleOk * (1.0 - puddle);
-//	col *= 1.0 - 0.35 * damp;
-//	rough = lerp(rough, 0.42, damp);
-//}
-//[branch] if (puddle > 0.001)
-//{
-//	col = lerp(col, col * 0.22 + float3(0.008, 0.01, 0.012), puddle);
-//	rough = lerp(rough, 0.025, puddle);
-//	// Frozen over: pale grey-blue ice, cloudy at its edges, no rings.
-//	col = lerp(col, float3(0.42, 0.5, 0.56) * lerp(0.85, 1.1, mv), puddle * Ice * 0.85);
-//	rough = lerp(rough, 0.12, puddle * Ice);
-//	float2 rip = float2(0.0, 0.0);
-//	[branch] if (Ripples > 0.01 && Ice < 0.5)
-//	{
-//		// Rings spreading from the drops: one drop in each 40 cm square, again and again (in two overlapping grids).
-//		[unroll] for (int pk = 0; pk < 2; pk++)
-//		{
-//			float2 pg = A.xy * 10.0 + 0.5 * pk;
-//			float2 pid = fmod(floor(pg), 10.0);
-//			float rnd = frac(sin(dot(pid + 17.0 * pk, float2(12.9898, 78.233))) * 43758.5453);
-//			float2 pc = (float2(frac(rnd * 13.7), frac(rnd * 71.3)) - 0.5) * 0.4;
-//			float tt = frac(T * 1.3 + rnd * 7.0);
-//			float2 dv = frac(pg) - 0.5 - pc;
-//			float pr = length(dv) + 1e-4;
-//			float ring = sin(clamp((pr - tt * 0.45) * 28.0, -3.14159, 3.14159)) * (1.0 - tt) * step(frac(rnd * 31.7), Ripples * 1.2);
-//			rip += dv / pr * ring;
-//		}
-//	}
-//	rip *= 1.0 - smoothstep(1200.0, 3000.0, dist);
-//	nOut = normalize(lerp(nOut, normalize(float3(rip * 0.12, 1.0)), puddle));
-//	NormalWS = nOut;
-//}
-//// Sandstorm: the wind picks the loose sand up off the dunes and beaches and streams it along the ground in sheets
-//// and streaks that race downwind.
-//[branch] if (SandBlow > 0.01 && sandW > 0.01 && dist < 80000.0)
-//{
-//	// (Long streamers lying along the wind, sliding down it: one set quick and fine, the other slower and broad.)
-//	float2 wd = WindD.xy;
-//	float al = dot(SandRel.xy, wd) - Drift.x;
-//	float ac = dot(SandRel.xy, float2(-wd.y, wd.x));
-//	float2 su1 = float2(al / 4400.0, ac / 900.0);
-//	float2 su2 = float2((al - Drift.x) / 2200.0, ac / 330.0 + 0.37);
-//	float fl1 = dot(Texture2DSampleGrad(Macro, MacroSampler, su1, ddx(su1) * 4.0 + 0.012, ddy(su1) * 4.0).rgb, float3(0.333, 0.333, 0.334));
-//	float fl2 = dot(Texture2DSampleGrad(Macro, MacroSampler, su2, ddx(su2) * 4.0 + 0.012, ddy(su2) * 4.0).rgb, float3(0.333, 0.333, 0.334));
-//	float flow = smoothstep(0.38, 0.66, fl1 * 0.55 + fl2 * 0.45);
-//	float blow = SandBlow * sandW * (1.0 - under) * (1.0 - wet) * (1.0 - rainWet) * (1.0 - snowC) * (1.0 - smoothstep(40000.0, 80000.0, dist));
-//	col = lerp(col, col * lerp(0.85, 1.28, flow) + float3(0.03, 0.022, 0.013) * flow, blow);
-//}
-//Roughness = rough;
-//return col;
-//)");
+	// (In pieces: one string this long is more than the compiler takes.)
+	const FString Code = FString(TEXT(R"(
+float3 relX = ddx(Rel), relY = ddy(Rel);
+float3 dAx = relX / 400.0, dAy = relY / 400.0;
+float3 dBx = relX / 1500.0, dBy = relY / 1500.0;
+float3 dCx = relX / 12000.0, dCy = relY / 12000.0;
+float2 dDx = relX.xy / 150000.0, dDy = relY.xy / 150000.0;
+float3 n = normalize(N);
+float h = WP.z;
+float dist = length(Rel);
+// Close up the 4 m tiles, further away the 15 m tiles (hides the repeats).
+float far = saturate((dist - 2500.0) / 20000.0);
+float vfar = saturate((dist - 40000.0) / 160000.0);
+const float3 lum = float3(0.3, 0.59, 0.11);
+#define TEX2(T) lerp(Texture2DSampleGrad(T, T##Sampler, A.xy, dAx.xy, dAy.xy).rgb, Texture2DSampleGrad(T, T##Sampler, B.xy, dBx.xy, dBy.xy).rgb, far)
+
+float treeCover = VC.r;
+float sandW = VC.g;
+float rockW = VC.b;
+float snowW = VA;
+float dryness = UV0.x;
+float quick = saturate(UV0.y);
+float desert = UV1.x;
+float alpine = UV1.y;
+float island = UV2.x;
+float hills = UV2.y;
+
+float3 macro = Texture2DSampleGrad(Macro, MacroSampler, C.xy, dCx.xy, dCy.xy).rgb;
+float mv = saturate(dot(macro, float3(0.333, 0.333, 0.334)));
+float3 macroBig = Texture2DSampleGrad(Macro, MacroSampler, D.xy, dDx, dDy).rgb;
+float mb = saturate(dot(macroBig, float3(0.333, 0.333, 0.334)));
+
+// Rock: triplanar, grey-brown, red-brown sandstone in the deserts.
+float3 tw = pow(abs(n), 6.0); tw /= (tw.x + tw.y + tw.z);
+float3 rNear = Texture2DSampleGrad(RockBC, RockBCSampler, B.yz, dBx.yz, dBy.yz).rgb * tw.x
+             + Texture2DSampleGrad(RockBC, RockBCSampler, B.xz, dBx.xz, dBy.xz).rgb * tw.y
+             + Texture2DSampleGrad(RockBC, RockBCSampler, B.xy, dBx.xy, dBy.xy).rgb * tw.z;
+float3 rFar = Texture2DSampleGrad(RockBC, RockBCSampler, C.yz, dCx.yz, dCy.yz).rgb * tw.x
+            + Texture2DSampleGrad(RockBC, RockBCSampler, C.xz, dCx.xz, dCy.xz).rgb * tw.y
+            + Texture2DSampleGrad(RockBC, RockBCSampler, C.xy, dCx.xy, dCy.xy).rgb * tw.z;
+// Right up close the 4 m tiles, so a rock face you stand by is sharp.
+float closeUp = 1.0 - smoothstep(1500.0, 4000.0, dist);
+[branch] if (closeUp > 0.01)
+{
+	float3 rClose = Texture2DSampleGrad(RockBC, RockBCSampler, A.yz, dAx.yz, dAy.yz).rgb * tw.x
+	              + Texture2DSampleGrad(RockBC, RockBCSampler, A.xz, dAx.xz, dAy.xz).rgb * tw.y
+	              + Texture2DSampleGrad(RockBC, RockBCSampler, A.xy, dAx.xy, dAy.xy).rgb * tw.z;
+	rNear = lerp(rNear, rClose, closeUp);
+}
+float rMean = max(dot(Texture2DSampleLevel(RockBC, RockBCSampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
+float rockT = dot(lerp(rNear, rFar, far), lum) / rMean;
+float warm = saturate(mb * 1.4 - 0.2 + (mv - 0.5) * 0.6);
+// Mountain rock: dark grey to brown, with more contrast in the cliff texture, laid down in strata (bands that
+// wander up and down the mountain, some of them rusty brown).
+float rockD = clamp(lerp(pow(max(rockT, 0.01), 1.35), 1.0, vfar * 0.6), 0.25, 2.6);
+float sz = h / 2600.0 + (mb - 0.5) * 2.2 + (mv - 0.5) * 0.7;
+float band = 0.5 + 0.5 * sin(sz * 6.2831853);
+float rust = smoothstep(0.55, 0.85, 0.5 + 0.5 * sin(sz * 2.7 + 1.3));
+// The strata are 26 m apart: once a pixel spans a good part of one they only flicker as thin stripes across the
+// mountain, so they fade out with distance (by how much height a pixel covers), the rust bands a little later.
+float hFoot = (abs(ddx(h)) + abs(ddy(h))) / 2600.0;
+band = lerp(0.5, band, 1.0 - smoothstep(0.1, 0.35, hFoot));
+rust *= 1.0 - smoothstep(0.25, 0.8, hFoot);
+float3 rock = lerp(float3(0.135, 0.13, 0.125), float3(0.19, 0.165, 0.135), warm) * lerp(0.8, 1.14, band) * lerp(0.86, 1.1, mv) * rockD;
+rock = lerp(rock, rock * float3(0.92, 0.8, 0.66), rust * 0.6);
+float3 sandstone = lerp(float3(0.40, 0.24, 0.14), float3(0.48, 0.33, 0.20), warm) * lerp(0.85, 1.15, mv) * clamp(lerp(rockT, 1.0, vfar * 0.7), 0.3, 2.2);
+rock = lerp(rock, sandstone, desert);
+// Scree: broken, paler rock fanning out below the cliffs on slopes too steep for turf but not sheer, high on the
+// mountains; it sets the dark crags apart from a long way off.
+float slopeN = 1.0 - saturate(n.z);
+float scree = rockW * smoothstep(0.14, 0.24, slopeN) * (1.0 - smoothstep(0.36, 0.48, slopeN)) * saturate(alpine * 1.5 + (h - 50000.0) / 50000.0)
+	* (1.0 - desert) * smoothstep(0.35, 0.6, mv + (mb - 0.5) * 0.6);
+[branch] if (scree > 0.01)
+{
+	float peb = dot(TEX2(S4), lum) / max(dot(Texture2DSampleLevel(S4, S4Sampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
+	float3 screeCol = float3(0.27, 0.26, 0.245) * lerp(0.7, 1.25, saturate(peb * 0.5)) * lerp(0.9, 1.1, mv);
+	rock = lerp(rock, screeCol, scree * 0.85);
+}
+
+// Grass: lush meadow, dry gold, forest floor under the trees, alpine turf up high, clover in the hills.
+float dry = saturate(dryness + (mb - 0.5) * 0.5 + (mv - 0.5) * 0.3);
+float wF = smoothstep(0.3, 0.75, treeCover);
+float wA = alpine * (1.0 - wF);
+float rest = 1.0 - wF - wA;
+float wD = smoothstep(0.3, 0.85, dry) * rest;
+rest -= wD;
+float wC = saturate(hills * 0.5 + smoothstep(0.6, 0.85, mv) * 0.35) * rest;
+float wL = max(rest - wC, 0.0);
+)")) + TEXT(R"(
+// Close round the viewer the 3D lawn stands on this ground (it grows wherever these grasses show). Under it is the
+// shaded bottom of the grass, green all over: only rain churns the worst trodden places in it to mud (dry earth under
+// dry grass, gritty soil up high). Out where the lawn sinks away into the ground the grass textures take over again.
+float lawn = 1.0 - smoothstep(2600.0, 4200.0, dist);
+float grassW = wL + wD + wA + wC;
+float soilDry = saturate((wD + wA * 0.7) / max(grassW, 0.001));
+float3 grass = float3(0.0, 0.0, 0.0);
+[branch] if (wL > 0.01) grass += TEX2(G0) * wL;
+[branch] if (wD > 0.01) grass += TEX2(G1) * wD;
+[branch] if (wA > 0.01) grass += TEX2(G3) * wA;
+[branch] if (wC > 0.01) grass += TEX2(G4) * wC;
+float patchN = dot(Texture2DSampleGrad(Macro, MacroSampler, B.xy, dBx.xy, dBy.xy).rgb, float3(0.333, 0.333, 0.334));
+float bare = smoothstep(0.66, 0.78, patchN + (mv - 0.5) * 0.3) * lawn * smoothstep(0.3, 0.8, saturate(RainWet));
+grass *= lerp(1.0, 0.7, lawn);
+[branch] if (bare > 0.001 && grassW > 0.01)
+{
+	float3 soil = lerp(TEX2(M0), TEX2(M1), soilDry);
+	soil = lerp(soil, dot(soil, lum) * float3(1.0, 0.97, 0.92) * 1.15, alpine * 0.6);
+	grass = lerp(grass, soil * grassW, bare);
+}
+float3 meadow = grass;
+[branch] if (wF > 0.01) meadow += TEX2(G2) * wF;
+meadow *= lerp(0.85, 1.12, mb) * lerp(1.0, 0.8, wF);
+
+// Sand: beach sand, orange desert dunes, white coral sand on the desert islands, wet and dark at the
+// waterline and in quicksand, pebbles on the deeper sea floor.
+float wet = saturate((120.0 - h) / 240.0);
+float wDes = saturate(desert * 1.5) * (1.0 - island);
+float wPeb = saturate((-h - 3000.0) / 6000.0);
+float3 sand = TEX2(S0);
+[branch] if (wDes > 0.01) sand = lerp(sand, TEX2(S1), wDes);
+[branch] if (island > 0.01) sand = lerp(sand, TEX2(S3), island);
+float wWet = max(wet * (1.0 - wDes * 0.7), quick);
+[branch] if (wWet > 0.01) sand = lerp(sand, TEX2(S2) * lerp(1.0, 0.8, quick), wWet * 0.85);
+[branch] if (wPeb > 0.01) sand = lerp(sand, TEX2(S4), wPeb);
+sand *= lerp(0.9, 1.1, mv);
+
+float3 col = lerp(meadow, sand, sandW);
+col = lerp(col, rock, rockW);
+
+// Past the distance where the trees are drawn, woodland shows as dark canopy instead of bare ground.
+float trees = smoothstep(0.3, 0.5, treeCover) * (1.0 - rockW) * (1.0 - snowW) * (1.0 - sandW);
+float3 canopy = lerp(float3(0.035, 0.065, 0.02), float3(0.02, 0.04, 0.025), smoothstep(30000.0, 60000.0, h)) * lerp(0.7, 1.3, mv);
+col = lerp(col, canopy, trees * smoothstep(110000.0, 145000.0, dist));
+
+// Under water: sand except on steep rock faces, which pick up an algae tint.
+float under = saturate(-h / 150.0);
+float slope = 1.0 - saturate(n.z);
+float3 seabed = lerp(sand, rock * float3(0.62, 0.72, 0.6), smoothstep(0.22, 0.42, slope));
+col = lerp(col, seabed, under);
+
+// Snow with crisp, broken edges (not a soft blur between the vertices): where it thins out it lies in patches
+// following the bumps of the rock, as real snow does.
+float sBreak = (mv - 0.5) * 0.55 + (rockT - 1.0) * 0.25 + (mb - 0.5) * 0.3;
+float snowC = saturate((snowW - 0.5 + sBreak * 0.45) * 3.2 + 0.5);
+float3 snow = float3(0.86, 0.89, 0.93) * lerp(0.92, 1.03, mv) * lerp(0.93, 1.03, saturate(rockT * 0.5));
+// (Close up, wind-packed grain from the white coral sand's texture, so a snowfield isn't one flat smear of white.)
+[branch] if (snowC > 0.01 && dist < 6000.0)
+{
+	float grain = dot(TEX2(S3), lum) / max(dot(Texture2DSampleLevel(S3, S3Sampler, float2(0.5, 0.5), 14.0).rgb, lum), 0.01);
+	snow *= lerp(1.0, lerp(0.8, 1.08, saturate(grain * 0.5)), 1.0 - smoothstep(2500.0, 6000.0, dist));
+}
+col = lerp(col, snow, snowC);
+
+// The seasons: the grass dies back to straw in late autumn and winter, fallen leaves lie in drifts under the trees from
+// mid autumn into winter, and frost whitens the open ground (the flatter, the more) in the depths of winter.
+float landOk = (1.0 - under) * (1.0 - snowC);
+[branch] if (GrassDead > 0.01)
+{
+	float grassy = saturate(grassW) * (1.0 - sandW) * (1.0 - rockW) * landOk;
+	float3 straw = dot(col, lum) * float3(1.85, 1.45, 0.72) + float3(0.025, 0.018, 0.006);
+	col = lerp(col, straw, grassy * GrassDead * lerp(0.55, 1.0, mv));
+}
+[branch] if (Litter > 0.01)
+{
+	float litterW = saturate(treeCover * 2.2 - 0.35) * landOk * (1.0 - rockW) * (1.0 - sandW * 0.85);
+	float drift = smoothstep(0.3, 0.7, mb * 0.6 + mv * 0.6 + Litter * 0.45 - 0.35);
+	float3 fallen = lerp(lerp(float3(0.17, 0.07, 0.025), float3(0.25, 0.14, 0.035), mv), float3(0.11, 0.07, 0.04), saturate(1.0 - Litter * 1.4) + (1.0 - mb) * 0.3);
+	col = lerp(col, fallen, litterW * drift * saturate(Litter * 1.5));
+}
+float frostW = 0.0;
+[branch] if (Frost > 0.01)
+{
+	frostW = Frost * landOk * saturate(n.z * 1.6 - 0.35) * lerp(0.65, 1.0, mv) * (1.0 - sandW * 0.6) * (1.0 - wet);
+	col = lerp(col, float3(0.70, 0.74, 0.79) * lerp(0.9, 1.05, mb), frostW * 0.8);
+}
+)") + TEXT(R"(
+
+// Up close, rock and the soil under the lawn get the bumps of the cliff texture's normal map (triplanar, added to
+// the surface normal in each projection's plane).
+float3 nOut = n;
+float bumps = max(rockW, snowW * 0.8) * (1.0 - sandW * 0.8) + bare * grassW * (1.0 - sandW) * 0.6;
+bumps *= (1.0 - snowC * 0.45) * (1.0 - saturate((dist - 6000.0) / 6000.0)) * (1.0 - under);
+[branch] if (bumps > 0.01)
+{
+	float2 bx = Texture2DSampleGrad(RockN, RockNSampler, B.yz, dBx.yz, dBy.yz).xy * 2.0 - 1.0;
+	float2 by = Texture2DSampleGrad(RockN, RockNSampler, B.xz, dBx.xz, dBy.xz).xy * 2.0 - 1.0;
+	float2 bz = Texture2DSampleGrad(RockN, RockNSampler, B.xy, dBx.xy, dBy.xy).xy * 2.0 - 1.0;
+	// (Right up close the 4 m tiles' bumps, like the colour.)
+	[branch] if (closeUp > 0.01)
+	{
+		bx = lerp(bx, Texture2DSampleGrad(RockN, RockNSampler, A.yz, dAx.yz, dAy.yz).xy * 2.0 - 1.0, closeUp);
+		by = lerp(by, Texture2DSampleGrad(RockN, RockNSampler, A.xz, dAx.xz, dAy.xz).xy * 2.0 - 1.0, closeUp);
+		bz = lerp(bz, Texture2DSampleGrad(RockN, RockNSampler, A.xy, dAx.xy, dAy.xy).xy * 2.0 - 1.0, closeUp);
+	}
+	float s = 0.8 * bumps;
+	float3 nd = float3(n.x, n.y + bx.x * s, n.z + bx.y * s) * tw.x
+	          + float3(n.x + by.x * s, n.y, n.z + by.y * s) * tw.y
+	          + float3(n.x + bz.x * s, n.y + bz.y * s, n.z) * tw.z;
+	nOut = normalize(nd);
+}
+NormalWS = nOut;
+
+// Caustics: a moving net of light lines on the shallow sea floor (after Dave Hoskins' tileable water caustic).
+float depthM = max(-h, 0.0) / 100.0;
+if (depthM > 0.0 && depthM < 40.0 && dist < 6000.0)
+{
+	float2 p = A.xy * 6.2831853 - 250.0;
+	float t = T * 0.35 + 23.0;
+	float2 i = p;
+	float c = 1.0;
+	for (int kk = 0; kk < 4; kk++)
+	{
+		float tt = t * (1.0 - (3.5 / float(kk + 1)));
+		i = p + float2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
+		c += 1.0 / length(float2(p.x / (sin(i.x + tt) / 0.005), p.y / (cos(i.y + tt) / 0.005)));
+	}
+	c /= 4.0;
+	c = 1.17 - pow(abs(c), 1.4);
+	float caust = saturate(pow(abs(c), 8.0));
+	float fade = saturate(depthM / 0.6) * exp(-depthM / 18.0) * saturate(n.z) * (1.0 - saturate((dist - 2500.0) / 3500.0));
+	col *= 1.0 + caust * 2.5 * fade;
+}
+
+// Sunlight loses its red, then its green, on the way down: deep sea floor is dim and blue.
+col *= exp(-depthM * float3(0.06, 0.022, 0.014));
+
+float rough = lerp(0.9, 0.95, treeCover);
+rough = lerp(rough, 0.88, lawn * grassW); // matt earth and grass (a wet sheen made it look like a swamp)
+rough = lerp(rough, lerp(0.92, 0.45, wet), sandW);
+rough = lerp(rough, 0.32, quick);
+rough = lerp(rough, 0.78, rockW);
+rough = lerp(rough, 0.8, under);
+rough = lerp(rough, 0.5, snowC);
+rough = lerp(rough, 0.6, frostW * 0.6);
+// After rain the ground is darker and shines; flat ground stays wet longest, steep rock drains.
+float rainWet = saturate(RainWet) * (1.0 - snowC) * (1.0 - under) * lerp(0.55, 1.0, saturate(n.z * 1.4 - 0.2));
+col *= lerp(1.0, lerp(0.7, 0.8, sandW), rainWet);
+rough = lerp(rough, lerp(0.5, 0.58, treeCover), rainWet * 0.85);
+// Mud: the patches of bare earth soak up the rain and stay wet longest: dark, rich and glossy.
+float mud = bare * grassW * (1.0 - sandW) * (1.0 - rockW) * (1.0 - snowC) * (1.0 - under) * (1.0 - soilDry * 0.5);
+float mudWet = saturate(saturate(RainWet) * 1.6) * mud;
+col = lerp(col, dot(col, lum) * float3(0.62, 0.45, 0.3), mudWet);
+rough = lerp(rough, 0.36, mudWet);
+)") + TEXT(R"(
+// Puddles: in steady rain water gathers on flat ground in the hollows of the bare patches, the deepest first, and
+// lies dark and still, mirroring the sky, with rings where the drops land.
+float puddle = 0.0;
+float pool = max(Puddles, Ice * 0.55);
+float puddleOk = saturate(pool * 8.0) * smoothstep(0.975, 0.995, n.z) * (1.0 - sandW * 0.85) * (1.0 - rockW) * (1.0 - snowC)
+	* (1.0 - under) * (1.0 - quick) * (1.0 - smoothstep(6000.0, 12000.0, dist));
+[branch] if (puddleOk > 0.001)
+{
+	// The lie of the land, too fine for the terrain mesh: smooth hollows 5 m and 2 m across (repeating every 120 m).
+	float hollow = 0.0;
+	[unroll] for (int po = 0; po < 2; po++)
+	{
+		float cells = po == 0 ? 24.0 : 60.0;
+		float2 hg = C.xy * cells;
+		float2 hi = floor(hg);
+		float2 hf = hg - hi;
+		hf = hf * hf * hf * (hf * (hf * 6.0 - 15.0) + 10.0);
+		float4 hx = float4(hi.x, hi.x + 1.0, hi.x, hi.x + 1.0);
+		float4 hy = float4(hi.y, hi.y, hi.y + 1.0, hi.y + 1.0);
+		hx -= cells * step(cells, hx);
+		hy -= cells * step(cells, hy);
+		float4 hr = frac(sin(hx * 127.1 + hy * 311.7 + po * 74.7) * 43758.5453);
+		hollow += lerp(lerp(hr.x, hr.y, hf.x), lerp(hr.z, hr.w, hf.x), hf.y) * (po == 0 ? 0.65 : 0.35);
+	}
+	// The deepest hollows fill first; round each puddle the ground is soaked dark.
+	float puddleLevel = lerp(0.95, 0.6, saturate(pool));
+	puddle = smoothstep(puddleLevel, puddleLevel + 0.03, hollow) * puddleOk;
+	float damp = smoothstep(puddleLevel - 0.08, puddleLevel, hollow) * puddleOk * (1.0 - puddle);
+	col *= 1.0 - 0.35 * damp;
+	rough = lerp(rough, 0.42, damp);
+}
+[branch] if (puddle > 0.001)
+{
+	col = lerp(col, col * 0.22 + float3(0.008, 0.01, 0.012), puddle);
+	rough = lerp(rough, 0.025, puddle);
+	// Frozen over: pale grey-blue ice, cloudy at its edges, no rings.
+	col = lerp(col, float3(0.42, 0.5, 0.56) * lerp(0.85, 1.1, mv), puddle * Ice * 0.85);
+	rough = lerp(rough, 0.12, puddle * Ice);
+	float2 rip = float2(0.0, 0.0);
+	[branch] if (Ripples > 0.01 && Ice < 0.5)
+	{
+		// Rings spreading from the drops: one drop in each 40 cm square, again and again (in two overlapping grids).
+		[unroll] for (int pk = 0; pk < 2; pk++)
+		{
+			float2 pg = A.xy * 10.0 + 0.5 * pk;
+			float2 pid = fmod(floor(pg), 10.0);
+			float rnd = frac(sin(dot(pid + 17.0 * pk, float2(12.9898, 78.233))) * 43758.5453);
+			float2 pc = (float2(frac(rnd * 13.7), frac(rnd * 71.3)) - 0.5) * 0.4;
+			float tt = frac(T * 1.3 + rnd * 7.0);
+			float2 dv = frac(pg) - 0.5 - pc;
+			float pr = length(dv) + 1e-4;
+			float ring = sin(clamp((pr - tt * 0.45) * 28.0, -3.14159, 3.14159)) * (1.0 - tt) * step(frac(rnd * 31.7), Ripples * 1.2);
+			rip += dv / pr * ring;
+		}
+	}
+	rip *= 1.0 - smoothstep(1200.0, 3000.0, dist);
+	nOut = normalize(lerp(nOut, normalize(float3(rip * 0.12, 1.0)), puddle));
+	NormalWS = nOut;
+}
+// Sandstorm: the wind picks the loose sand up off the dunes and beaches and streams it along the ground in sheets
+// and streaks that race downwind.
+[branch] if (SandBlow > 0.01 && sandW > 0.01 && dist < 80000.0)
+{
+	// (Long streamers lying along the wind, sliding down it: one set quick and fine, the other slower and broad.)
+	float2 wd = WindD.xy;
+	float al = dot(SandRel.xy, wd) - Drift.x;
+	float ac = dot(SandRel.xy, float2(-wd.y, wd.x));
+	float2 su1 = float2(al / 4400.0, ac / 900.0);
+	float2 su2 = float2((al - Drift.x) / 2200.0, ac / 330.0 + 0.37);
+	float fl1 = dot(Texture2DSampleGrad(Macro, MacroSampler, su1, ddx(su1) * 4.0 + 0.012, ddy(su1) * 4.0).rgb, float3(0.333, 0.333, 0.334));
+	float fl2 = dot(Texture2DSampleGrad(Macro, MacroSampler, su2, ddx(su2) * 4.0 + 0.012, ddy(su2) * 4.0).rgb, float3(0.333, 0.333, 0.334));
+	float flow = smoothstep(0.38, 0.66, fl1 * 0.55 + fl2 * 0.45);
+	float blow = SandBlow * sandW * (1.0 - under) * (1.0 - wet) * (1.0 - rainWet) * (1.0 - snowC) * (1.0 - smoothstep(40000.0, 80000.0, dist));
+	col = lerp(col, col * lerp(0.85, 1.28, flow) + float3(0.03, 0.022, 0.013) * flow, blow);
+}
+Roughness = rough;
+return col;
+)");
 	auto* UV0 = G.Add<UMaterialExpressionTextureCoordinate>();
 	UV0->CoordinateIndex = 0;
 	auto* UV1 = G.Add<UMaterialExpressionTextureCoordinate>();
@@ -861,18 +870,26 @@ UTexture2D* BuildWhiteTexture()
 	return Tex;
 }
 
-/** The inputs every wave node reads: WRel and SRel (world position from the waves' origin and from the shore map's middle). */
+/** The inputs every wave node reads: WRel, SRel, BRel (world position from the waves' origin, the shore map's middle and the sea floor map's). */
 TArray<FIn> WaveInputs(FGraph& G, UTexture2D* White)
 {
 	auto* Shore = G.Add<UMaterialExpressionTextureObjectParameter>();
 	Shore->ParameterName = TEXT("ShoreTex");
 	Shore->Texture = White;
 	Shore->AutoSetSampleType();
+	auto* Bed = G.Add<UMaterialExpressionTextureObjectParameter>();
+	Bed->ParameterName = TEXT("SeabedTex");
+	Bed->Texture = White;
+	Bed->AutoSetSampleType();
 	TArray<FIn> In = {
 		{ TEXT("WRel"), FromPoint(G, TEXT("WaveOrigin")) },
 		{ TEXT("SRel"), FromPoint(G, TEXT("ShoreOrigin")) },
 		{ TEXT("SO"), G.Weather(TEXT("ShoreOrigin")) },
 		{ TEXT("ShoreTex"), Shore },
+		{ TEXT("BRel"), FromPoint(G, TEXT("SeabedOrigin")) },
+		{ TEXT("BO"), G.Weather(TEXT("SeabedOrigin")) },
+		{ TEXT("SeabedTex"), Bed },
+		{ TEXT("Tide"), G.Weather(TEXT("Tide")) },
 		{ TEXT("Cam"), G.WorldPos(WPT_CameraRelativeNoOffsets) },
 	};
 	for (int32 i = 0; i < OceanWaves::Num; ++i)
@@ -883,23 +900,55 @@ TArray<FIn> WaveInputs(FGraph& G, UTexture2D* White)
 	return In;
 }
 
-/** How much of the waves there is here (smaller near the shore) and how far off the camera is: scale, dist. */
-const TCHAR* WaveSetup = TEXT(R"(
-float4 Wv[6] = { W0, W1, W2, W3, W4, W5 };
-float4 Pv[6] = { P0, P1, P2, P3, P4, P5 };
+/**
+ * How much of each wave there is here (the same sums as OceanWaves::HeightAt): the wind's waves are sheltered near the
+ * shore (the shore map), the swell less so, and all of them are cut down to what the water's depth allows (the sea
+ * floor map round the camera). Where they are cut down they are breaking (surf, 0..1). Also how far off the camera is.
+ */
+FString WaveSetup()
+{
+	FString Code = TEXT(R"(
+float4 Wv[8] = { W0, W1, W2, W3, W4, W5, W6, W7 };
+float4 Pv[8] = { P0, P1, P2, P3, P4, P5, P6, P7 };
 float2 suv = SRel.xy / max(SO.z, 1.0) + 0.5;
 float inMap = SO.w * step(0.0, suv.x) * step(suv.x, 1.0) * step(0.0, suv.y) * step(suv.y, 1.0);
 float sv = Texture2DSampleLevel(ShoreTex, ShoreTexSampler, saturate(suv), 0).r;
-float waveScale = lerp(0.12, 1.0, lerp(1.0, smoothstep(0.0, 1.0, sv), inMap));
+float shore = lerp(1.0, smoothstep(0.0, 1.0, sv), inMap);
+float windScale = lerp(SHOREMIN, 1.0, shore);
+float swellScale = lerp(SWELLMIN, 1.0, shore);
+float crestSum = 0.0;
+[unroll] for (int ci = 0; ci < 8; ci++)
+{
+	crestSum += Wv[ci].w * (ci < 6 ? windScale : swellScale);
+}
+float2 buv = BRel.xy / max(BO.z, 1.0) + 0.5;
+float inBed = BO.w * step(0.0, buv.x) * step(buv.x, 1.0) * step(0.0, buv.y) * step(buv.y, 1.0);
+float bedV = clamp(Texture2DSampleLevel(SeabedTex, SeabedTexSampler, saturate(buv), 0).r * 2.0 - 1.0, -0.9999, 0.9999);
+float bed = SEABEDSCALE * 50.0 * log((1.0 + bedV) / (1.0 - bedV));
+float waterDepth = inBed > 0.5 ? Tide - bed : 10000000.0;
+float room = BREAKRATIO * max(waterDepth, 0.0);
+float deepScale = saturate(room / max(crestSum, 1.0));
+float surf = saturate((crestSum / max(room, 1.0) - 0.8) * 2.0) * step(0.5, inBed);
+float sc[8];
+[unroll] for (int si = 0; si < 8; si++)
+{
+	sc[si] = (si < 6 ? windScale : swellScale) * deepScale;
+}
 float waveDist = length(Cam.xy);
 )");
+	Code.ReplaceInline(TEXT("SHOREMIN"), *FString::Printf(TEXT("%.4f"), OceanWaves::ShoreMin));
+	Code.ReplaceInline(TEXT("SWELLMIN"), *FString::Printf(TEXT("%.4f"), OceanWaves::ShoreMinSwell));
+	Code.ReplaceInline(TEXT("BREAKRATIO"), *FString::Printf(TEXT("%.4f"), OceanWaves::BreakRatio));
+	Code.ReplaceInline(TEXT("SEABEDSCALE"), *FString::Printf(TEXT("%.4f"), OceanWaves::SeabedScaleM));
+	return Code;
+}
 
-/** Gerstner waves: where the sea's surface moves to (the points of the mesh that are fine enough for each wave). */
+/** Gerstner waves: where the sea's surface moves to (the points of the mesh that are fine enough for each wave), on the tide. */
 const TCHAR* WaveMove = TEXT(R"(
-float3 waveOff = float3(0.0, 0.0, 0.0);
-[unroll] for (int wi = 0; wi < 6; wi++)
+float3 waveOff = float3(0.0, 0.0, Tide);
+[unroll] for (int wi = 0; wi < 8; wi++)
 {
-	float wa = Wv[wi].w * waveScale * (1.0 - smoothstep(0.55, 1.0, waveDist / max(Pv[wi].z, 1.0)));
+	float wa = Wv[wi].w * sc[wi] * (1.0 - smoothstep(0.55, 1.0, waveDist / max(Pv[wi].z, 1.0)));
 	float wph = Wv[wi].z * dot(Wv[wi].xy, WRel.xy) + Pv[wi].x;
 	waveOff.xy += Pv[wi].y * wa * Wv[wi].xy * cos(wph);
 	waveOff.z += wa * sin(wph);
@@ -907,17 +956,20 @@ float3 waveOff = float3(0.0, 0.0, 0.0);
 return waveOff;
 )");
 
-/** The waves' slope (ws) at this pixel, how steep (wn.z) and how far up a crest (crest, -1..1) it is. */
+/**
+ * The waves' slope (ws) at this pixel, how steep (wn.z: below about 0.6 a crest is folding over and breaking), how far
+ * up a crest (crest, -1..1) it is, and how far up one of the swell's crests (swellZ, -1..1).
+ */
 const TCHAR* WaveSlope = TEXT(R"(
 float3 wn = float3(0.0, 0.0, 1.0);
 float crestZ = 0.0, crestA = 0.0, waveLost = 0.0;
 // How much sea one pixel covers (cm, along the view): a wave less than a few pixels long would only shimmer.
 float eyeDist = max(length(Cam), 1.0);
 float foot = eyeDist * 0.0012 / max(abs(Cam.z) / eyeDist, 0.08);
-[unroll] for (int wi = 0; wi < 6; wi++)
+[unroll] for (int wi = 0; wi < 8; wi++)
 {
 	float seen = smoothstep(4.0, 10.0, 6.2831853 / max(Wv[wi].z, 1e-6) / foot);
-	float wfull = Wv[wi].w * waveScale;
+	float wfull = Wv[wi].w * sc[wi];
 	float wa = wfull * seen;
 	waveLost += (1.0 - seen) * wfull * wfull * Wv[wi].z * Wv[wi].z;
 	float wph = Wv[wi].z * dot(Wv[wi].xy, WRel.xy) + Pv[wi].x;
@@ -929,21 +981,139 @@ float foot = eyeDist * 0.0012 / max(abs(Cam.z) / eyeDist, 0.08);
 }
 float2 ws = wn.xy / max(wn.z, 0.3);
 float crest = crestZ / max(crestA, 1.0);
+float swellZ = (Wv[6].w * sin(Wv[6].z * dot(Wv[6].xy, WRel.xy) + Pv[6].x) + Wv[7].w * sin(Wv[7].z * dot(Wv[7].xy, WRel.xy) + Pv[7].x))
+	/ max(Wv[6].w + Wv[7].w, 1.0);
 )");
 
-/** Moves the sea's surface with the waves. */
+/** Moves the sea's surface with the waves and the tide. */
 void ConnectWaves(FGraph& G, UTexture2D* White)
 {
-	UMaterialExpressionCustom* Move = G.Custom(TEXT("Waves"), FString(WaveSetup) + WaveMove, CMOT_Float3, WaveInputs(G, White));
+	UMaterialExpressionCustom* Move = G.Custom(TEXT("Waves"), WaveSetup() + WaveMove, CMOT_Float3, WaveInputs(G, White));
 	G.Data()->WorldPositionOffset.Connect(0, Move);
 }
 
-UMaterial* BuildWaterMaterial(UTexture2D* WaterNormal)
+/** A tiling foam texture: R a lacy network of bubbles (its values spread evenly over 0..1, so a threshold of 1 - c covers
+ *  about c of the sea), G broad patches. */
+UTexture2D* BuildSeaFoamTexture()
+{
+	const int32 Size = 512;
+	// Jittered cells on a grid of N x N that wraps round the tile: the distance to the nearest cell edge (F2 - F1).
+	auto Worley = [Size](int32 N, uint32 Seed, TArray<float>& Out)
+	{
+		TArray<FVector2f> Pts;
+		Pts.SetNumUninitialized(N * N);
+		FProcRandom Rng(Seed);
+		for (FVector2f& P : Pts)
+		{
+			P = FVector2f(0.1f + 0.8f * Rng.Unit(), 0.1f + 0.8f * Rng.Unit());
+		}
+		Out.SetNumUninitialized(Size * Size);
+		ParallelFor(Size, [&](int32 Y)
+		{
+			for (int32 X = 0; X < Size; ++X)
+			{
+				const float U = (X + 0.5f) / Size * N, V = (Y + 0.5f) / Size * N;
+				const int32 Cx = FMath::FloorToInt32(U), Cy = FMath::FloorToInt32(V);
+				float F1 = 1e9f, F2 = 1e9f;
+				for (int32 j = -2; j <= 2; ++j)
+				{
+					for (int32 i = -2; i <= 2; ++i)
+					{
+						const int32 Ix = ((Cx + i) % N + N) % N, Iy = ((Cy + j) % N + N) % N;
+						const FVector2f C = FVector2f(float(Cx + i), float(Cy + j)) + Pts[Iy * N + Ix];
+						const float D = FVector2f::Distance(C, FVector2f(U, V));
+						if (D < F1)
+						{
+							F2 = F1;
+							F1 = D;
+						}
+						else if (D < F2)
+						{
+							F2 = D;
+						}
+					}
+				}
+				Out[Y * Size + X] = F2 - F1;
+			}
+		});
+	};
+	TArray<float> A, B, C, Patch;
+	Worley(14, 911u, A);
+	Worley(37, 1733u, B);
+	Worley(90, 2477u, C);
+	Worley(4, 3301u, Patch);
+	TArray<float> Lace;
+	Lace.SetNumUninitialized(Size * Size);
+	for (int32 i = 0; i < Size * Size; ++i)
+	{
+		// Bright along the cells' edges (the walls of the bubbles), the small bubbles inside the big ones.
+		const float Ea = FMath::Exp(-A[i] / 0.10f), Eb = FMath::Exp(-B[i] / 0.12f), Ec = FMath::Exp(-C[i] / 0.15f);
+		Lace[i] = 0.5f * Ea + 0.35f * Eb + 0.25f * Ec;
+	}
+	// Spread both evenly over 0..1 (by rank).
+	auto Equalise = [Size](TArray<float>& V)
+	{
+		TArray<int32> Order;
+		Order.SetNumUninitialized(V.Num());
+		for (int32 i = 0; i < V.Num(); ++i)
+		{
+			Order[i] = i;
+		}
+		Order.Sort([&V](int32 L, int32 R) { return V[L] < V[R]; });
+		TArray<float> Out;
+		Out.SetNumUninitialized(V.Num());
+		for (int32 r = 0; r < Order.Num(); ++r)
+		{
+			Out[Order[r]] = float(r) / float(Order.Num() - 1);
+		}
+		V = MoveTemp(Out);
+	};
+	for (float& P : Patch)
+	{
+		P = -P; // (the middles of the big cells are the patches)
+	}
+	Equalise(Lace);
+	Equalise(Patch);
+	TArray<FColor> Pixels;
+	Pixels.SetNumUninitialized(Size * Size);
+	for (int32 i = 0; i < Size * Size; ++i)
+	{
+		Pixels[i] = FColor(uint8(FMath::RoundToInt32(Lace[i] * 255.f)), uint8(FMath::RoundToInt32(Patch[i] * 255.f)), 0, 255);
+	}
+	UTexture2D* Tex = CreateOrLoad<UTexture2D>(FString(TextureDir) / TEXT("T_OW_SeaFoam"));
+	Tex->PreEditChange(nullptr);
+	Tex->Source.Init(Size, Size, 1, 1, TSF_BGRA8, reinterpret_cast<const uint8*>(Pixels.GetData()));
+	Tex->SRGB = false;
+	Tex->CompressionSettings = TC_Default;
+	Tex->LODGroup = TEXTUREGROUP_World;
+	Tex->MipGenSettings = TMGS_FromTextureGroup;
+	Tex->PostEditChange();
+	SaveAsset(Tex);
+	return Tex;
+}
+
+/** The expression that reads the scene's depth without the water (the sea floor seen through it): only single layer
+ *  water materials can use it. (Its class is not exported from the engine, so it is made by name.) */
+UMaterialExpression* SceneDepthWithoutWater(FGraph& G)
+{
+	UClass* Class = FindObject<UClass>(nullptr, TEXT("/Script/Engine.MaterialExpressionSceneDepthWithoutWater"));
+	if (!Class)
+	{
+		UE_LOG(LogOceanWorldBuild, Warning, TEXT("No MaterialExpressionSceneDepthWithoutWater: the foam at the water's edge is left out"));
+		return nullptr;
+	}
+	UMaterialExpression* E = UMaterialEditingLibrary::CreateMaterialExpression(G.M, Class, -1400, G.Row);
+	G.Row += 140;
+	return E;
+}
+
+UMaterial* BuildWaterMaterial(UTexture2D* WaterNormal, UTexture2D* Foam)
 {
 	UMaterial* M = BeginMaterial(TEXT("M_OW_Water"));
 	M->SetShadingModel(MSM_SingleLayerWater);
 	FGraph G(M);
 	UTexture2D* White = BuildWhiteTexture();
+	UMaterialExpression* BedDepth = SceneDepthWithoutWater(G);
 	const FString Code = FString(SeaGradHelpers) + TEXT(R"(
 float2 u1 = A.xy + T * float2(0.0105, 0.0062);
 float2 u2 = B.xy + T * float2(-0.021, 0.029);
@@ -957,28 +1127,59 @@ n3.xy = Texture2DSampleGrad(WaterN, WaterNSampler, u3, dDx.yx, dDy.yx).xy * 2.0 
 float3 finer = float3(max(length(dAx.xy), length(dAy.xy)), max(length(dBx.xy), length(dBy.xy)), max(length(dDx), length(dDy)));
 float3 keep = 1.0 - smoothstep(0.12, 0.4, finer);
 float2 s = n1.xy * keep.x + n2.xy * 0.7 * keep.y + n3.xy * 0.8 * keep.z;
-// Rougher the stronger the wind; white foam on the steepest ripples in a gale.
+// Rougher the stronger the wind.
 s *= Waves;
-float flecks = saturate((length(n2.xy + n1.xy * 0.5) - 0.3) * 2.5);
-float foam = 0.0;
 // Calmer looking far away (the detail averages out) and up close the full ripples.
 s *= lerp(1.0, 0.3, saturate(length(Rel) / 150000.0));
-)") + WaveSetup + WaveSlope + TEXT(R"(
-// Foam on the waves' crests in a strong wind: the top of each crest and wherever it is sharp enough to break.
-// (broken up by the ripples, so it lies in streaks and patches rather than a solid white cap).
-float crestFoam = saturate((crest - 0.4) * 2.5);
-foam = saturate(crestFoam * flecks * 1.7 + saturate(crestFoam - 0.75)) * Whitecaps * (1.0 - saturate(length(Rel) / 120000.0));
-Rough = lerp(0.035, 0.16, saturate(sqrt(waveLost) * 2.5)) + foam * 0.4;
-// The sky mirrored at grazing angles (Fresnel), so the sea reads blue towards the horizon even where the
-// reflection passes find nothing to reflect.
+)") + WaveSetup() + WaveSlope + TEXT(R"(
+// --- Foam ---
+// Lace at two sizes, drifting slowly; broad patches so it lies in streaks and clumps rather than evenly.
+float2 dFx = posX.xy / 700.0, dFy = posY.xy / 700.0;
+float2 dGx = posX.xy / 230.0, dGy = posY.xy / 230.0;
+float lace = Texture2DSampleGrad(FoamTex, FoamTexSampler, F1.xy + T * float2(0.0021, 0.0013), dFx, dFy).r * 0.6
+           + Texture2DSampleGrad(FoamTex, FoamTexSampler, F2.yx - T * float2(0.0017, 0.0031), dGy, dGx).r * 0.4;
+float patchy = Texture2DSampleGrad(FoamTex, FoamTexSampler, F3.xy, posX.xy / 5200.0, posY.xy / 5200.0).g;
+// 1. White horses: on the tops of the crests and wherever a crest grows so steep that it folds over, more of them the
+//    stronger the wind (none in a light breeze, the crests streaked white in a gale).
+float fold = saturate((0.68 - wn.z) * 2.5);
+float caps = (saturate((crest - 0.25) * 1.6) * (0.5 + 0.8 * patchy) + fold) * Whitecaps;
+// 2. The surf: where the shallows cut the waves down they break. White water rides in on the swell's crests, with a thin
+//    scum of bubbles left between them; in the last few centimetres of water it gives way to the wash.
+float breaking = surf * (1.0 - smoothstep(12.0, 30.0, crestSum / max(room, 1.0)));
+float surfLine = smoothstep(0.15, 0.85, swellZ) + 0.5 * smoothstep(0.3, 0.9, crest);
+float surfCover = breaking * saturate(0.05 + 0.95 * surfLine) * (0.5 + 0.7 * patchy);
+// 3. The wash: a frothy edge where the water runs thin over the sand, rocks and posts. (The depth seen through the water,
+//    turned from along the view to straight down; only near the camera, where that depth is precise.)
+float edgeView = max(BedDepth - PixDepth, 0.0);
+float edge = edgeView * length(Rel) / max(PixDepth, 1.0) * abs(normalize(V).z);
+// (Only the last few centimetres: deeper than that, on a gently shelving beach, it made a solid white strip 20 m wide.)
+float wash = (1.0 - smoothstep(0.5, 3.0 + 7.0 * surf, edge)) * step(1.0, BedDepth) * (1.0 - smoothstep(25000.0, 40000.0, PixDepth));
+// Broken into lace and streaks, as the swash leaves it.
+wash *= saturate(0.3 + 0.9 * patchy);
+float cover = saturate(max(max(caps, surfCover), wash * 0.7));
+// Far away the lace would only shimmer: a soft average there.
+float farAmt = saturate(length(Rel) / 90000.0);
+float foam = lerp(saturate((lace - (1.0 - cover)) * 3.5 + cover * 0.15), cover * 0.6, farAmt);
+foam = saturate(foam);
+FoamOut = foam;
+Rough = lerp(0.05, 0.17, saturate(sqrt(waveLost) * 2.5));
+Rough = lerp(Rough, 0.6, foam);
+// The sky mirrored at grazing angles (Fresnel), for the surface colour under the foam where it thins out.
 float3 nW = normalize(float3(s * 0.35 + ws * 0.6, 1.0));
-// (Never quite edge on: on a rough sea the waves in front hide the faces that would be.)
 float ndvLow = lerp(0.2, 0.05, saturate(length(Rel) / 250000.0));
 float ndv = dot(nW, normalize(V));
 ndv = saturate(0.5 * (ndv + sqrt(ndv * ndv + 4.0 * ndvLow * ndvLow)));
 float3 deepTint = float3(0.006, 0.02, 0.028) * saturate(0.5 + 0.5 * crest + 0.5 * wn.z);
-SkyRefl = lerp(deepTint + SkyReflection.rgb * (0.02 + 0.98 * pow(1.0 - ndv, 5.0)), float3(0.66, 0.72, 0.76), foam * 0.85);
-float3 nOut = normalize(float3(s + ws, 1.0));
+float3 sea = deepTint + SkyReflection.rgb * (0.02 + 0.98 * pow(1.0 - ndv, 5.0));
+// Foam is white, a little blue-grey in its shadowed hollows.
+SkyRefl = lerp(sea, float3(0.78, 0.82, 0.84) * (0.85 + 0.15 * lace), saturate(foam * 1.5));
+// (-OceanWorldFoamDebug: the white horses red, the surf green, the wash blue.)
+if (FoamDebug > 0.5)
+{
+	SkyRefl = FoamDebug > 1.5 ? float3(saturate(waterDepth / 500.0), deepScale, inBed) : float3(saturate(caps), saturate(surfCover), saturate(wash));
+	FoamOut = 1.0;
+}
+float3 nOut = normalize(float3((s + ws) * (1.0 - 0.6 * foam), 1.0));
 float3 vOut = normalize(V);
 return normalize(nOut + vOut * max(0.07 - dot(nOut, vOut), 0.0));
 )");
@@ -987,28 +1188,115 @@ return normalize(nOut + vOut * max(0.07 - dot(nOut, vOut), 0.0));
 		{ TEXT("A"), G.FracWorld(1900.0) },
 		{ TEXT("B"), G.FracWorld(560.0) },
 		{ TEXT("D"), G.FracWorld(6100.0) },
+		{ TEXT("F1"), G.FracWorld(700.0) },
+		{ TEXT("F2"), G.FracWorld(230.0) },
+		{ TEXT("F3"), G.FracWorld(5200.0) },
 		{ TEXT("Rel"), G.WorldPos(WPT_CameraRelative) },
 		{ TEXT("V"), G.Add<UMaterialExpressionCameraVectorWS>() },
 		{ TEXT("T"), G.Add<UMaterialExpressionTime>() },
 		{ TEXT("WaterN"), G.TexObject(WaterNormal) },
+		{ TEXT("FoamTex"), G.TexObject(Foam) },
+		{ TEXT("BedDepth"), BedDepth },
+		{ TEXT("PixDepth"), G.Add<UMaterialExpressionPixelDepth>() },
 		{ TEXT("SkyReflection"), G.Vector(TEXT("SkyReflection"), FLinearColor(0.25f, 0.38f, 0.6f)) },
 		{ TEXT("Waves"), G.Weather(TEXT("Waves")) },
 		{ TEXT("Whitecaps"), G.Weather(TEXT("Whitecaps")) },
+		{ TEXT("FoamDebug"), G.Scalar(TEXT("FoamDebug"), 0.f) },
 	});
-	UMaterialExpressionCustom* Normal = G.Custom(TEXT("Water ripples"), Code, CMOT_Float3, NormalIn,
-		{ { TEXT("SkyRefl"), CMOT_Float3 }, { TEXT("Rough"), CMOT_Float1 } });
+	if (!BedDepth)
+	{
+		NormalIn.RemoveAll([](const FIn& In) { return In.Name == TEXT("BedDepth"); });
+		NormalIn.Add({ TEXT("BedDepth"), G.Scalar(TEXT("NoBedDepth"), 1000000.f) });
+	}
+	UMaterialExpressionCustom* Normal = G.Custom(TEXT("Water ripples, waves and foam"), Code, CMOT_Float3, NormalIn,
+		{ { TEXT("SkyRefl"), CMOT_Float3 }, { TEXT("Rough"), CMOT_Float1 }, { TEXT("FoamOut"), CMOT_Float1 } });
 	G.Data()->Normal.Connect(0, Normal);
 	ConnectWaves(G, White);
 	// Through the surface colour (lit like foam would be), not Emissive: with Substrate, an emissive input on a
 	// single layer water material makes a second water node and the material fails to compile.
 	G.Data()->BaseColor.Connect(1, Normal);
 	G.Data()->Roughness.Connect(2, Normal);
+	// How much of the water the surface colour covers: the foam (at least SurfaceCover of it everywhere).
+	{
+		auto* Cover = G.Add<UMaterialExpressionMax>(-300);
+		Cover->A.Connect(3, Normal);
+		Cover->B.Connect(0, G.Scalar(TEXT("SurfaceCover"), 0.f));
+		G.Data()->Opacity.Connect(0, Cover);
+	}
 	G.Data()->Specular.Connect(0, G.Scalar(TEXT("Specular"), 0.5f));
 
 	auto* Out = G.Add<UMaterialExpressionSingleLayerWaterMaterialOutput>(-200);
-	// Coefficients per metre: blue-green tropical water that stays clear for a few tens of metres.
-	Out->ScatteringCoefficients.Connect(0, G.Vector(TEXT("Scattering"), FLinearColor(0.012f, 0.045f, 0.05f)));
-	Out->AbsorptionCoefficients.Connect(0, G.Vector(TEXT("Absorption"), FLinearColor(0.32f, 0.075f, 0.045f)));
+	// Coefficients per metre: clear water, green-blue over sand in the shallows and a deep blue out where it is deep.
+	Out->ScatteringCoefficients.Connect(0, G.Vector(TEXT("Scattering"), FLinearColor(0.003f, 0.013f, 0.032f)));
+	Out->AbsorptionCoefficients.Connect(0, G.Vector(TEXT("Absorption"), FLinearColor(0.38f, 0.1f, 0.055f)));
+	Out->PhaseG.Connect(0, G.Scalar(TEXT("PhaseG"), 0.2f));
+	FinishMaterial(M, false);
+	return M;
+}
+
+/**
+ * M_OW_River: the water of the rivers and lakes (ProcRiverWater.h). Single layer water like the sea's, with no waves of
+ * its own and no tide: ripples that run downstream as fast as the river flows (UV1.x, m/s; 0 on a lake, where they drift
+ * with the wind), white water down the steep stretches (vertex colour red), and the clearer green of fresh water.
+ * Mesh: UV0 = along the flow (m / 10) and across (0..1), or a lake's position (m / 10); UV1.y = the river's width (m);
+ * tangent X = the way it flows.
+ */
+UMaterial* BuildRiverMaterial(UTexture2D* WaterNormal, UTexture2D* Foam)
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_River"));
+	M->SetShadingModel(MSM_SingleLayerWater);
+	FGraph G(M);
+	const FString Code = TEXT(R"(
+float speed = Flow.x;
+float width = max(Flow.y, 1.0);
+float lake = 1.0 - step(0.01, speed);
+// Two layers of ripples: on a river they run downstream at its own pace (the finer, faster ones a little across), on a
+// lake they drift slowly with the wind.
+float2 uvA, uvB;
+if (lake > 0.5)
+{
+	uvA = Uv.xy * (10.0 / 7.0) + T * float2(0.006, 0.004);
+	uvB = Uv.yx * (10.0 / 3.1) - T * float2(0.011, -0.007);
+}
+else
+{
+	float2 metres = float2(Uv.x * 10.0, Uv.y * width);
+	uvA = metres / 3.5 - float2(T * speed / 3.5, 0.0);
+	uvB = metres.yx / 1.7 - float2(0.0, T * speed * 1.25 / 1.7) + 0.37;
+}
+float2 nA = Texture2DSample(WaterN, WaterNSampler, uvA).xy * 2.0 - 1.0;
+float2 nB = Texture2DSample(WaterN, WaterNSampler, uvB).xy * 2.0 - 1.0;
+float stir = lerp(0.3, 0.85, saturate(speed / 2.0));
+float2 s = (nA * 0.6 + nB.yx * 0.5) * stir;
+// White water where the river runs steeply (vertex colour red), broken up by the foam's lace.
+float lace = Texture2DSample(FoamTex, FoamTexSampler, uvB * 0.6).r;
+float white = saturate(Col.r * 1.6 * (0.35 + 0.9 * lace)) * (1.0 - lake);
+FoamOut = white;
+Rough = lerp(0.05, 0.45, white);
+SkyRefl = float3(0.80, 0.83, 0.85);
+return normalize(float3(s * (1.0 + 1.5 * white), 1.0));
+)");
+	auto* Uv0 = G.Add<UMaterialExpressionTextureCoordinate>();
+	Uv0->CoordinateIndex = 0;
+	auto* Uv1 = G.Add<UMaterialExpressionTextureCoordinate>();
+	Uv1->CoordinateIndex = 1;
+	UMaterialExpressionCustom* Normal = G.Custom(TEXT("River ripples and white water"), Code, CMOT_Float3, {
+		{ TEXT("Uv"), Uv0 },
+		{ TEXT("Flow"), Uv1 },
+		{ TEXT("Col"), G.Add<UMaterialExpressionVertexColor>() },
+		{ TEXT("T"), G.Add<UMaterialExpressionTime>() },
+		{ TEXT("WaterN"), G.TexObject(WaterNormal) },
+		{ TEXT("FoamTex"), G.TexObject(Foam) },
+	}, { { TEXT("SkyRefl"), CMOT_Float3 }, { TEXT("Rough"), CMOT_Float1 }, { TEXT("FoamOut"), CMOT_Float1 } });
+	G.Data()->Normal.Connect(0, Normal);
+	G.Data()->BaseColor.Connect(1, Normal);
+	G.Data()->Roughness.Connect(2, Normal);
+	G.Data()->Opacity.Connect(3, Normal);
+	G.Data()->Specular.Connect(0, G.Scalar(TEXT("Specular"), 0.5f));
+	auto* Out = G.Add<UMaterialExpressionSingleLayerWaterMaterialOutput>(-200);
+	// Fresh water: green and a little murky (the bed shows through the shallows, not through the deep).
+	Out->ScatteringCoefficients.Connect(0, G.Vector(TEXT("Scattering"), FLinearColor(0.03f, 0.06f, 0.045f)));
+	Out->AbsorptionCoefficients.Connect(0, G.Vector(TEXT("Absorption"), FLinearColor(0.75f, 0.32f, 0.36f)));
 	Out->PhaseG.Connect(0, G.Scalar(TEXT("PhaseG"), 0.2f));
 	FinishMaterial(M, false);
 	return M;
@@ -1092,9 +1380,12 @@ UMaterialParameterCollection* BuildWeatherCollection()
 	Scalar(TEXT("Ice"), 0.f);
 	// The sea's waves (see OceanWaves.h): the point their phases are kept at, then for each wave its direction (xy),
 	// wave number and height (cm), and its phase there, how sharp its crests are and how far the mesh can carry it.
-	// ShoreOrigin: the middle of the distance-from-shore map (xy), its width (cm), and 1 once there is one.
+	// ShoreOrigin: the middle of the distance-from-shore map (xy), its width (cm), and 1 once there is one; SeabedOrigin the
+	// same for the map of the sea floor round the camera. Tide: the still water's height above the mean (cm).
 	Vector(TEXT("WaveOrigin"), FLinearColor(0.f, 0.f, 0.f, 0.f));
 	Vector(TEXT("ShoreOrigin"), FLinearColor(0.f, 0.f, 1.f, 0.f));
+	Vector(TEXT("SeabedOrigin"), FLinearColor(0.f, 0.f, 1.f, 0.f));
+	Scalar(TEXT("Tide"), 0.f);
 	for (int32 i = 0; i < OceanWaves::Num; ++i)
 	{
 		Vector(*FString::Printf(TEXT("Wave%d"), i), FLinearColor(1.f, 0.f, float(2.0 * PI / OceanWaves::Lengths[i]), 0.f));
@@ -1162,6 +1453,8 @@ UMaterial* BuildCloudMaterial(UTexture2D* Cover, UVolumeTexture* Noise)
 	UMaterialExpression* OffsetP = G.Vector(TEXT("CloudOffset"), FLinearColor(0.f, 0.f, 0.f, 0.f));
 	UMaterialExpression* Offset2P = G.Vector(TEXT("CloudOffset2"), FLinearColor(37.f, 11.f, 0.f, 0.f));
 	UMaterialExpression* StormP = G.Scalar(TEXT("CloudStorm"), 0.f);
+	// The share of the sky the rain falls from (UOceanWeather; FOceanRainField works out the same cores).
+	UMaterialExpression* RainP = G.Scalar(TEXT("RainShare"), 0.f);
 	// Where clouds can be at all (cheap: the cloud map and the height profile). The renderer skips the full
 	// material wherever this is 0.
 	const TCHAR* Presence = TEXT(R"(
@@ -1189,6 +1482,9 @@ float inB = fB - (1.0 - cEach) + 0.06;
 float mix = saturate(0.5 + 0.5 * (inA - inB) / 0.16);
 float merge = 4.0 * mix * (1.0 - mix);
 float inside = lerp(inB, inA, mix) + 0.04 * merge;
+// The raining cores (a share RainShare of the sky, always inside the clouds; FOceanRainField has the same sums, read at
+// one height): darker, denser, lower and taller than the rest.
+float rainy = RainShare > 0.001 ? smoothstep(0.0, 0.12, inside - (cEach - (1.0 - sqrt(1.0 - saturate(RainShare))))) : 0.0;
 // 0 at a cloud's edge .. 1 in its middle.
 float m = inside / max(cEach * 0.8, 0.22);
 // An overcast sky is one solid deck.
@@ -1199,9 +1495,10 @@ m = saturate(lerp(m, max(m, 0.72 + 0.28 * fA), deck));
 float bA = Texture2DSampleLevel(CoverTex, CoverTexSampler, wA / 14.0 + 0.17, 0).b;
 float cloudBase = lerp(0.7 + 0.7 * tB4.b, 0.1 + 0.5 * bA, mix);
 cloudBase = lerp(cloudBase, 0.1 + 0.4 * bA, deck * 0.8);
+cloudBase = lerp(cloudBase, min(cloudBase, 0.05 + 0.25 * bA), rainy);
 // Each cloud is a round heap with a flat bottom: as tall as it is deep inside, taller where clouds have merged,
 // towering in a storm.
-float tall = (1.3 + 0.6 * cov + 0.6 * merge) * (0.7 + 0.6 * bA) + 2.6 * Storm * (0.4 + 0.6 * fA);
+float tall = ((1.3 + 0.6 * cov + 0.6 * merge) * (0.7 + 0.6 * bA) + 2.6 * Storm * (0.4 + 0.6 * fA)) * (1.0 + 0.35 * rainy);
 float up = hk - cloudBase;
 float heap = up > 0.0 ? up / tall : up / 0.15;
 float body = saturate((m - heap * heap) * 2.0) * smoothstep(6.0, 5.4, hk);
@@ -1215,6 +1512,7 @@ float body = saturate((m - heap * heap) * 2.0) * smoothstep(6.0, 5.4, hk);
 		{ TEXT("Offset"), OffsetP },
 		{ TEXT("Offset2"), Offset2P },
 		{ TEXT("Storm"), StormP },
+		{ TEXT("RainShare"), RainP },
 	});
 	UMaterialExpressionCustom* Density = G.Custom(TEXT("Clouds"), FString(Presence) + TEXT(R"(
 Albedo = float3(0.0, 0.0, 0.0);
@@ -1244,13 +1542,14 @@ float n = 0.0, e = 0.0;
 n = saturate((n - 0.5) / 0.4) * 0.65 + e * 0.5;
 float d = saturate((n - (1.0 - body)) / max(body, 0.05));
 d = saturate(d - (1.0 - e) * 0.25 * (1.0 - d));
-// White and soft in fair weather, greyer and thicker under a storm.
-float alb = lerp(0.98, 0.8, Dark) * lerp(1.0 - 0.2 * Dark, 1.0, saturate(heap));
+// White and soft in fair weather, greyer and thicker under a storm, and over the rain.
+float dk = saturate(Dark + 0.6 * rainy);
+float alb = lerp(0.98, 0.78, dk) * lerp(1.0 - 0.2 * dk, 1.0, saturate(heap));
 Albedo = float3(alb, alb, alb);
 // Lightning lights the clouds round the bolt from inside.
 float2 fd = km.xy - Flash.xy;
 Glow = d * Ext * FlashGlow * exp(-dot(fd, fd) / max(Flash.z * Flash.z, 0.01)) * float3(0.8, 0.83, 1.0);
-return d * Ext * lerp(1.0, 1.6, Dark) * float3(1.0, 1.0, 1.0);
+return d * Ext * lerp(1.0, 1.6, dk) * float3(1.0, 1.0, 1.0);
 )"), CMOT_Float3, {
 		{ TEXT("P"), G.WorldPos() },
 		{ TEXT("Alt"), Attr, 2 },
@@ -1260,6 +1559,7 @@ return d * Ext * lerp(1.0, 1.6, Dark) * float3(1.0, 1.0, 1.0);
 		{ TEXT("Offset"), OffsetP },
 		{ TEXT("Offset2"), Offset2P },
 		{ TEXT("Storm"), StormP },
+		{ TEXT("RainShare"), RainP },
 		{ TEXT("Dark"), G.Scalar(TEXT("CloudDark"), 0.f) },
 		{ TEXT("Ext"), G.Scalar(TEXT("Extinction"), 0.013f) },
 		{ TEXT("Flash"), G.Vector(TEXT("Flash"), FLinearColor(0.f, 0.f, 3.5f, 0.f)) },
@@ -1305,7 +1605,10 @@ UMaterial* BuildPrecipMaterial()
 	UV1->CoordinateIndex = 1;
 	UMaterialExpression* Vel = G.Weather(TEXT("PrecipVel"));
 	UMaterialExpression* Box = G.Weather(TEXT("PrecipBox"));
-	UMaterialExpressionCustom* Move = G.Custom(TEXT("Drops falling round the camera"), TEXT(R"(
+	// Rain and snow fall only under the raining clouds: the clouds' own maps, to find them (FOceanRainField's sums).
+	UTexture2D* CloudCover = LoadAsset<UTexture2D>(*(FString(TextureDir) / TEXT("T_OW_CloudCover.T_OW_CloudCover")));
+	UVolumeTexture* CloudNoise = LoadAsset<UVolumeTexture>(*(FString(TextureDir) / TEXT("VT_OW_CloudNoise.VT_OW_CloudNoise")));
+	UMaterialExpressionCustom* Move = G.Custom(TEXT("Drops falling round the camera"), FString(TEXT(R"(
 float kind = Vel.w;
 float3 B = max(Box.xyz, float3(1.0, 1.0, 1.0));
 float2 c = UV - 0.5;                      // this corner of the drop's quad
@@ -1339,8 +1642,13 @@ else
 	side /= max(length(side), 1e-3);
 	pos = ctr + axis * (c.y * len) + side * (c.x * wid);
 }
+// Rain and snow only under the raining clouds (Cell.w; not blown sand), drop by drop: Amount is how hard it falls
+// right under one.
+float2 rkm = (Cam.xy + ctr.xy) * 0.00001;
+)")) + FOceanRainField::HLSL() + TEXT(R"(
+float here = Cell.w > 0.5 ? rain : 1.0;
 // As many drops as the rain is heavy (the rest shrink to nothing), and none under the sea.
-float show = step(R.y, Amount) * step(-Origin.w, ctr.z);
+float show = step(R.y, Amount * here) * step(-Origin.w, ctr.z);
 pos = lerp(ctr, pos, show);
 return pos - Rel;
 )"), CMOT_Float3, {
@@ -1353,6 +1661,14 @@ return pos - Rel;
 		{ TEXT("Vel"), Vel },
 		{ TEXT("Box"), Box },
 		{ TEXT("Amount"), G.Weather(TEXT("PrecipAmount")) },
+		// (On the drops' own instance, set by UOceanWeather: the parameter collection doesn't carry them.)
+		{ TEXT("Cam"), G.Add<UMaterialExpressionCameraPositionWS>() },
+		{ TEXT("CoverTex"), G.TexObject(CloudCover) },
+		{ TEXT("NoiseTex"), G.TexObject(CloudNoise) },
+		{ TEXT("Offset"), G.Vector(TEXT("CloudOffset"), FLinearColor(0.f, 0.f, 0.f, 0.f)) },
+		{ TEXT("Offset2"), G.Vector(TEXT("CloudOffset2"), FLinearColor(37.f, 11.f, 0.f, 0.f)) },
+		// (Cover, rain share, height the bend is read at, 1: keep to the clouds. The default is the rain everywhere.)
+		{ TEXT("Cell"), G.Vector(TEXT("RainCell"), FLinearColor(1.f, 0.f, float(FOceanRainField::BendAltKm), 0.f)), 5 },
 	});
 	UMaterialExpressionCustom* Look = G.Custom(TEXT("Streak, flake or grain"), TEXT(R"(
 float kind = Vel.w;
@@ -1431,7 +1747,7 @@ float2 u1 = A.xy + T * float2(0.0105, 0.0062);
 float2 u2 = B.xy + T * float2(-0.021, 0.029);
 float2 s = (Texture2DSampleGrad(WaterN, WaterNSampler, u1, dAx.xy, dAy.xy).xy * 2.0 - 1.0)
          + (Texture2DSampleGrad(WaterN, WaterNSampler, u2, dBx.xy, dBy.xy).xy * 2.0 - 1.0) * 0.7;
-)") + WaveSetup + WaveSlope + TEXT(R"(
+)") + WaveSetup() + WaveSlope + TEXT(R"(
 float3 nrm = normalize(float3(s * 0.5 + ws * 0.6, 1.0));
 float3 ray = -normalize(V);                 // from the camera up to the surface
 float c = saturate(dot(ray, nrm));
@@ -1498,6 +1814,45 @@ return lerp(Scene.rgb * absorb, fogCol, fog);
  * ones, tinted blue-white to orange, twinkling a little, turning round the pole with the time of day. Added to the sky
  * by the amount the Night parameter says (0 by day).
  */
+/**
+ * The moon's disc (a plane kept facing the camera far off in the sky, see UOceanSkyCycle): a ball lit from the sun's side
+ * (SunInDisc, the sun's direction in the plane's own frame, z towards the camera), so it waxes and wanes, with its grey
+ * seas and a faint glow of earthshine on the dark part. As bright as Glow says (by day it is pale).
+ */
+UMaterial* BuildMoonMaterial()
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_Moon"));
+	M->SetShadingModel(MSM_Unlit);
+	M->BlendMode = BLEND_Masked;
+	FGraph G(M);
+	UMaterialExpressionCustom* C = G.Custom(TEXT("Moon"), TEXT(R"(
+float2 p = LP.xy / 50.0;
+float r2 = dot(p, p);
+Mask = 1.0 - step(1.0, r2);
+float3 n = float3(p, sqrt(saturate(1.0 - r2)));
+float3 sun = normalize(Sun.xyz + float3(0.0, 0.0, 1e-4));
+float lit = smoothstep(-0.03, 0.09, dot(n, sun));
+// The seas: darker grey patches, always the same face.
+float m = smoothstep(0.42, 0.0, length(p - float2(-0.25, 0.3))) + 0.8 * smoothstep(0.35, 0.0, length(p - float2(0.3, 0.15)))
+        + 0.7 * smoothstep(0.3, 0.0, length(p - float2(0.05, -0.35))) + 0.6 * smoothstep(0.22, 0.0, length(p - float2(-0.45, -0.15)))
+        + 0.5 * smoothstep(0.18, 0.0, length(p - float2(0.5, -0.3)));
+float spots = sin(p.x * 23.0 + sin(p.y * 17.0) * 2.0) * sin(p.y * 29.0 + sin(p.x * 13.0) * 2.0);
+float alb = lerp(0.95, 0.6, saturate(m)) * (0.93 + 0.07 * spots) * lerp(0.82, 1.0, n.z);
+float3 col = float3(1.0, 0.97, 0.9) * alb * lit + float3(0.025, 0.03, 0.04) * (1.0 - lit);
+return col * Glow * Bright / max(Exposure, 1e-6);
+)"), CMOT_Float3, {
+		{ TEXT("LP"), G.Add<UMaterialExpressionLocalPosition>() },
+		{ TEXT("Sun"), G.Vector(TEXT("SunInDisc"), FLinearColor(0.f, 0.f, 1.f)) },
+		{ TEXT("Glow"), G.Scalar(TEXT("Glow"), 1.f) },
+		{ TEXT("Bright"), G.Scalar(TEXT("Brightness"), 1.3f) },
+		{ TEXT("Exposure"), G.Add<UMaterialExpressionEyeAdaptation>() },
+	}, { { TEXT("Mask"), CMOT_Float1 } });
+	G.Data()->EmissiveColor.Connect(0, C);
+	G.Data()->OpacityMask.Connect(1, C);
+	FinishMaterial(M, false);
+	return M;
+}
+
 UMaterial* BuildStarMaterial()
 {
 	UMaterial* M = BeginMaterial(TEXT("M_OW_Stars"));
@@ -2823,10 +3178,50 @@ bool BuildWeather()
 		return false;
 	}
 	BuildTerrainMaterial(SandTex, GrassTex, SoilTex);
-	BuildWaterMaterial(WaterNormal);
+	UTexture2D* Foam = Tex(TEXT("T_OW_SeaFoam"));
+	BuildWaterMaterial(WaterNormal, Foam ? Foam : BuildSeaFoamTexture());
 	BuildWaterUndersideMaterial(WaterNormal);
 	BuildLightningMaterial();
 	BuildVegetationMaterial(NeutralDetail, FlatNormal);
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	return true;
+}
+
+bool BuildSea()
+{
+	// The collection first (the materials refer to its parameters), then the sea's textures and materials over the ones
+	// there are (their instances and the level keep pointing at them).
+	GWeather = BuildWeatherCollection();
+	UTexture2D* WaterNormal = LoadAsset<UTexture2D>(*(FString(TextureDir) / TEXT("T_OW_WaterNormal.T_OW_WaterNormal")));
+	if (!WaterNormal)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Sea build: T_OW_WaterNormal is missing (run -Build once first)"));
+		return false;
+	}
+	BuildWaterMaterial(WaterNormal, BuildSeaFoamTexture());
+	BuildWaterUndersideMaterial(WaterNormal);
+	BuildMoonMaterial();
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	return true;
+}
+
+bool BuildRivers()
+{
+	// Only M_OW_River (from the sea's ripples and foam as they are: nothing else is touched).
+	UTexture2D* WaterNormal = LoadAsset<UTexture2D>(*(FString(TextureDir) / TEXT("T_OW_WaterNormal.T_OW_WaterNormal")));
+	UTexture2D* Foam = LoadAsset<UTexture2D>(*(FString(TextureDir) / TEXT("T_OW_SeaFoam.T_OW_SeaFoam")));
+	if (!WaterNormal || !Foam)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Rivers build: T_OW_WaterNormal or T_OW_SeaFoam is missing (run -Build and -Sea once first)"));
+		return false;
+	}
+	BuildRiverMaterial(WaterNormal, Foam);
 	if (GShaderCompilingManager)
 	{
 		GShaderCompilingManager->FinishAllCompilation();
@@ -2939,10 +3334,11 @@ bool BuildAll()
 		}
 	}
 	UMaterial* Terrain = BuildTerrainMaterial(SandTex, GrassTex, SoilTex);
-	UMaterial* Water = BuildWaterMaterial(WaterNormal);
+	UMaterial* Water = BuildWaterMaterial(WaterNormal, BuildSeaFoamTexture());
 	UMaterial* WaterUnderside = BuildWaterUndersideMaterial(WaterNormal);
 	UMaterial* Underwater = BuildUnderwaterMaterial();
 	UMaterial* Stars = BuildStarMaterial();
+	BuildMoonMaterial();
 	UMaterial* Clouds = BuildCloudMaterial(BuildCloudCoverTexture(), BuildCloudNoiseTexture());
 	BuildPrecipMaterial();
 	BuildLightningMaterial();
@@ -3546,25 +3942,6 @@ struct FBld
 		return lerp(lerp(H2(i), H2(i + float2(1, 0)), f.x), lerp(H2(i + float2(0, 1)), H2(i + float2(1, 1)), f.x), f.y);
 	}
 	float Fbm(float2 p) { return N2(p) * 0.5 + N2(p * 2.03 + 1.7) * 0.3 + N2(p * 4.11 + 3.1) * 0.2; }
-	// Distance to the nearest and second nearest of a jittered grid of points, and the nearest one's random.
-	float3 Vor(float2 p)
-	{
-		float2 i = floor(p);
-		float2 f = frac(p);
-		float d1 = 8.0, d2 = 8.0, id = 0.0;
-		for (int y = -1; y <= 1; y++)
-		{
-			for (int x = -1; x <= 1; x++)
-			{
-				float2 o = float2(x, y);
-				float2 r = o + float2(H2(i + o), H2(i + o + 17.0)) * 0.8 + 0.1 - f;
-				float d = dot(r, r);
-				if (d < d1) { d2 = d1; d1 = d; id = H2(i + o + 3.3); }
-				else if (d < d2) { d2 = d; }
-			}
-		}
-		return float3(sqrt(d1), sqrt(d2), id);
-	}
 	float3 Pal(int fam, float pick)
 	{
 		float3 c;
@@ -3598,9 +3975,6 @@ int c = (int)floor(A * 255.0 / 16.0 + 0.01);
 float3 base = pow(saturate(VC), 2.2);
 float2 uv = UV;
 float3 n = normalize(N);
-float px = max(length(ddx(uv)), length(ddy(uv)));
-float fine = saturate(1.5 - px * 12.0);
-float h = 0.0;
 float rough = 0.85;
 float metal = 0.0;
 float3 emis = 0.0;
@@ -3611,85 +3985,73 @@ if (c == 14)
 	base = B.Pal(fam, frac(R * 7.13 + fam * 0.371));
 	c = VC.g > 0.5 ? 3 : 0;
 }
-if (c == 0)
+// Which slice of the surface textures it is, how much of the face (m) a tile of it covers, and its roughness.
+int slice = c <= 7 ? c : (c == 12 ? 8 : (c == 13 ? 9 : (c == 15 ? 10 : -1)));
+if (c == 1 && base.r > base.b * 3.0)
 {
-	float m = B.Fbm(uv * 3.0);
-	base *= lerp(0.88, 1.05, m);
+	slice = 11; // (red: brick, not dressed stone)
+}
+float tile = 2.0;
+rough = 0.9;
+if (slice == 1) { tile = 2.4; rough = 0.84; }
+else if (slice == 2) { rough = 0.9; }
+else if (slice == 3) { tile = 2.4; rough = 0.78; }
+else if (slice == 4) { rough = 0.74; }
+else if (slice == 5) { tile = 1.6; rough = 0.96; }
+else if (slice == 6) { tile = 1.32; rough = 0.72; }
+else if (slice == 7) { tile = 1.32; rough = 0.76; }
+else if (slice == 8) { rough = 0.76; }
+else if (slice == 9) { rough = 0.95; }
+else if (slice == 10) { rough = 0.95; }
+else if (slice == 11) { tile = 1.35; rough = 0.86; }
+// Paving lies on the world, so neighbouring squares of it match; everything else on its own face.
+float3 dpdx = ddx(WP);
+float3 dpdy = ddy(WP);
+bool paving = (slice == 8 || slice == 9) && abs(n.z) > 0.5;
+float2 gx = paving ? dpdx.xy * 0.01 : ddx(uv);
+float2 gy = paving ? dpdy.xy * 0.01 : ddy(uv);
+Normal = n;
+if (slice >= 0)
+{
+	float2 at = paving ? W.xy * 4.0 / tile : uv / tile;
+	float4 tex = Tex.SampleGrad(TexSampler, float3(at, slice), gx / tile, gy / tile);
+	float2 bump = TexN.SampleGrad(TexNSampler, float3(at, slice), gx / tile, gy / tile).xy * 2.0 - 1.0;
+	if (slice == 9 && paving)
+	{
+		// The same earth again, larger and turned: no pattern of tiles down a lane.
+		float2 at2 = W2.yx * float2(20.0, -20.0);
+		float4 t2 = Tex.SampleGrad(TexSampler, float3(at2, slice), gx.yx / 3.2, gy.yx / 3.2);
+		float mixed = smoothstep(0.35, 0.65, t2.a + (tex.a - 0.5) * 0.4);
+		tex = lerp(tex, t2, mixed * 0.6);
+		bump *= lerp(1.0, 0.6, mixed);
+	}
+	base *= pow(saturate(tex.rgb) * 2.0, 2.2);
+	rough = saturate(rough + (0.5 - tex.a) * 0.12);
+	// Weather: broad patches lighter and darker; on walls, grime at the foot and streaks down from the eaves.
 	float vert = 1.0 - abs(n.z);
-	base *= lerp(1.0, lerp(0.8, 1.0, saturate(uv.y / 0.8)), vert); // grime at the foot of the walls
-	h = (m - 0.5) * 0.004;
-	rough = 0.9;
-}
-else if (c == 1)
-{
-	float rowH = 0.42;
-	float row = floor(uv.y / rowH);
-	float bw = 0.6 + 0.35 * B.H2(float2(row, 7.7));
-	float bx = (uv.x + B.H2(float2(row, 3.1)) * 0.9) / bw;
-	float fx = frac(bx), fy = frac(uv.y / rowH);
-	float edge = min(min(fx, 1.0 - fx) * bw, min(fy, 1.0 - fy) * rowH);
-	float joint = smoothstep(0.01, 0.028, edge);
-	base *= lerp(0.82, 1.1, B.H2(float2(floor(bx), row))) * lerp(0.55, 1.0, joint) * lerp(0.92, 1.04, B.N2(uv * 7.0));
-	h = (joint - 1.0) * 0.012 + (B.N2(uv * 9.0) - 0.5) * 0.003;
-	rough = 0.88;
-}
-else if (c == 2)
-{
-	float3 v = B.Vor(uv * 3.2);
-	float joint = smoothstep(0.02, 0.1, v.y - v.x);
-	base *= lerp(0.72, 1.15, v.z) * lerp(0.5, 1.0, joint);
-	h = (joint - 1.0) * 0.02 + (1.0 - v.x) * 0.01;
-	rough = 0.92;
-}
-else if (c == 3)
-{
-	float bv = uv.y / 0.2;
-	float b = floor(bv);
-	float fv = frac(bv);
-	float seam = smoothstep(0.0, 0.07, min(fv, 1.0 - fv));
-	float grain = B.N2(float2(uv.x * 1.5 + b * 13.1, fv * 8.0 + b));
-	float butt = smoothstep(0.0, 0.01, abs(frac(uv.x / 2.4 + B.H2(float2(b, 9.0))) - 0.5) - 0.495) ;
-	base *= lerp(0.8, 1.12, B.H2(float2(b, 1.7))) * lerp(0.88, 1.06, grain) * lerp(0.55, 1.0, seam);
-	h = (seam - 1.0) * 0.006;
-	rough = 0.8;
-}
-else if (c == 4)
-{
-	float grain = B.N2(float2(uv.x * 2.0, uv.y * 30.0)) * 0.6 + B.N2(float2(uv.x * 0.7, uv.y * 80.0)) * 0.4;
-	base *= lerp(0.82, 1.12, grain);
-	h = (grain - 0.5) * 0.002;
-	rough = 0.75;
-}
-else if (c == 5)
-{
-	float strands = B.N2(float2(uv.x * 60.0, uv.y * 2.0));
-	float course = frac(uv.y / 0.35);
-	base *= lerp(0.72, 1.1, strands) * lerp(0.8, 1.0, smoothstep(0.0, 0.3, course)) * lerp(0.9, 1.05, B.Fbm(uv * 0.8));
-	h = (strands - 0.5) * 0.01 + course * 0.02;
-	rough = 0.96;
-}
-else if (c == 6)
-{
-	float rows = uv.y / 0.3;
-	float row = floor(rows);
-	float fr = frac(rows);
-	float shift = frac(row * 0.5) * 0.22;
-	float a = (uv.x + shift) / 0.22;
-	float barrel = sin(frac(a) * 3.14159);
-	base *= lerp(0.68, 1.08, barrel) * lerp(0.72, 1.0, smoothstep(0.0, 0.25, fr)) * lerp(0.86, 1.1, B.H2(float2(floor(a), row)));
-	h = barrel * 0.025 + fr * 0.015;
-	rough = 0.7;
-}
-else if (c == 7)
-{
-	float rows = uv.y / 0.22;
-	float row = floor(rows);
-	float fr = frac(rows);
-	float sx = (uv.x + B.H2(float2(row, 5.3)) * 0.2) / 0.18;
-	float gap = smoothstep(0.0, 0.08, min(frac(sx), 1.0 - frac(sx)));
-	base *= lerp(0.76, 1.12, B.H2(float2(floor(sx), row))) * lerp(0.68, 1.0, gap) * lerp(0.8, 1.0, smoothstep(0.0, 0.2, fr));
-	h = fr * 0.012 + (gap - 1.0) * 0.005;
-	rough = 0.75;
+	float2 wide = paving ? W2.xy * 64.0 : uv;
+	base *= lerp(0.88, 1.08, paving ? tex.a * 0.5 + 0.25 : B.Fbm(wide * 0.45 + R * 31.0));
+	if (!paving && c <= 3)
+	{
+		base *= lerp(1.0, lerp(0.72, 1.0, saturate(uv.y / 0.7 + B.N2(uv * float2(2.0, 0.5)) * 0.5)), vert);
+		float streak = B.N2(float2(uv.x * 5.0 + R * 17.0, uv.y * 0.35));
+		base *= lerp(1.0, 0.88, smoothstep(0.6, 0.95, streak) * vert);
+	}
+	// The relief, from the way U and V run over the face (no tangents needed).
+	float3 r1 = cross(dpdy, n);
+	float3 r2 = cross(n, dpdx);
+	float det = dot(dpdx, r1);
+	float3 tU = sign(det) * (gx.x * r1 + gy.x * r2);
+	float3 tV = sign(det) * (gx.y * r1 + gy.y * r2);
+	float lU = dot(tU, tU), lV = dot(tV, tV);
+	if (lU > 1e-20 && lV > 1e-20)
+	{
+		float nz = sqrt(saturate(1.0 - dot(bump, bump)));
+		Normal = normalize(tU * rsqrt(lU) * bump.x + tV * rsqrt(lV) * bump.y + n * max(nz, 0.15));
+	}
+	// Frost and snow on what faces up, in the cold: in the hollows first.
+	float up = saturate(n.z * 2.0 - 0.6);
+	base = lerp(base, float3(0.74, 0.77, 0.82), saturate(saturate(Frost) * up * (1.25 - 0.5 * tex.a)) * 0.9);
 }
 else if (c == 8)
 {
@@ -3719,44 +4081,8 @@ else if (c == 11)
 	base *= 0.3;
 	rough = 1.0;
 }
-else if (c == 12)
-{
-	float3 v = B.Vor(W.xy * 4.0 / 0.19);
-	float stone = smoothstep(0.0, 0.3, v.y - v.x);
-	base *= lerp(0.68, 1.15, v.z) * lerp(0.35, 1.0, stone);
-	h = stone * 0.02;
-	rough = 0.85;
-}
-else if (c == 13)
-{
-	float m = B.Fbm(W.xy * 4.0 * 1.6);
-	float grit = B.N2(W.xy * 4.0 * 14.0);
-	float ruts = B.N2(W.xy * 4.0 * float2(0.3, 3.0));
-	base *= lerp(0.6, 1.25, m) * lerp(0.85, 1.08, ruts) * lerp(0.85, 1.1, grit);
-	h = (m - 0.5) * 0.012;
-	rough = 0.95;
-}
-else if (c == 15)
-{
-	float m = B.Fbm(uv * 6.0);
-	base *= lerp(0.72, 1.2, m);
-	h = (m - 0.5) * 0.02;
-	rough = 0.95;
-}
-// Frost and snow on what faces up, in the cold.
-float up = saturate(n.z * 2.0 - 0.6);
-base = lerp(base, float3(0.74, 0.77, 0.82), saturate(Frost) * up * 0.85);
-// Each building a little different.
-base *= lerp(0.94, 1.06, frac(R * 3.71));
-// The relief, as a bent normal (heights in metres, positions in cm).
-float hc = h * 100.0 * fine;
-float3 dpdx = ddx(WP);
-float3 dpdy = ddy(WP);
-float3 r1 = cross(dpdy, n);
-float3 r2 = cross(n, dpdx);
-float det = dot(dpdx, r1);
-float3 g = sign(det) * (ddx(hc) * r1 + ddy(hc) * r2);
-Normal = normalize(abs(det) * n - g);
+// Each building a little different (not the streets: their squares would show).
+base *= paving ? 1.0 : lerp(0.94, 1.06, frac(R * 3.71));
 Roughness = rough;
 Metallic = metal;
 Emissive = emis;
@@ -3764,8 +4090,41 @@ return base;
 )");
 }
 
+/** TA_OW_Buildings and TA_OW_Buildings_N: the surface textures (OceanBuildingTextures.cpp), a slice for each surface. */
+UTexture2DArray* BuildSurfaceTextures(bool bNormals)
+{
+	using namespace OceanBuildings::SurfaceTextures;
+	static TArray<FColor> All[2];
+	if (All[0].Num() == 0)
+	{
+		const double T0 = FPlatformTime::Seconds();
+		for (int32 s = 0; s < NumSlices; ++s)
+		{
+			TArray<FColor> Colour, Relief;
+			Bake(s, Colour, Relief);
+			All[0].Append(Colour);
+			All[1].Append(Relief);
+		}
+		UE_LOG(LogOceanWorldBuild, Display, TEXT("Painted %d building surfaces in %.1f s"), int32(NumSlices), FPlatformTime::Seconds() - T0);
+	}
+	UTexture2DArray* Tex = CreateOrLoad<UTexture2DArray>(FString(TextureDir) / (bNormals ? NormalName() : ColourName()));
+	Tex->PreEditChange(nullptr);
+	Tex->Source.Init(Size, Size, NumSlices, 1, TSF_BGRA8, reinterpret_cast<const uint8*>(All[bNormals ? 1 : 0].GetData()));
+	Tex->SRGB = false;
+	Tex->CompressionSettings = bNormals ? TC_Normalmap : TC_BC7;
+	Tex->LODGroup = bNormals ? TEXTUREGROUP_WorldNormalMap : TEXTUREGROUP_World;
+	Tex->MipGenSettings = TMGS_FromTextureGroup;
+	Tex->AddressX = TA_Wrap;
+	Tex->AddressY = TA_Wrap;
+	Tex->PostEditChange();
+	SaveAsset(Tex);
+	return Tex;
+}
+
 UMaterial* BuildBuildingMaterial()
 {
+	UTexture2DArray* Surfaces = BuildSurfaceTextures(false);
+	UTexture2DArray* Reliefs = BuildSurfaceTextures(true);
 	UMaterial* M = BeginMaterial(OceanBuildings::MaterialName());
 	FGraph G(M);
 	auto* VC = G.Add<UMaterialExpressionVertexColor>();
@@ -3777,6 +4136,9 @@ UMaterial* BuildBuildingMaterial()
 		{ TEXT("N"), G.Add<UMaterialExpressionVertexNormalWS>(), 0 },
 		{ TEXT("WP"), G.WorldPos(WPT_CameraRelative), 0 },
 		{ TEXT("W"), G.FracWorld(400.0), 0 },
+		{ TEXT("W2"), G.FracWorld(6400.0), 0 },
+		{ TEXT("Tex"), G.TexObject(Surfaces), 0 },
+		{ TEXT("TexN"), G.TexObject(Reliefs), 0 },
 		{ TEXT("R"), G.Add<UMaterialExpressionPerInstanceRandom>(), 0 },
 		{ TEXT("T"), G.Add<UMaterialExpressionTime>(), 0 },
 		{ TEXT("Night"), G.Scalar(TEXT("Night"), 0.f), 0 },
@@ -4660,6 +5022,24 @@ float3 cg = ddx(folds) * r1 + ddy(folds) * r2 + wool * (ddx(hang) * r1 + ddy(han
 Normal = normalize(abs(det) * n - g * Strength + sign(det) * cloth * cg);
 Roughness = saturate(Mask.r);
 Metallic = Mask.g > 0.5 ? 1.0 : 0.0;
+// Wet (UPirateWetComponent). The sea soaks him up to where it reached: seven bands up his body, 28 cm each by the height
+// on him as he was made (WetLow, WetHigh.xyz). The rain (how much has soaked in: WetHigh.w) wets first what faces the
+// sky and the top of him, the hat and the shoulders, then the rest, in blotches.
+float wb = clamp(P.z / 28.0 - 0.5, 0.0, 5.999);
+float wf = frac(wb);
+int wi = (int)floor(wb);
+float bands[7] = { WetLow.x, WetLow.y, WetLow.z, WetLow.w, WetHigh.x, WetHigh.y, WetHigh.z };
+float dip = lerp(bands[wi], bands[wi + 1], wf);
+float expo = saturate(0.6 * saturate(VN.z * 0.5 + 0.5) + 0.5 * saturate((P.z - 40.0) / 140.0) - 0.05);
+float rainWet = saturate((WetHigh.w + (Detail.Noise(P * 0.09) - 0.5) * 0.3 - (1.0 - expo) * 0.85) * 3.0);
+float wet = saturate(max(dip, rainWet));
+// Cloth darkens most (water fills the gaps between its threads) and turns a little glossy; leather darkens and shines;
+// skin and hair shine; metal only gets glossier.
+float porous = c == 2 ? 1.0 : c == 3 ? 0.9 : c == 5 ? 1.0 : c == 7 ? 0.6 : c == 9 ? 0.8 : c == 4 ? 0.55 : c == 6 ? 0.7 : c == 10 ? 0.5 : skinlike ? 0.12 : 0.0;
+float gloss = Metallic > 0.5 ? 0.12 : c == 4 ? 0.22 : skinlike ? 0.3 : c == 6 ? 0.3 : 0.42;
+col *= lerp(1.0, 0.42, wet * porous);
+col = lerp(col, col * col / max(dot(col, float3(0.3333, 0.3333, 0.3333)), 1e-4), 0.25 * wet * porous); // (richer colours)
+Roughness = lerp(Roughness, min(Roughness, gloss), wet);
 return col * (1.0 - 0.6 * cloth * saturate((folds + wool * hang) * 1.5));
 )"), CMOT_Float3, {
 		{ TEXT("BC"), BC, 0 },
@@ -4685,6 +5065,9 @@ return col * (1.0 - 0.6 * cloth * saturate((folds + wool * hang) * 1.5));
 		{ TEXT("Data3"), Data(TEXT("CreaseArmPhase"), 12), RGBA },
 		{ TEXT("Data4"), Data(TEXT("CreaseLegPhase"), 16), RGBA },
 		{ TEXT("Data5"), Data(TEXT("CreaseTrunkPhase"), 20), RGBA },
+		// (UPirateWetComponent: custom primitive data 28..35; dry without it.)
+		{ TEXT("WetLow"), Data(TEXT("WetLow"), 28), RGBA },
+		{ TEXT("WetHigh"), Data(TEXT("WetHigh"), 32), RGBA },
 	}, { { TEXT("Roughness"), CMOT_Float1 }, { TEXT("Metallic"), CMOT_Float1 }, { TEXT("Normal"), CMOT_Float3 } });
 	G.Data()->BaseColor.Connect(0, C);
 	G.Data()->Roughness.Connect(1, C);
@@ -4752,17 +5135,27 @@ return s * side * w * 0.9 + Sway * t * t * (tight ? 0.06 : 1.0);
 		V->DefaultValue = Default;
 		return V;
 	};
+	// Wet (UPirateWetComponent, custom primitive data 32..35): the face's band of the sea's soaking, and the rain.
+	auto* Wet = G.Add<UMaterialExpressionVectorParameter>(-1700);
+	Wet->ParameterName = TEXT("WetHigh");
+	Wet->DefaultValue = FLinearColor(0.f, 0.f, 0.f, 0.f);
+	Wet->bUseCustomPrimitiveData = true;
+	Wet->PrimitiveDataIndex = 32;
 	UMaterialExpressionCustom* Colour = G.Custom(TEXT("Hair colour"), TEXT(R"(
 float seed = H.x;
 float t = saturate(H.y);
 float3 brown = float3(0.052, 0.030, 0.019) * Tint.rgb * (0.35 + 1.6 * frac(seed * 7.31));
 float3 grey = float3(0.40, 0.375, 0.34) * (0.5 + 0.7 * frac(seed * 13.7));
-return (frac(seed * 3.17 + 0.41) < Extra.r ? grey : brown) * (0.25 + 0.75 * saturate(t / 0.4) + 0.5 * t * t);
+// Wet hair clumps darker and glossier.
+float wet = saturate(max(W.w * 1.3 - 0.15, lerp(W.y, W.z, 0.2)));
+Gloss = lerp(Rough, 0.27, wet);
+return (frac(seed * 3.17 + 0.41) < Extra.r ? grey : brown) * (0.25 + 0.75 * saturate(t / 0.4) + 0.5 * t * t) * (1.0 - 0.5 * wet);
 )"), CMOT_Float3, { { TEXT("H"), Interp, 0 }, { TEXT("Tint"), LookData(TEXT("LookHair"), FLinearColor(1.f, 1.f, 1.f, 1.f)), 5 },
-		{ TEXT("Extra"), LookData(TEXT("LookExtra"), FLinearColor(0.14f, 0.f, 0.f, 0.f)), 5 } });
+		{ TEXT("Extra"), LookData(TEXT("LookExtra"), FLinearColor(0.14f, 0.f, 0.f, 0.f)), 5 },
+		{ TEXT("W"), Wet, 5 }, { TEXT("Rough"), G.Scalar(TEXT("Roughness"), 0.42f), 0 } }, { { TEXT("Gloss"), CMOT_Float1 } });
 	G.Data()->BaseColor.Connect(0, Colour);
 	G.Data()->Normal.Connect(0, Along);
-	G.Data()->Roughness.Connect(0, G.Scalar(TEXT("Roughness"), 0.42f));
+	G.Data()->Roughness.Connect(1, Colour);
 	G.Data()->Specular.Connect(0, G.Scalar(TEXT("Specular"), 0.4f));
 	G.Data()->Metallic.Connect(0, G.Scalar(TEXT("Scatter"), 0.2f));      // what hair shading calls this input
 	G.Data()->ClearCoat.Connect(0, G.Scalar(TEXT("Backlit"), 0.5f));     // and this one
@@ -5189,6 +5582,312 @@ bool ImportBlenderPirate()
 	UE_LOG(LogOceanWorldBuild, Display, TEXT("Blender pirate imported in %.1fs: %s, %d LODs, cloth %s"), FPlatformTime::Seconds() - T0, BlenderPiratePackage,
 		SKM->GetLODNum(), bCloth ? TEXT("yes") : TEXT("no"));
 	return bSaved && bCloth;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Rain under the clouds, the rain shafts, the sand grains and wet clothes (-RainWet)
+// ---------------------------------------------------------------------------------------------------------
+
+namespace
+{
+/**
+ * Rain shafts: grey curtains of rain hanging under the raining clouds far off (UOceanWeather::CreateShaftMesh: a grid of
+ * quads round the camera, all four corners of each at its cell's foot). Each stands in its own cell of the world, nudged
+ * and sized by a random amount of its own, opens out sideways to face the camera, leans with the wind, and shows as much
+ * rain as falls there (FOceanRainField's sums, the same the drops and the clouds use). Where none falls it folds to a
+ * point. Close by it fades out: there the drops round the camera and the haze are the rain.
+ */
+UMaterial* BuildRainShaftMaterial(UTexture2D* Cover, UVolumeTexture* Noise)
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_RainShafts"));
+	M->BlendMode = BLEND_Translucent;
+	M->SetShadingModel(MSM_Unlit);
+	M->TwoSided = true;
+	M->bApplyCloudFogging = true; // (a cloud in front of it hides it)
+	FGraph G(M);
+	auto* UV0 = G.Add<UMaterialExpressionTextureCoordinate>();
+	// (how thick, the share of its bottom that dries up before it lands, the grid's spacing and half its reach, cm)
+	UMaterialExpression* Look = G.Vector(TEXT("ShaftLook"), FLinearColor(0.3f, 0.f, 150000.f, 2700000.f));
+	// (how far it leans per cm up, its width and height, cm)
+	UMaterialExpression* Slant = G.Vector(TEXT("ShaftSlant"), FLinearColor(0.f, 0.f, 290000.f, 190000.f));
+	UMaterialExpressionCustom* Place = G.Custom(TEXT("Shafts facing the camera"), FString(TEXT(R"(
+Shaft = float4(0.0, 0.0, 0.0, 0.0);
+// The foot of this quad's shaft, from the camera (the mesh raises the top two corners, for its bounds), and in the world.
+float3 foot = Rel - float3(0.0, 0.0, LP.z);
+float2 footW = Abs.xy;
+// Its cell of the world, and a nudge, a width and a height of its own.
+float2 cellId = round(footW / Look.z);
+float h1 = frac(sin(dot(cellId, float2(12.9898, 78.233))) * 43758.5453);
+float h2 = frac(sin(dot(cellId, float2(39.3467, 11.135))) * 24634.6345);
+float2 nudge = (float2(h1, h2) - 0.5) * 0.7 * Look.z;
+foot.xy += nudge;
+float2 rkm = (footW + nudge) * 0.00001;
+)")) + FOceanRainField::HLSL() + TEXT(R"(
+// Close by, the drops round the camera and the haze are the rain; far off is the edge of the grid.
+float d = length(foot.xy);
+float show = rain * smoothstep(80000.0, 200000.0, d) * (1.0 - smoothstep(Look.w * 0.75, Look.w * 0.95, d));
+if (show < 0.01)
+{
+	return foot - Rel; // (folded to a point: nothing drawn)
+}
+float3 side = float3(-foot.y, foot.x, 0.0) / max(length(foot.xy), 1.0);
+float width = Slant.z * (0.8 + 0.4 * h1);
+float top = Slant.w * (0.85 + 0.3 * h2);
+float3 pos = foot + side * (UV.x - 0.5) * width + float3(Slant.xy, 1.0) * (UV.y * top);
+Shaft = float4(show, h1, h2, 0.0);
+return pos - Rel;
+)"), CMOT_Float3, {
+		{ TEXT("UV"), UV0 },
+		{ TEXT("LP"), G.Add<UMaterialExpressionLocalPosition>() },
+		{ TEXT("Rel"), G.WorldPos(WPT_CameraRelativeNoOffsets) },
+		{ TEXT("Abs"), G.WorldPos(WPT_ExcludeAllShaderOffsets) },
+		{ TEXT("Look"), Look, 5 },
+		{ TEXT("Slant"), Slant, 5 },
+		{ TEXT("CoverTex"), G.TexObject(Cover) },
+		{ TEXT("NoiseTex"), G.TexObject(Noise) },
+		{ TEXT("Offset"), G.Vector(TEXT("CloudOffset"), FLinearColor(0.f, 0.f, 0.f, 0.f)) },
+		{ TEXT("Offset2"), G.Vector(TEXT("CloudOffset2"), FLinearColor(37.f, 11.f, 0.f, 0.f)) },
+		{ TEXT("Cell"), G.Vector(TEXT("RainCell"), FLinearColor(1.f, 0.f, float(FOceanRainField::BendAltKm), 1.f)), 5 },
+	}, { { TEXT("Shaft"), CMOT_Float4 } });
+	auto* Interp = G.Add<UMaterialExpressionVertexInterpolator>(-300);
+	Interp->Input.Connect(1, Place);
+	UMaterialExpressionCustom* Shade = G.Custom(TEXT("Curtain of rain"), TEXT(R"(
+float x = UV.x - 0.5;
+float f = UV.y;
+// A broad curtain, soft at its sides (neighbours overlap into one veil); down to the ground (over a desert drying up
+// before it lands), fading into the cloud at the top.
+float across = smoothstep(0.5, 0.2, abs(x));
+float body = (Look.y > 0.01 ? smoothstep(Look.y, Look.y + 0.25, f) : 1.0) * (1.0 - smoothstep(0.62, 1.0, f));
+// Fine streaks of heavier and lighter rain sliding down it, and broader swathes drifting across.
+float n = 0.0;
+for (int o = 0; o < 2; ++o)
+{
+	float2 sp = o == 0 ? float2(x * 70.0 + D.y * 57.0, f * 1.6 + frac(T * 0.0007) * 1000.0) : float2(x * 9.0 + D.z * 31.0, f * 0.8 + frac(T * 0.0002) * 1000.0);
+	float2 i0 = floor(sp);
+	float2 fr = frac(sp);
+	fr = fr * fr * (3.0 - 2.0 * fr);
+	float n00 = frac(sin(dot(i0, float2(127.1, 311.7))) * 43758.5453);
+	float n10 = frac(sin(dot(i0 + float2(1.0, 0.0), float2(127.1, 311.7))) * 43758.5453);
+	float n01 = frac(sin(dot(i0 + float2(0.0, 1.0), float2(127.1, 311.7))) * 43758.5453);
+	float n11 = frac(sin(dot(i0 + float2(1.0, 1.0), float2(127.1, 311.7))) * 43758.5453);
+	n += lerp(lerp(n00, n10, fr.x), lerp(n01, n11, fr.x), fr.y) * (o == 0 ? 0.6 : 0.4);
+}
+Opacity = saturate(D.x * across * body * (0.15 + 0.85 * n * n * 1.6) * Look.x);
+// Grey-blue, as bright on screen whatever the eye has got used to (UOceanWeather dims it at night).
+return Light.rgb / max(Exposure, 1e-6);
+)"), CMOT_Float3, {
+		{ TEXT("UV"), UV0 },
+		{ TEXT("D"), Interp },
+		{ TEXT("T"), G.Add<UMaterialExpressionTime>() },
+		{ TEXT("Look"), Look, 5 },
+		{ TEXT("Light"), G.Vector(TEXT("ShaftLight"), FLinearColor(0.2f, 0.22f, 0.25f, 0.f)) },
+		{ TEXT("Exposure"), G.Add<UMaterialExpressionEyeAdaptation>() },
+	}, { { TEXT("Opacity"), CMOT_Float1 } });
+	G.Data()->WorldPositionOffset.Connect(0, Place);
+	G.Data()->EmissiveColor.Connect(0, Shade);
+	G.Data()->Opacity.Connect(1, Shade);
+	FinishMaterial(M, false);
+	return M;
+}
+
+/**
+ * Sand grains kicked up by the player's feet (UOceanSandKickComponent). One mesh section is one kick: a few hundred grains,
+ * each a quad squashed to a point, with random numbers of its own in UV1 and in where it sits. Every grain is worked out
+ * on its own from the kick's age: thrown out of the footprint, falling under gravity, bouncing once off the ground (a
+ * plane through the footprint), skidding to a stop, resting a moment and settling back into the sand. The kick's
+ * parameters (on the section's own instance) are where it was (cm from the component, and when), which way and how hard
+ * (cm/s, and the share of its grains thrown), the ground's normal (and how widely they scatter), and the look (grain size
+ * cm, share of clumps, how wet the sand is, the time now).
+ */
+UMaterial* BuildSandGrainMaterial()
+{
+	UMaterial* M = BeginMaterial(TEXT("M_OW_SandGrains"));
+	M->TwoSided = true;
+	M->bTangentSpaceNormal = false;
+	// Translucent (fully opaque in look), lit like a surface, and kept out of the anti-aliasing's history: the grains move
+	// by their material alone, so they have no motion vectors, and as opaque dots the temporal anti-aliasing smeared
+	// these tiny fast things away.
+	M->BlendMode = BLEND_Translucent;
+	M->TranslucencyLightingMode = TLM_SurfacePerPixelLighting;
+	M->bEnableResponsiveAA = true;
+	FGraph G(M);
+	auto* UV0 = G.Add<UMaterialExpressionTextureCoordinate>();
+	auto* UV1 = G.Add<UMaterialExpressionTextureCoordinate>();
+	UV1->CoordinateIndex = 1;
+	UMaterialExpression* Look = G.Vector(TEXT("KickLook"), FLinearColor(0.35f, 0.08f, 0.f, 0.f));
+	UMaterialExpressionCustom* Fly = G.Custom(TEXT("Grains thrown, falling, bouncing, settling"), TEXT(R"(
+Grain = float2(0.0, 0.0);
+// The grain's own random numbers (UV1, and where it sits in the mesh).
+float r0 = R.x;
+float r1 = frac(R.x * 7.31 + R.y * 3.17);
+float r2 = frac(LP.x * 0.0173 + R.y * 5.71 + 0.3);
+float r3 = frac(LP.y * 0.0219 + R.x * 2.93 + 0.7);
+float r4 = frac(LP.z * 0.0311 + R.y * 9.13 + 0.1);
+float r5 = frac(r1 * 13.7 + r2 * 3.3);
+// Seconds since it left the ground (they don't all go at once).
+float t = Look.w - Kick.w - r0 * 0.05;
+bool on = R.y < KickV.w && t > 0.0 && t < 6.0;
+float3 n = normalize(KickN.xyz + float3(0.0, 0.0, 1e-4));
+float3 ta = normalize(cross(n, abs(n.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0)));
+float3 tb = cross(n, ta);
+float size = Look.x * (0.6 + 0.8 * r3) * (r5 < Look.y ? 2.6 : 1.0);
+// Out of the footprint: the kick's way, each grain slower or faster and scattered round it, and up off the ground.
+float speed = length(KickV.xyz);
+float ang = r1 * 6.2831853;
+float3 scatter = (ta * cos(ang) + tb * sin(ang)) * KickN.w * (0.3 + 0.7 * r2) + n * (0.35 + 0.65 * r4);
+float3 v0 = KickV.xyz * (0.35 + 0.75 * r2) + scatter * max(speed, 120.0) * 0.55;
+v0 += n * max(0.0, 60.0 - dot(v0, n));
+float3 p0 = Kick.xyz + ta * (r3 - 0.5) * 9.0 + tb * (r4 - 0.5) * 9.0 + n * 0.6;
+float3 g = float3(0.0, 0.0, -980.0);
+// Down onto the ground, a plane through the footprint (from 0.6 cm above it).
+float gn = min(dot(g, n), -1.0);
+float vn = dot(v0, n);
+float t1 = (-vn - sqrt(max(vn * vn - 1.2 * gn, 0.0))) / gn;
+float3 pos;
+float sink = 0.0;
+if (t < t1)
+{
+	pos = p0 + v0 * t + 0.5 * g * t * t;
+}
+else
+{
+	float3 p1 = p0 + v0 * t1 + 0.5 * g * t1 * t1;
+	float3 v1 = v0 + g * t1;
+	float v1n = dot(v1, n);
+	// One bounce: the sand soaks up most of it (wet sand all of it) and drags at it.
+	float e = (0.15 + 0.25 * r5) * (1.0 - Look.z);
+	float3 v2 = -n * v1n * e + (v1 - n * v1n) * (0.35 + 0.25 * r0) * (1.0 - 0.6 * Look.z);
+	float t2 = -2.0 * dot(v2, n) / gn;
+	float tc = t - t1;
+	if (tc < t2)
+	{
+		pos = p1 + v2 * tc + 0.5 * g * tc * tc;
+	}
+	else
+	{
+		float3 p2 = p1 + v2 * t2 + 0.5 * g * t2 * t2;
+		p2 -= n * dot(p2 - Kick.xyz, n); // (on the ground)
+		// It skids to a stop, rests a moment and settles into the sand.
+		float3 v3 = v2 + g * t2;
+		float3 vt = (v3 - n * dot(v3, n)) * 0.4;
+		float sp = length(vt);
+		float ts = sp / 700.0;
+		float u = min(tc - t2, ts);
+		pos = p2 + (sp > 0.001 ? vt / sp : float3(0.0, 0.0, 0.0)) * (sp * u - 350.0 * u * u);
+		sink = saturate((tc - t2 - ts - 0.3 - 0.9 * r1) / 0.5);
+		pos -= n * sink * size * 2.5;
+	}
+}
+on = on && sink < 0.999;
+// A little tumbling bit, never smaller than about a pixel, turned to the camera.
+float3 rel = Rel + (pos - LP);
+float dist = max(length(rel), 1.0);
+float3 view = rel / dist;
+float3 right = normalize(cross(view, float3(0.0, 0.0, 1.0)) + float3(1e-4, 0.0, 0.0));
+float3 up = cross(right, view);
+float px = dist / max(ResolvedView.ViewToClip[0][0] * ResolvedView.ViewSizeAndInvSize.x * 0.5, 1.0);
+float s = max(size, px * 1.6);
+float2 c = UV - 0.5;
+float3 world = pos + (right * c.x * (1.0 + 0.5 * r2) + up * c.y * (1.0 + 0.5 * r4)) * s;
+Grain = float2(r5, on ? 1.0 : 0.0);
+return (on ? world : pos) - LP;
+)"), CMOT_Float3, {
+		{ TEXT("UV"), UV0 },
+		{ TEXT("R"), UV1 },
+		{ TEXT("LP"), G.Add<UMaterialExpressionLocalPosition>() },
+		{ TEXT("Rel"), G.WorldPos(WPT_CameraRelativeNoOffsets) },
+		{ TEXT("Kick"), G.Vector(TEXT("KickPos"), FLinearColor(0.f, 0.f, 0.f, -100.f)), 5 },
+		{ TEXT("KickV"), G.Vector(TEXT("KickVel"), FLinearColor(0.f, 0.f, 0.f, 0.f)), 5 },
+		{ TEXT("KickN"), G.Vector(TEXT("KickNormal"), FLinearColor(0.f, 0.f, 1.f, 0.5f)), 5 },
+		{ TEXT("Look"), Look, 5 },
+	}, { { TEXT("Grain"), CMOT_Float2 } });
+	auto* Interp = G.Add<UMaterialExpressionVertexInterpolator>(-300);
+	Interp->Input.Connect(1, Fly);
+	UMaterialExpressionCustom* Colour = G.Custom(TEXT("Grain colour"), TEXT(R"(
+float v = Gr.x;
+// (Brighter than the sand's own colour: lit as a translucent surface, a grain gets less of the sky's light than the ground does.)
+float3 col = min(Sand.rgb * 1.55 * (0.7 + 0.6 * frac(v * 7.7)), 0.95);
+// Dark specks of mineral, white bits of shell.
+col = v < 0.07 ? col * 0.3 : (v > 0.95 ? float3(0.85, 0.83, 0.76) : col);
+col *= 1.0 - 0.45 * Look.z; // (wet sand is darker)
+// Lit like the sand it came from: facing up, and a little towards the eye.
+Nrm = normalize(Cam * 0.6 + float3(0.0, 0.0, 0.8));
+return col;
+)"), CMOT_Float3, {
+		{ TEXT("Gr"), Interp },
+		{ TEXT("Sand"), G.Vector(TEXT("SandColor"), FLinearColor(0.62f, 0.48f, 0.3f, 0.f)) },
+		{ TEXT("Look"), Look, 5 },
+		{ TEXT("Cam"), G.Add<UMaterialExpressionCameraVectorWS>() },
+	}, { { TEXT("Nrm"), CMOT_Float3 } });
+	G.Data()->WorldPositionOffset.Connect(0, Fly);
+	G.Data()->BaseColor.Connect(0, Colour);
+	G.Data()->Normal.Connect(1, Colour);
+	G.Data()->Roughness.Connect(0, G.Scalar(TEXT("Roughness"), 0.85f));
+	G.Data()->Opacity.Connect(0, G.Scalar(TEXT("Opacity"), 1.f));
+	FinishMaterial(M, false);
+	return M;
+}
+} // namespace
+
+bool BuildRainAndWet()
+{
+	// Not the weather collection, the ground or the sea (nothing here changes what they read): the clouds, the drops, the
+	// rain shafts, the sand grains and the pirate's materials, built over the ones there are.
+	UTexture2D* Cover = LoadAsset<UTexture2D>(*(FString(TextureDir) / TEXT("T_OW_CloudCover.T_OW_CloudCover")));
+	UVolumeTexture* Noise = LoadAsset<UVolumeTexture>(*(FString(TextureDir) / TEXT("VT_OW_CloudNoise.VT_OW_CloudNoise")));
+	GWeather = LoadAsset<UMaterialParameterCollection>(*(FString(MaterialDir) / TEXT("MPC_OW_Weather.MPC_OW_Weather")));
+	if (!Cover || !Noise || !GWeather)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Rain build: the cloud maps or the weather collection are missing (run -Build once first)"));
+		return false;
+	}
+	TArray<UMaterial*> Built;
+	Built.Add(BuildCloudMaterial(Cover, Noise));
+	Built.Add(BuildPrecipMaterial());
+	Built.Add(BuildRainShaftMaterial(Cover, Noise));
+	Built.Add(BuildSandGrainMaterial());
+	// The pirate's (wet clothes), with the textures the import left.
+	auto PirateTex = [](const TCHAR* Name) { return LoadAsset<UTexture2D>(*FString::Printf(TEXT("%s/%s.%s"), BlenderPirateTextures, Name, Name)); };
+	UTexture2D* BaseColor = PirateTex(TEXT("T_OW_Pirate_Body_BaseColor"));
+	UTexture2D* NormalMap = PirateTex(TEXT("T_OW_Pirate_Body_Normal"));
+	UTexture2D* Mask = PirateTex(TEXT("T_OW_Pirate_Body_Mask"));
+	bool bOk = true;
+	if (BaseColor && NormalMap && Mask)
+	{
+		UMaterial* Body = BuildBlenderPirateMaterial(BaseColor, NormalMap, Mask);
+		Built.Add(Body);
+		Built.Add(BuildPirateBeardMaterial());
+		// (The coat's instance keeps its textures; saved again against its rebuilt parent.)
+		if (UMaterialInstanceConstant* Coat = LoadAsset<UMaterialInstanceConstant>(*(FString(MaterialDir) / TEXT("MI_OW_PirateCoat.MI_OW_PirateCoat"))))
+		{
+			Coat->PreEditChange(nullptr);
+			Coat->SetParentEditorOnly(Body);
+			Coat->PostEditChange();
+			SaveAsset(Coat);
+		}
+	}
+	else
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Rain build: the pirate's textures are missing (run -PirateBlender); his clothes won't get wet"));
+		bOk = false;
+	}
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	for (UMaterial* Mat : Built)
+	{
+		if (const FMaterialResource* Res = Mat ? Mat->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr)
+		{
+			for (const FString& Err : Res->GetCompileErrors())
+			{
+				UE_LOG(LogOceanWorldBuild, Error, TEXT("%s: %s"), *Mat->GetName(), *Err);
+				bOk = false;
+			}
+		}
+	}
+	UE_LOG(LogOceanWorldBuild, Display, TEXT("Rain and wet build: %d materials, %s"), Built.Num(), bOk ? TEXT("OK") : TEXT("with errors"));
+	return bOk;
 }
 
 } // namespace OceanWorldAssets

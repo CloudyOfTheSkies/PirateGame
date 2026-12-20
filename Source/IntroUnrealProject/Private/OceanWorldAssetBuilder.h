@@ -49,6 +49,29 @@ namespace OceanWorldAssets
 	 */
 	bool BuildSettlements();
 
+	/**
+	 * Builds only the sea's assets over the existing ones: the weather collection (its wave, tide and sea floor values),
+	 * the foam texture T_OW_SeaFoam, the sea's materials M_OW_Water and M_OW_WaterUnderside, the moon's M_OW_Moon, and
+	 * the ground's material (wet sand below the tide line).
+	 */
+	bool BuildSea();
+
+	/** Builds only M_OW_River, the water of the rivers and lakes (ProcRiverWater.h). */
+	bool BuildRivers();
+
+	/**
+	 * Builds /Game/Levels/MainMenu, the level the game opens on: the sea, the sky and a ship under the title menu, with
+	 * the ocean world level's sea and sky materials (OceanMainMenuBuilder.cpp). Touches nothing else.
+	 */
+	bool BuildMainMenu();
+
+	/**
+	 * Rain only under the raining clouds, rain shafts, sand kicked up by the feet and wet clothes: the clouds' M_OW_Clouds,
+	 * the drops' M_OW_Precip, M_OW_RainShafts, M_OW_SandGrains, and the pirate's M_OW_PirateBlender (and its coat's
+	 * instance) and M_OW_PirateBeard, over the existing ones. It touches neither the weather collection nor the ground.
+	 */
+	bool BuildRainAndWet();
+
 	/** Removes the health, fall damage and sprint features (and their bars) from the third person character. */
 	bool RemoveHealthAndSprint();
 

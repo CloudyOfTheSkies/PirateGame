@@ -522,7 +522,8 @@ void BuildHouse(FKit& K, const FHouse& H)
 		for (int32 c = 0; c < 4; ++c)
 		{
 			const double Sx = (c & 1) ? 1.0 : -1.0, Sy = (c & 2) ? 1.0 : -1.0;
-			LogCorner(K, Sx * Hx, Sy * Hy, Sx, Sy, Top, Wood());
+			// (The ends stick out: the topmost stay under the slope of the eaves.)
+			LogCorner(K, Sx * Hx, Sy * Hy, Sx, Sy, Top - (H.Roof == 3 ? 0.0 : 20.0 * FMath::Tan(FMath::DegreesToRadians(H.Pitch))), Wood());
 		}
 	}
 	if (H.bQuoins)
@@ -970,6 +971,176 @@ FHouse MakeHouse(EKind Kind, EStyle Style, int32 V)
 		H.bBalcony = Style == EStyle::Colonial && V == 0;
 		H.bVeranda = Style == EStyle::Colonial && V == 1;
 		H.bQuoins = Style == EStyle::Colonial && V == 0;
+		if (V == 2)
+		{
+			// A well-off family's: a broad front of dressed stone (stucco in the warm lands, brick in the north), the door
+			// in the middle, corner stones, and a slate or tiled hipped roof.
+			H.D = 800;
+			H.W = 1120;
+			H.DoorY = 0.0;
+			H.Hearth = 1;
+			H.bQuoins = true;
+			H.bVeranda = false;
+			H.WinSpacing = 220.0;
+			H.WinH = 140.0;
+			switch (Style)
+			{
+			case EStyle::Colonial:
+				H.Look = 0;
+				H.Wall = Painted(EPaint::ColonialWall, false);
+				StyleRoof(H, Style, 2);
+				H.Roof = 2;
+				H.bBalcony = true;
+				H.bGrilles = true;
+				break;
+			case EStyle::Timber:
+				H.Look = 3;
+				H.Wall = Ashlar();
+				H.Chimney = Ashlar();
+				StyleRoof(H, Style, 2);
+				H.Roof = 2;
+				H.Pitch = 34.0;
+				break;
+			default:
+				H.Look = 3;
+				H.Wall = RedBrick();
+				H.Chimney = RedBrick();
+				H.Plinth = GreyAshlar();
+				StyleRoof(H, Style, 2);
+				H.Roof = 2;
+				H.Pitch = 42.0;
+				H.bShutters = false;
+				break;
+			}
+		}
+		break;
+	}
+	case EKind::Hovel:
+	{
+		// One low room for the poor: a door, a window or two, no chimney (the smoke finds its own way out of the thatch).
+		StyleWalls(H, Style, 0);
+		H.D = 500;
+		H.W = 660;
+		H.GroundH = 235;
+		H.WallT = 22.0;
+		H.DoorY = V == 0 ? -H.W * 0.18 : H.W * 0.18;
+		H.DoorW = 110.0;
+		H.DoorH = 200.0;
+		H.WinW = 60.0;
+		H.WinH = 70.0;
+		H.Sill = 100.0;
+		H.bBackWindows = false;
+		H.bShutters = false;
+		H.bGrilles = false;
+		H.bLantern = false;
+		H.Hearth = -1;
+		H.Furnish = EFurnish::Cottage;
+		H.Roof = 0;
+		H.Floor = Surf(112, 92, 66, ESurf::Dirt); // a beaten earth floor
+		H.Plinth = RubbleCol();
+		switch (Style)
+		{
+		case EStyle::Colonial:
+			if (V == 0)
+			{
+				// Boards under palm thatch.
+				H.Look = 2;
+				H.Wall = Tone(RawBoards(), 0.85f);
+				H.RoofTop = PalmThatch();
+				H.RoofUnder = ThatchUnder();
+				H.RoofEdge = Tone(PalmThatch(), 0.8f);
+				H.Pitch = 40.0;
+				H.Overhang = 60.0;
+				H.Verge = 30.0;
+				H.RoofT = 28.0;
+			}
+			else
+			{
+				// Adobe: mud walls under a low roof of old tiles.
+				H.Look = 0;
+				H.Wall = Surf(178, 138, 100, ESurf::Plaster);
+				H.WallT = 40.0;
+				StyleRoof(H, Style, 2);
+				H.Pitch = 18.0;
+			}
+			break;
+		case EStyle::Timber:
+			H.Look = V == 0 ? 0 : 2;
+			H.Wall = V == 0 ? Surf(190, 176, 150, ESurf::Plaster) : Tone(RawBoards(), 0.8f); // wattle and daub, or rough boards
+			StyleRoof(H, Style, 0);
+			H.RoofTop = Tone(ThatchCol(), 0.82f);
+			H.RoofEdge = Tone(ThatchCol(), 0.7f);
+			break;
+		default:
+			// Logs (or field stones) under turf.
+			H.Look = V == 0 ? 2 : 4;
+			H.Wall = V == 0 ? TarBoards() : RubbleCol();
+			H.WallIn = RawBoards();
+			StyleRoof(H, Style, 0);
+			break;
+		}
+		// Low, but not so low that its eaves hang over the door: 2.25 m clear under them.
+		H.Overhang = FMath::Min(H.Overhang, 32.0);
+		H.GroundH = 225.0 + H.Overhang * FMath::Tan(FMath::DegreesToRadians(H.Pitch));
+		break;
+	}
+	case EKind::Mansion:
+	{
+		// The rich's: two tall storeys, a front five or six windows wide, the door in the middle under a fanlight, corner
+		// stones and a hipped roof.
+		StyleWalls(H, Style, 0);
+		H.Storeys = 2;
+		H.D = 1100;
+		H.W = 1800;
+		H.GroundH = 360;
+		H.UpperH = 320;
+		H.DoorY = 0.0;
+		H.DoorW = 170.0;
+		H.DoorH = 270.0;
+		H.WinW = 100.0;
+		H.WinH = 170.0;
+		H.Sill = 85.0;
+		H.WinSpacing = 240.0;
+		H.Hearth = 0;
+		H.HearthX = -150.0;
+		H.Furnish = EFurnish::Parlour;
+		H.bQuoins = true;
+		H.Roof = 2;
+		H.Floor = Floorboards();
+		switch (Style)
+		{
+		case EStyle::Colonial:
+			H.Look = 0;
+			H.Wall = Whitewash();
+			StyleRoof(H, Style, 1);
+			H.Roof = 2;
+			H.bBalcony = true;
+			H.bVeranda = true;
+			H.bShutters = true;
+			H.bGrilles = true;
+			H.Floor = Surf(168, 104, 72, ESurf::Ashlar);
+			break;
+		case EStyle::Timber:
+			H.Look = 3;
+			H.Wall = Surf(196, 184, 160, ESurf::Ashlar); // pale dressed stone
+			H.Chimney = H.Wall;
+			H.Plinth = GreyAshlar();
+			StyleRoof(H, Style, 2);
+			H.Roof = 2;
+			H.Pitch = 32.0;
+			H.bShutters = false;
+			break;
+		default:
+			H.Look = 3;
+			H.Wall = RedBrick();
+			H.Chimney = RedBrick();
+			H.Plinth = GreyAshlar();
+			StyleRoof(H, Style, 2);
+			H.Roof = 2;
+			H.Pitch = 40.0;
+			H.bShutters = false;
+			break;
+		}
 		break;
 	}
 	case EKind::Townhouse:
@@ -1022,6 +1193,40 @@ FHouse MakeHouse(EKind Kind, EStyle Style, int32 V)
 				H.bOculus = true;
 			}
 			break;
+		}
+		if (V == 2)
+		{
+			// A merchant's: dressed stone (white stucco in the warm lands), corner stones, and the roof hidden behind a
+			// parapet (a stepped gable of grey stone in the north).
+			H.W = 760;
+			H.bQuoins = true;
+			H.bOculus = false;
+			H.WinH = 150.0;
+			switch (Style)
+			{
+			case EStyle::Colonial:
+				H.Look = 0;
+				H.Wall = Whitewash();
+				H.Roof = 3;
+				H.bBalcony = true;
+				break;
+			case EStyle::Timber:
+				H.Look = 3;
+				H.Wall = Surf(196, 184, 160, ESurf::Ashlar);
+				H.Chimney = H.Wall;
+				H.Roof = 3;
+				break;
+			default:
+				H.Look = 3;
+				H.Wall = GreyAshlar();
+				H.Chimney = GreyAshlar();
+				StyleRoof(H, Style, 2);
+				H.Roof = 1;
+				H.Pitch = 55.0;
+				H.bSteppedGable = true;
+				H.Verge = 10.0;
+				break;
+			}
 		}
 		break;
 	}
@@ -1509,7 +1714,7 @@ const TCHAR* KindName(EKind K)
 	static const TCHAR* Names[] = { TEXT("Cottage"), TEXT("House"), TEXT("Townhouse"), TEXT("Tavern"), TEXT("Chapel"), TEXT("Church"), TEXT("Warehouse"),
 		TEXT("Windmill"), TEXT("Barracks"), TEXT("FortWall"), TEXT("FortBastion"), TEXT("FortGate"), TEXT("FortStairs"), TEXT("Cannon"), TEXT("Flagpole"),
 		TEXT("Pier"), TEXT("PierHead"), TEXT("Quay"), TEXT("Stall"), TEXT("Well"), TEXT("LaneCobble"), TEXT("LaneDirt"), TEXT("Fence"), TEXT("Picket"),
-		TEXT("StoneWall"), TEXT("Barrels"), TEXT("Crates"), TEXT("Cart"), TEXT("Haystack"), TEXT("Steps"), TEXT("Plaza") };
+		TEXT("StoneWall"), TEXT("Barrels"), TEXT("Crates"), TEXT("Cart"), TEXT("Haystack"), TEXT("Steps"), TEXT("Plaza"), TEXT("Hovel"), TEXT("Mansion") };
 	static_assert(UE_ARRAY_COUNT(Names) == int32(EKind::Count), "a name for every kind");
 	return Names[int32(K)];
 }
@@ -1546,6 +1751,20 @@ void HouseInfo(const FHouse& H, FMeshDef& D)
 	}
 }
 
+/** Who lives in a house of that kind, style and variant. */
+EWealth WealthOf(EKind Kind, EStyle Style, int32 V)
+{
+	switch (Kind)
+	{
+	case EKind::Hovel: return EWealth::Poor;
+	case EKind::Cottage: return Style == EStyle::Colonial && V == 2 ? EWealth::Poor : EWealth::Middling;
+	case EKind::House: return V == 0 ? EWealth::Middling : EWealth::WellOff;
+	case EKind::Townhouse: return V == 0 ? EWealth::Middling : (V == 1 ? EWealth::WellOff : EWealth::Rich);
+	case EKind::Mansion: return EWealth::Rich;
+	default: return EWealth::Middling;
+	}
+}
+
 TArray<FMeshDef> MakeCatalogue()
 {
 	TArray<FMeshDef> Out;
@@ -1565,6 +1784,7 @@ TArray<FMeshDef> MakeCatalogue()
 				D.Variant = v;
 				D.Name = IsStyled(Kind) ? FString::Printf(TEXT("SM_OW_Bld_%s_%c%d"), KindName(Kind), StyleLetter[s], v)
 					: (NV > 1 ? FString::Printf(TEXT("SM_OW_Bld_%s%d"), KindName(Kind), v) : FString::Printf(TEXT("SM_OW_Bld_%s"), KindName(Kind)));
+				D.Wealth = WealthOf(Kind, D.Style, v);
 				switch (Kind)
 				{
 				case EKind::Cottage:
@@ -1573,6 +1793,8 @@ TArray<FMeshDef> MakeCatalogue()
 				case EKind::Tavern:
 				case EKind::Warehouse:
 				case EKind::Barracks:
+				case EKind::Hovel:
+				case EKind::Mansion:
 					HouseInfo(MakeHouse(Kind, D.Style, v), D);
 					break;
 				case EKind::Chapel:
@@ -1653,7 +1875,7 @@ TArray<FMeshDef> MakeCatalogue()
 
 bool IsStyled(EKind Kind)
 {
-	return int32(Kind) <= int32(EKind::Windmill);
+	return int32(Kind) <= int32(EKind::Windmill) || Kind == EKind::Hovel || Kind == EKind::Mansion;
 }
 
 int32 NumVariants(EKind Kind)
@@ -1661,12 +1883,39 @@ int32 NumVariants(EKind Kind)
 	switch (Kind)
 	{
 	case EKind::Cottage: return 3;
-	case EKind::House: return 2;
-	case EKind::Townhouse: return 2;
+	case EKind::House: return 3;
+	case EKind::Townhouse: return 3;
 	case EKind::Stall: return 2;
 	case EKind::Plaza: return 2;
+	case EKind::Hovel: return 2;
 	default: return 1;
 	}
+}
+
+int32 FindForWealth(EKind Kind, EStyle Style, EWealth Wealth, uint32 Pick)
+{
+	const TArray<FMeshDef>& C = Catalogue();
+	int32 BestGap = MAX_int32;
+	TArray<int32, TInlineAllocator<4>> Found;
+	for (int32 v = 0; v < NumVariants(Kind); ++v)
+	{
+		const int32 M = Find(Kind, Style, v);
+		if (M == INDEX_NONE)
+		{
+			continue;
+		}
+		const int32 Gap = FMath::Abs(int32(C[M].Wealth) - int32(Wealth));
+		if (Gap < BestGap)
+		{
+			BestGap = Gap;
+			Found.Reset();
+		}
+		if (Gap == BestGap)
+		{
+			Found.Add(M);
+		}
+	}
+	return Found.Num() > 0 ? Found[Pick % uint32(Found.Num())] : INDEX_NONE;
 }
 
 const TArray<FMeshDef>& Catalogue()
@@ -1715,6 +1964,8 @@ FProcModel Build(int32 Index)
 	case EKind::Tavern:
 	case EKind::Warehouse:
 	case EKind::Barracks:
+	case EKind::Hovel:
+	case EKind::Mansion:
 		BuildHouse(K, MakeHouse(D.Kind, D.Style, D.Variant));
 		break;
 	case EKind::Chapel:

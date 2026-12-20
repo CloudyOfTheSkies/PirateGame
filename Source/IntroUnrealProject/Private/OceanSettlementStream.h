@@ -14,7 +14,7 @@ class FProcWorldGenerator;
 
 /**
  * Brings the settlements round the view in and out, as the terrain and the trees are (see OceanSettlements.h). Those
- * within about 1.2 km of their edge are their own buildings (instanced meshes of the building kit, a few meshes a
+ * within about 3 km of their edge are their own buildings (instanced Nanite meshes of the building kit, a few meshes a
  * frame, with collision once the view is within 400 m); further out, to the render distance, every building is a
  * coloured block and a roof (five shared instanced meshes for all of them, with lit windows at night). Their layouts are
  * worked out on worker threads.
@@ -40,6 +40,8 @@ public:
 	TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> GetLayout(uint64 Id) const;
 	/** Whether a settlement's own buildings are up (with collision, if Collision). */
 	bool IsBuilt(uint64 Id, bool bWithCollision) const;
+	/** Each settlement in reach whose layout is worked out, with how far the view is from its edge (cm). */
+	void ForEachLaidOut(TFunctionRef<void(const FOceanSettlement&, const FOceanSettlementLayout&, double)> Fn) const;
 
 	struct FStats
 	{

@@ -1,7 +1,11 @@
 #include "OceanWorldCommandlet.h"
 #include "OceanSettlements.h"
+#include "OceanBuildingKit.h"
+#include "OceanShips.h"
+#include "OceanCalendar.h"
 #include "ProcNaniteTerrain.h"
 #include "ProcWorldBuilders.h"
+#include "ProcTerrainStats.h"
 
 #if WITH_EDITOR
 #include "Engine/Blueprint.h"
@@ -421,6 +425,119 @@ namespace OceanWorldCmd
 #if WITH_EDITOR
 namespace OceanWorldCmd
 {
+	/**
+	 * -SeaStats [-Seed=N] [-SeaStatsKm=60]: how deep the sea is going out from the coasts round the start (the coasts are
+	 * found along rays from the start; each profile runs straight out to sea, down the slope of the ground), the moon and
+	 * the tides of the world, and how long a height sample out at sea takes.
+	 */
+	static void SeaStats(int32 Seed, double Km)
+	{
+		FProcWorldSettings Settings;
+		if (Seed != INDEX_NONE)
+		{
+			Settings.Seed = Seed;
+		}
+		FProcWorldGenerator Gen;
+		Gen.Initialize(Settings);
+		const double Out[] = { -200.0, -100.0, -50.0, -25.0, -10.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 };
+		constexpr int32 NumOut = UE_ARRAY_COUNT(Out);
+		TArray<double> Depths[NumOut];
+		int32 Coasts = 0;
+		for (int32 Ray = 0; Ray < 96 && Coasts < 80; ++Ray)
+		{
+			const FVector2D Dir(FMath::Cos(2.0 * PI * Ray / 96.0), FMath::Sin(2.0 * PI * Ray / 96.0));
+			double Prev = Gen.GetHeight(0.0, 0.0);
+			for (double D = 5000.0; D < Km * 100000.0; D += 5000.0)
+			{
+				const FVector2D P = Dir * D;
+				const double H = Gen.GetHeight(P.X, P.Y);
+				if (Prev > 0.0 && H <= 0.0)
+				{
+					// The shore, to a few centimetres.
+					double Lo = D - 5000.0, Hi = D;
+					for (int32 i = 0; i < 20; ++i)
+					{
+						const double Mid = (Lo + Hi) * 0.5;
+						const FVector2D Q = Dir * Mid;
+						(Gen.GetHeight(Q.X, Q.Y) > 0.0 ? Lo : Hi) = Mid;
+					}
+					const FVector2D Shore = Dir * Hi;
+					// Out to sea: down the slope of the sea floor over the first fifty metres.
+					const FVector N = Gen.GetNormal(Shore.X + Dir.X * 2500.0, Shore.Y + Dir.Y * 2500.0, 2500.0);
+					FVector2D Sea = FVector2D(N.X, N.Y).GetSafeNormal();
+					if (Sea.IsNearlyZero())
+					{
+						Sea = Dir;
+					}
+					for (int32 k = 0; k < NumOut; ++k)
+					{
+						const FVector2D Q = Shore + Sea * Out[k] * 100.0;
+						Depths[k].Add(-Gen.GetHeight(Q.X, Q.Y) * 0.01);
+					}
+					++Coasts;
+					break;
+				}
+				Prev = H;
+			}
+		}
+		UE_LOG(LogOceanWorld, Display, TEXT("Sea depth off %d coasts of world %d (m: median, lowest and highest of the ground; negative = land):"), Coasts, Settings.Seed);
+		for (int32 k = 0; k < NumOut; ++k)
+		{
+			TArray<double>& D = Depths[k];
+			D.Sort();
+			if (D.Num() > 0)
+			{
+				UE_LOG(LogOceanWorld, Display, TEXT("  %6.0f m out: %7.1f  (%.1f .. %.1f)"), Out[k], D[D.Num() / 2], D[0], D.Last());
+			}
+		}
+		// How long a height sample at sea takes (the terrain chunks take a great many).
+		{
+			TArray<FVector2D> SeaPoints;
+			FProcRandom R(77u);
+			for (int32 Tries = 0; SeaPoints.Num() < 20000 && Tries < 400000; ++Tries)
+			{
+				const FVector2D P(R.Range(-3000000.f, 3000000.f), R.Range(-3000000.f, 3000000.f));
+				if (Gen.GetHeight(P.X, P.Y) < -200.0)
+				{
+					SeaPoints.Add(P);
+				}
+			}
+			const double T0 = FPlatformTime::Seconds();
+			double Sum = 0.0;
+			for (const FVector2D& P : SeaPoints)
+			{
+				Sum += Gen.GetHeight(P.X, P.Y);
+			}
+			UE_LOG(LogOceanWorld, Display, TEXT("A height sample at sea takes %.2f us (mean depth of those %.1f m, %d of them)"), (FPlatformTime::Seconds() - T0) * 1e6 / FMath::Max(SeaPoints.Num(), 1),
+				-Sum / FMath::Max(SeaPoints.Num(), 1) * 0.01, SeaPoints.Num());
+			// And on land, to compare.
+			TArray<FVector2D> LandPoints;
+			for (int32 Tries = 0; LandPoints.Num() < 20000 && Tries < 400000; ++Tries)
+			{
+				const FVector2D P(R.Range(-3000000.f, 3000000.f), R.Range(-3000000.f, 3000000.f));
+				if (Gen.GetHeight(P.X, P.Y) > 200.0)
+				{
+					LandPoints.Add(P);
+				}
+			}
+			const double T1 = FPlatformTime::Seconds();
+			for (const FVector2D& P : LandPoints)
+			{
+				Sum += Gen.GetHeight(P.X, P.Y);
+			}
+			UE_LOG(LogOceanWorld, Display, TEXT("A height sample on land takes %.2f us (%d of them)"), (FPlatformTime::Seconds() - T1) * 1e6 / FMath::Max(LandPoints.Num(), 1), LandPoints.Num());
+		}
+		const FOceanMoon M = OceanMoon::At(Settings.Seed, 0.0);
+		UE_LOG(LogOceanWorld, Display, TEXT("Moon: a lunar cycle of %d days (full on day %d); a tide every %.1f hours, %.1f m at full moon, %.1f m at new moon"),
+			M.CycleDays, M.CentreDay, M.TideHours, OceanMoon::SpringRangeM(Settings.Seed), OceanMoon::SpringRangeM(Settings.Seed) * 0.45f);
+		for (double Day = 0.0; Day < M.CycleDays + 1.0; Day += 1.0)
+		{
+			const FOceanMoon D = OceanMoon::At(Settings.Seed, Day + 0.5);
+			UE_LOG(LogOceanWorld, Display, TEXT("  world day %2.0f noon: cycle day %2d, %-15s lit %3.0f%%, waves x%.2f, tide range %.2f m, now %+.2f m (%s)"), Day + 1.0, D.CycleDay,
+				D.PhaseName(), D.Lit * 100.f, D.WaveBoost, D.TideRangeM, D.TideM, *OceanMoon::TideText(D));
+		}
+	}
+
 	/** -TownStats: the settlements round the start of a world, tier by tier, and why the squares without one have none. */
 	static void TownStats(int32 Seed, double Km)
 	{
@@ -440,14 +557,52 @@ namespace OceanWorldCmd
 			TArray<FOceanSettlement> Found;
 			Map->SitesIn(FBox2D(FVector2D(-R, -R), FVector2D(R, R)), 1u << t, Found);
 			Found.Sort([](const FOceanSettlement& A, const FOceanSettlement& B) { return A.Center.Size2D() < B.Center.Size2D(); });
-			UE_LOG(LogOceanWorld, Display, TEXT("  %d %s within %.0f km (looked over in %.1f s)"), Found.Num(), t == 3 ? TEXT("cities") : *(FString(FOceanSettlement::TierName(EOceanSettlementTier(t))) + TEXT("s")),
-				R / 100000.0, FPlatformTime::Seconds() - T0);
+			int32 Inland = 0;
+			for (const FOceanSettlement& S : Found)
+			{
+				Inland += S.bCoastal ? 0 : 1;
+			}
+			UE_LOG(LogOceanWorld, Display, TEXT("  %d %s within %.0f km, %d of them inland (looked over in %.1f s)"), Found.Num(), t == 3 ? TEXT("cities") : *(FString(FOceanSettlement::TierName(EOceanSettlementTier(t))) + TEXT("s")),
+				R / 100000.0, Inland, FPlatformTime::Seconds() - T0);
 			for (int32 i = 0; i < FMath::Min(6, Found.Num()); ++i)
 			{
 				const FOceanSettlement& S = Found[i];
 				UE_LOG(LogOceanWorld, Display, TEXT("    %s: %.1f km from the start at %s, %s, %s, %.0f m up, %.0f C"), *S.Describe(), S.Center.Size2D() / 100000.0,
 					*Gen.FormatLatLong(S.Center.X, S.Center.Y), S.Style == 0 ? TEXT("colonial") : (S.Style == 1 ? TEXT("timber") : TEXT("northern")),
 					S.bCoastal ? TEXT("on the coast") : TEXT("inland"), S.Center.Z / 100.0, S.TempC);
+				if (i < 3)
+				{
+					// What the nearest two are made of: their houses by who lives in them, and their boats and ships.
+					const TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> L = Map->GetLayout(S);
+					if (L.IsValid())
+					{
+						TMap<FString, int32> Houses, Boats;
+						static const TCHAR* Wealth[] = { TEXT("poor"), TEXT("middling"), TEXT("well-off"), TEXT("rich") };
+						for (const FOceanPlaced& P : L->Placed)
+						{
+							const OceanBuildings::FMeshDef& D = OceanBuildings::Catalogue()[P.Mesh];
+							if (D.bBuilding)
+							{
+								Houses.FindOrAdd(D.Name.RightChop(10) + TEXT(" (") + Wealth[int32(D.Wealth)] + TEXT(")"))++;
+							}
+						}
+						for (const FOceanBerth& B : L->Berths)
+						{
+							Boats.FindOrAdd(OceanShips::Spec(EOceanShipType(B.Ship)).Name + (B.bAnchored ? TEXT(" at anchor") : TEXT("")))++;
+						}
+						FString H, Bt;
+						for (const TPair<FString, int32>& It : Houses)
+						{
+							H += FString::Printf(TEXT(" %s x%d,"), *It.Key, It.Value);
+						}
+						for (const TPair<FString, int32>& It : Boats)
+						{
+							Bt += FString::Printf(TEXT(" %s x%d,"), *It.Key, It.Value);
+						}
+						UE_LOG(LogOceanWorld, Display, TEXT("      %d buildings:%s"), L->Buildings, *H);
+						UE_LOG(LogOceanWorld, Display, TEXT("      boats and ships:%s"), Bt.IsEmpty() ? TEXT(" none") : *Bt);
+					}
+				}
 			}
 		}
 		UE_LOG(LogOceanWorld, Display, TEXT("How the squares fared:%s"), *OceanSettlements::DebugCounters());
@@ -466,6 +621,20 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 		double Km = 400.0;
 		FParse::Value(*Params, TEXT("TownStatsKm="), Km);
 		OceanWorldCmd::TownStats(Seed, Km);
+	}
+	// -SeaStats [-Seed=N] [-SeaStatsKm=60]: the sea's depth off the coasts, the moon and the tides.
+	if (FParse::Param(*Params, TEXT("SeaStats")))
+	{
+		int32 Seed = INDEX_NONE;
+		FParse::Value(*Params, TEXT("Seed="), Seed);
+		double Km = 60.0;
+		FParse::Value(*Params, TEXT("SeaStatsKm="), Km);
+		OceanWorldCmd::SeaStats(Seed, Km);
+	}
+	// -TerrainStats [-Seed=N]: sample costs, hills, rivers and trees per hectare (ProcTerrainStats.h).
+	if (FParse::Param(*Params, TEXT("TerrainStats")))
+	{
+		ProcTerrainStats::Run(Params);
 	}
 	FString PreviewFile;
 	if (FParse::Value(*Params, TEXT("Preview="), PreviewFile))
@@ -783,6 +952,26 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	if (FParse::Param(*Params, TEXT("Settlements")))
 	{
 		bOk &= OceanWorldAssets::BuildSettlements();
+	}
+	// -Sea: the weather collection, the sea's materials, the foam and the moon (about a minute).
+	if (FParse::Param(*Params, TEXT("Rivers")))
+	{
+		bOk &= OceanWorldAssets::BuildRivers();
+	}
+	if (FParse::Param(*Params, TEXT("Sea")))
+	{
+		bOk &= OceanWorldAssets::BuildSea();
+	}
+	// -MainMenu: the main menu level (/Game/Levels/MainMenu, a few seconds; needs the ocean world level built).
+	if (FParse::Param(*Params, TEXT("MainMenu")))
+	{
+		bOk &= OceanWorldAssets::BuildMainMenu();
+	}
+	// -RainWet: rain only under the raining clouds, rain shafts, the sand grains and wet clothes (their materials only;
+	// not the weather collection or the ground).
+	if (FParse::Param(*Params, TEXT("RainWet")))
+	{
+		bOk &= OceanWorldAssets::BuildRainAndWet();
 	}
 	if (FParse::Param(*Params, TEXT("Pirate")) || bPiratePreview)
 	{

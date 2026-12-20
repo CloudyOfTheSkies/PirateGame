@@ -13,8 +13,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogOceanTowns, Log, All);
 
 namespace
 {
-	constexpr double NearCm = 120000.0;      // a settlement's own buildings within this of its edge...
-	constexpr double LeaveNearCm = 145000.0; // ...until the view is this far off again
+	// (The buildings are Nanite meshes: drawing them far off costs little more than the blocks standing in for them.)
+	constexpr double NearCm = 300000.0;      // a settlement's own buildings within this of its edge...
+	constexpr double LeaveNearCm = 340000.0; // ...until the view is this far off again
 	constexpr double CollisionCm = 40000.0;  // and they are solid within this
 	constexpr double MaxReachCm = 1200000.0;
 	constexpr double RelistCm = 15000.0;
@@ -306,6 +307,10 @@ void FOceanSettlementStream::Update(const FVector& View, double RenderDistanceCm
 				FTown& T = Towns.Add(S.Id);
 				T.Site = S;
 				T.Layout = Map->FindLayout(S.Id);
+				if (T.Layout.IsValid())
+				{
+					T.Site.Center = T.Layout->Middle;
+				}
 			}
 		}
 		for (auto It = Towns.CreateIterator(); It; ++It)
@@ -350,6 +355,7 @@ void FOceanSettlementStream::Update(const FVector& View, double RenderDistanceCm
 		if (FTown* T = Towns.Find(It.Key()))
 		{
 			T->Layout = It.Value().GetResult();
+			T->Site.Center = T->Layout.IsValid() ? T->Layout->Middle : T->Site.Center;
 			T->bPending = false;
 			bFarDirty = true;
 		}
@@ -485,6 +491,17 @@ bool FOceanSettlementStream::IsBuilt(uint64 Id, bool bWithCollision) const
 {
 	const FTown* T = Towns.Find(Id);
 	return T && T->bNear && T->bNearDone && (!bWithCollision || T->bCollision);
+}
+
+void FOceanSettlementStream::ForEachLaidOut(TFunctionRef<void(const FOceanSettlement&, const FOceanSettlementLayout&, double)> Fn) const
+{
+	for (const TPair<uint64, FTown>& It : Towns)
+	{
+		if (It.Value.Layout.IsValid())
+		{
+			Fn(It.Value.Site, *It.Value.Layout, It.Value.DistCm);
+		}
+	}
 }
 
 FOceanSettlementStream::FStats FOceanSettlementStream::GetStats() const

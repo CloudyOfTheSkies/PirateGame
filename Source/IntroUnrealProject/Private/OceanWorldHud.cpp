@@ -62,7 +62,7 @@ TSharedRef<SWidget> UOceanWorldHud::MakeMessageWidget(const FString& Text, EOcea
 	switch (Kind)
 	{
 	case EOceanMessage::Good: Icon = EIcon::Coin; Ink = Color::GreenInk(); break;
-	case EOceanMessage::Warning: Icon = EIcon::XMark; Ink = Color::Srgb(140, 70, 8); break;
+	case EOceanMessage::Warning: Icon = EIcon::XMark; Ink = Color::Srgb(246, 178, 92); break;
 	case EOceanMessage::Danger: Icon = EIcon::Skull; Ink = Color::RedInk(); TextScale = 4.f; break;
 	default: break;
 	}

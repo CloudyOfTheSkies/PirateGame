@@ -779,6 +779,8 @@ void UOceanWorldDebugOverlay::RefreshWeatherAndBiome(const FVector& Loc, bool bH
 			Sky->GetDaylightHours(), FMath::RoundToInt32(N.LeafOut * 100.f),
 			N.Blossom > 0.2f ? TEXT(", fruit trees in blossom") : (N.FruitOnTree > 0.3f ? TEXT(", fruit on the trees") : TEXT("")),
 			N.Frost > 0.3f ? TEXT(", frost") : TEXT(""));
+		// The moon and the tide.
+		T += FString::Printf(TEXT("\nMoon: %s\nTide: %s"), *Sky->GetMoonText(), *OceanMoon::TideText(Sky->GetMoon()));
 	}
 	WeatherText->SetText(T.TrimEnd());
 	if (WeatherIcon.IsValid())

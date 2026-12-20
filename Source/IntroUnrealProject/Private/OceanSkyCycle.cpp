@@ -96,6 +96,22 @@ void UOceanSkyCycle::RefreshDate()
 	Date = OceanCalendar::DateAt(CalendarSeed, GetWorldDay());
 	Nature = OceanCalendar::Nature(Date);
 	Declination = OceanCalendar::SunDeclination(Date);
+	MoonNow = OceanMoon::At(CalendarSeed, GetWorldDay());
+}
+
+FString UOceanSkyCycle::GetMoonText() const
+{
+	const FOceanMoon& M = MoonNow;
+	FString Text = FString::Printf(TEXT("%s, day %d of %d"), M.PhaseName(), M.CycleDay, M.CycleDays);
+	if (M.CycleDay < M.CentreDay)
+	{
+		Text += FString::Printf(TEXT(" (full moon on day %d)"), M.CentreDay);
+	}
+	else if (M.IsCentreDay())
+	{
+		Text += TEXT(": the sea runs high today");
+	}
+	return Text;
 }
 
 FString UOceanSkyCycle::GetSeasonText() const
@@ -165,11 +181,24 @@ void UOceanSkyCycle::FitSunPath()
 	EastDir = FVector(FMath::Cos(A0 - HALF_PI), FMath::Sin(A0 - HALF_PI), 0.0);
 }
 
+FVector UOceanSkyCycle::GetToMoon() const
+{
+	// The moon follows the sun's path, falling behind it a little more every day of its cycle: with the sun at new moon,
+	// half a day behind at full moon (rising at sunset, highest at midnight). Its path is high when the sun's is low.
+	const double MoonPhase = MoonNow.Phase;
+	return ToBodyAt(double(Hour) - 24.0 * MoonPhase, Declination * FMath::Cos(2.0 * PI * MoonPhase));
+}
+
 FVector UOceanSkyCycle::ToSunAt(double InHour) const
 {
 	// (With the season's declination: the sun climbs higher and stays up longer in summer, keeps low in winter.)
+	return ToBodyAt(InHour, Declination);
+}
+
+FVector UOceanSkyCycle::ToBodyAt(double InHour, double Decl) const
+{
 	const double H = FMath::DegreesToRadians((InHour - 12.0) * 15.0);
-	const double Sd = FMath::Sin(Declination), Cd = FMath::Cos(Declination);
+	const double Sd = FMath::Sin(Decl), Cd = FMath::Cos(Decl);
 	return (SouthDir * (SinLat * Cd * FMath::Cos(H) - CosLat * Sd) + EastDir * -(Cd * FMath::Sin(H)) +
 		FVector::UpVector * (CosLat * Cd * FMath::Cos(H) + SinLat * Sd)).GetSafeNormal();
 }
@@ -196,6 +225,33 @@ void UOceanSkyCycle::CreateNightPieces()
 	Moon->SetVisibility(false);
 	Moon->SetupAttachment(Owner->GetRootComponent());
 	Moon->RegisterComponent();
+
+	// The moon's disc, drawn with its phase (the sky's own disc for the moon light is a plain full moon, so it is hidden).
+	if (UMaterialInterface* MoonMat = MoonMaterial.LoadSynchronous())
+	{
+		if (UStaticMesh* Plane = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane")))
+		{
+			MoonDisc = NewObject<UStaticMeshComponent>(Owner, TEXT("MoonDisc"));
+			MoonDisc->SetStaticMesh(Plane);
+			MoonDisc->SetUsingAbsoluteLocation(true);
+			MoonDisc->SetUsingAbsoluteRotation(true);
+			MoonDisc->SetUsingAbsoluteScale(true);
+			MoonDisc->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			MoonDisc->SetCastShadow(false);
+			MoonDisc->SetCanEverAffectNavigation(false);
+			MoonDisc->bAffectDistanceFieldLighting = false;
+			MoonDisc->bAffectDynamicIndirectLighting = false;
+			MoonDisc->bVisibleInRayTracing = false;
+			MoonDisc->bVisibleInReflectionCaptures = false;
+			MoonDisc->bVisibleInRealTimeSkyCaptures = false;
+			MoonDisc->SetVisibility(false);
+			MoonMID = UMaterialInstanceDynamic::Create(MoonMat, this);
+			MoonDisc->SetMaterial(0, MoonMID);
+			MoonDisc->SetupAttachment(Owner->GetRootComponent());
+			MoonDisc->RegisterComponent();
+			Moon->SetAtmosphereSunDiskColorScale(FLinearColor(0.f, 0.f, 0.f, 1.f));
+		}
+	}
 
 	// The stars: a huge sphere (500 km) kept round the camera, past all the land, so the land hides the stars behind it.
 	if (StarMaterial)
@@ -258,8 +314,7 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 	RefreshDate();
 
 	const FVector ToSun = ToSunAt(Hour);
-	// A little after sunset the moon rises in the east; it follows the sun's path half a day behind.
-	const FVector ToMoon = ToSunAt(Hour + 11.3);
+	const FVector ToMoon = GetToMoon();
 	// The sun keeps its strength a little below the horizon so the sky glows at dusk (the atmosphere takes the light off
 	// the land itself), then it is switched off.
 	const double SunZ = ToSun.Z;
@@ -280,7 +335,8 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 	}
 	if (Moon)
 	{
-		const double MoonUp = SmoothStep(-0.04, 0.12, ToMoon.Z) * Night;
+		// (Moonlight from a thin crescent is faint; a little is kept so the nights round new moon are not pitch black.)
+		const double MoonUp = SmoothStep(-0.04, 0.12, ToMoon.Z) * Night * FMath::Lerp(0.2, 1.0, FMath::Pow(double(MoonNow.Lit), 1.5));
 		Moon->SetWorldRotation((-ToMoon).Rotation());
 		Moon->SetIntensity(float(SunIntensity * MoonBrightness * MoonUp) * WeatherNight);
 		const bool bMoonVisible = MoonUp > 0.001;
@@ -289,6 +345,8 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 			Moon->SetVisibility(bMoonVisible);
 		}
 	}
+	// The disc: bright at night, pale by day, hidden under a thick grey sky and at new moon.
+	UpdateMoonDisc(CameraLocation, ToMoon, ToSun, float(FMath::Lerp(0.3, 1.0, Night)) * WeatherNight);
 	if (StarDome)
 	{
 		const bool bStars = Night * WeatherNight > 0.01;
@@ -337,5 +395,36 @@ void UOceanSkyCycle::Update(const FVector& CameraLocation, float DeltaSeconds)
 		UE_LOG(LogTemp, Log, TEXT("Sky: %s (%.3f h) to sun %s sun on %.2f daylight %.2f night %.2f bias %.2f sun %s %.1f, moon %.2f, stars %d, fog %s"), *GetClockText(), Hour,
 			*ToSun.ToString(), SunOn, Daylight, Night, ExposureBias, Sun.IsValid() && Sun->IsVisible() ? TEXT("on") : TEXT("off"), Sun.IsValid() ? Sun->Intensity : -1.f,
 			Moon ? Moon->Intensity : -1.f, StarDome && StarDome->IsVisible() ? 1 : 0, Fog.IsValid() ? *Fog->FogInscatteringLuminance.ToString() : TEXT("none"));
+	}
+}
+
+void UOceanSkyCycle::UpdateMoonDisc(const FVector& CameraLocation, const FVector& ToMoon, const FVector& ToSun, float Glow)
+{
+	if (!MoonDisc)
+	{
+		return;
+	}
+	const bool bShow = ToMoon.Z > -0.03 && MoonNow.Lit > 0.02f && Glow > 0.01f;
+	if (MoonDisc->IsVisible() != bShow)
+	{
+		MoonDisc->SetVisibility(bShow);
+	}
+	if (!bShow)
+	{
+		return;
+	}
+	// 400 km off, inside the star dome (so it hides the stars behind it), facing the camera.
+	constexpr double Distance = 40000000.0;
+	const FMatrix Frame = FRotationMatrix::MakeFromZ(-ToMoon);
+	const double Size = 2.0 * Distance * FMath::Tan(FMath::DegreesToRadians(double(MoonSizeDeg)) * 0.5);
+	MoonDisc->SetWorldLocationAndRotation(CameraLocation + ToMoon * Distance, Frame.Rotator());
+	MoonDisc->SetWorldScale3D(FVector(Size / 100.0, Size / 100.0, 1.0)); // (the plane is a metre across)
+	if (MoonMID)
+	{
+		// The sun's direction in the disc's own frame (x, y across it, z towards the camera): its lit side faces it.
+		const FVector Ax = Frame.GetUnitAxis(EAxis::X), Ay = Frame.GetUnitAxis(EAxis::Y), Az = Frame.GetUnitAxis(EAxis::Z);
+		MoonMID->SetVectorParameterValue(TEXT("SunInDisc"), FLinearColor(float(FVector::DotProduct(ToSun, Ax)), float(FVector::DotProduct(ToSun, Ay)),
+			float(FVector::DotProduct(ToSun, Az)), 0.f));
+		MoonMID->SetScalarParameterValue(TEXT("Glow"), Glow);
 	}
 }

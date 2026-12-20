@@ -894,6 +894,11 @@ namespace ProcWorldBuild
 				{
 					continue;
 				}
+				// Nothing grows under a river's or a lake's water, and only stones lie in a river's bed and on its banks.
+				if (Smp.Water > 0.3f || (Smp.WaterBed > 0.5f && Type.Ground != EProcGroundRule::Rock && Type.Ground != EProcGroundRule::Any))
+				{
+					continue;
+				}
 				if (bPalm && Rh >= Gen.PalmClimate(X))
 				{
 					continue;

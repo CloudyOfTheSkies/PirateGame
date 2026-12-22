@@ -973,6 +973,11 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	{
 		bOk &= OceanWorldAssets::BuildRainAndWet();
 	}
+	// -Ships: the ships' and the shipwrecks' meshes (OceanShipAssets.cpp; under a minute; needs M_OW_Buildings from -Settlements).
+	if (FParse::Param(*Params, TEXT("Ships")))
+	{
+		bOk &= OceanWorldAssets::BuildShips();
+	}
 	if (FParse::Param(*Params, TEXT("Pirate")) || bPiratePreview)
 	{
 		bOk &= OceanWorldAssets::BuildPirate(PiratePreviewDir, FParse::Param(*Params, TEXT("Pirate")));

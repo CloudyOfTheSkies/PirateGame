@@ -499,6 +499,8 @@ public:
 	const class UOceanWeather* GetWeather() const { return Weather; }
 	/** The buried treasure: what has been dug up, and the gold. */
 	const class UOceanTreasureHunt* GetTreasureHunt() const { return TreasureHunt; }
+	/** The ship the player has taken the helm of (sailed by the player: see OceanSailing.cpp), if any. */
+	class AOceanShip* GetPlayerShip() const { return PlayerShip.Get(); }
 	/** The screenshot tour is flying the camera (the map stays hidden, but at the stops that show it). */
 	bool IsTourRunning() const { return bTourActive; }
 	bool HidesMapForTour() const { return bTourActive && !bTourMap; }
@@ -613,6 +615,47 @@ private:
 	bool BoardShip(class AOceanShip* Ship);
 	/** In the water by a ship: a hint, and E climbs aboard. True if E was used for that. */
 	bool UpdateBoarding(APlayerController* PC);
+
+	// --- the player's own ship, at the helm (OceanSailing.cpp), and the wrecks (OceanWrecks.cpp) ---
+	/** On a ship's deck by her wheel (E takes the helm), or at it: steering, sail, anchor, alongside. True if E was used. */
+	bool UpdateHelm(APlayerController* PC);
+	/** The player's ship: kept off the bottom and out of the land and piers, let go far astern; the ships' windows lit at night. */
+	void UpdatePlayerShip(const FVector& View, float DeltaSeconds);
+	void TakeHelm(class AOceanShip* Ship, class ACharacter* Char);
+	void LeaveHelm(class ACharacter* Char);
+	/** The player's ship lies here (so no other ship is put out on top of her). */
+	bool IsShipSpotTaken(const FVector& At) const;
+	/** A pier or a ship at anchor near enough to lie alongside: where to lie and which way. */
+	bool FindAlongside(const class AOceanShip* Ship, FVector& OutAt, double& OutYaw, FString& OutWhat) const;
+	/** Leaves the helm and lets her go (the world is made again). */
+	void ForgetPlayerShip();
+	TWeakObjectPtr<class AOceanShip> PlayerShip;
+	/** Ships the player has sailed and left: they lie at anchor until they are far astern. */
+	TArray<TWeakObjectPtr<class AOceanShip>> LeftShips;
+	bool bAtHelm = false;
+	float HelmArmWas = -1.f;
+	/** Carries the player, jumping on a ship's deck, along with her; the ship, and where she was at the last tick. */
+	void CarryJumper();
+	TWeakObjectPtr<class AOceanShip> JumpShip;
+	FTransform JumpShipWas;
+	/** The new wrecks (OceanWrecks.cpp); false when their meshes are missing (the old ones are put out instead). */
+	bool UpdateShipwrecks(const FVector& View);
+	TMap<FIntPoint, TWeakObjectPtr<class UStaticMeshComponent>> ShipwreckParts;
+	FVector LastShipwreckView = FVector(1e30);
+	/** The wreck meshes, one for each kind (loaded by path, held while the world lives); empty when they were missing. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<class UStaticMesh>> ShipwreckMeshes;
+	bool bShipwrecksLooked = false;
+	/** The ships' tour stops (-OceanWorldTourOnly=N): ships in a calm sea and in a storm, the view from the helm, wrecks. */
+	void BuildShipTourStops(const FVector& Spawn, const FVector& Fwd);
+	/** Sets up a ship stop (puts out its ships, takes the helm); true if it chose the view itself. */
+	bool StartShipTourStop(class APlayerController* PC, const FString& StopName);
+	/** -OceanWorldSailTest: boards, steers and sails with the real keys, and logs what it measured (OceanSailTest.cpp). */
+	void UpdateSailTest();
+	TArray<TWeakObjectPtr<class AOceanShip>> TourShips;
+	/** The open water the ship stops are at, and which way the row of ships is seen. */
+	FVector TourSeaAt = FVector::ZeroVector;
+	float TourSeaYaw = 0.f;
 
 	// --- sand and snow kicked up underfoot ---
 	/** Grains of sand or snow flicked up behind the player's feet as they walk (and a spray when they land). */

@@ -23,26 +23,60 @@
  * Tiles are kept while they are used (a few dozen, a couple of MB each) and worked out again if needed later.
  */
 
-/** One stretch of a river: from a node of the 100 m drainage lattice to the node it runs into. */
+/**
+ * One stretch of a river: from a node of the 100 m drainage lattice to the node it runs into.
+ *
+ * Its valley's line runs through the lowest ground between the nodes. The channel swings from side to side of that line
+ * in meanders where the valley is gentle (none where it is steep): a sine-generated curve (the way real meanders bend), no
+ * two loops alike, its swing carried on down the river from stretch to stretch, so it runs on unbroken into the next stretch
+ * and the next tile.
+ * The valley floor is levelled into a floodplain as wide as the swing.
+ */
 struct FProcRiverSeg
 {
-	FVector2f P[5];              // its line (m from the tile's corner): a smooth curve through the nodes, in four pieces
+	FVector2f P[5];              // its valley's line (m from the tile's corner), in four pieces
 	float Wl[5] = { 0, 0, 0, 0, 0 }; // the water surface (m) at those points: it only ever falls, and stays under the banks
+	float Cum[5] = { 0, 0, 0, 0, 0 }; // how far along the line each point is (m)
+	FVector2f Nrm[5];            // the way across the line at each point (to the left of the flow): the channel swings along it
 	float Width = 1.f;           // m
 	float Depth = 0.3f;          // m
 	float AreaKm2 = 0.f;         // the land draining into it (weighted by the rain)
 	float Reach = 10.f;          // how far from its line it shapes the ground (m)
 	float BoxMin[2] = { 0, 0 }, BoxMax[2] = { 0, 0 }; // its line's bounds and the reach round them (m from the tile's corner)
-	uint8 Flags = 0;             // FlagIntoLake, FlagIntoSea
-	static constexpr uint8 FlagIntoLake = 1, FlagIntoSea = 2;
+	// The meanders, at its two ends (in between, a blend): where the channel is in its swing (loops), a loop's length along
+	// the valley (m) and the most the channel turns from the valley's line (radians: 0 straight, over 1.4 wide loops).
+	float Phase[2] = { 0, 0 };
+	float Lambda[2] = { 10, 10 };
+	float Omega[2] = { 0, 0 };
+	// A tributary bends into the main river's channel at its end: where that is, from the line's end (m), and from where
+	// along the stretch (0..1) it bends towards it (1: no bend).
+	FVector2f Join = FVector2f::ZeroVector;
+	float JoinFrom = 1.f;
+	float Belt = 1.f;            // half the floodplain's width (m): as far as the channel swings, and its banks
+	// An oxbow lake (a loop the river has cut off) beside it, if OxR > 0: a ring round OxC (m from the tile's corner), open
+	// towards the river.
+	FVector2f OxC = FVector2f::ZeroVector;
+	float OxR = 0.f, OxHalfW = 0.f, OxOpen = 0.f, OxLevel = 0.f; // radius, half the water's width, the way to its gap (rad), its level (m)
+	int32 NodeX = 0, NodeY = 0;  // the node it starts from, counted over the whole world (the same stretch in every tile)
+	int32 ToX = 0, ToY = 0;      // and the node it runs into
+	uint8 Flags = 0;             // FlagIntoLake, FlagIntoSea, FlagOutOfLake, FlagRunsOn (from a stretch above it)
+	static constexpr uint8 FlagIntoLake = 1, FlagIntoSea = 2, FlagOutOfLake = 4, FlagRunsOn = 8;
+	static constexpr float OxGap = 1.3f; // half the oxbow's gap (rad)
 
 	// The shape of its bed and banks (m), from the width.
 	float Half() const { return Width * 0.5f; }
 	float BankW() const { return FMath::Max(1.f, 0.4f * Width); }
 	float BankH() const { return 0.3f + 0.05f * Width; }
 	float ValleyReach() const { return 8.f + 3.f * Width; }
-	float MeanderAmp() const { return FMath::Min(0.8f * Width + 0.8f, 22.f); }
-	float MeanderLen() const { return FMath::Clamp(7.f * Width, 10.f, 220.f); }
+	/** How far from its valley line its channel and floodplain shape the ground (m). */
+	float ChannelReach() const { return Belt + ValleyReach() + 2.f; }
+	// Its oxbow's shape (m): its banks' outer edge from the water's middle, its level floor from its middle, the sides beyond.
+	float OxNear() const { return OxHalfW + FMath::Max(1.f, 0.8f * OxHalfW); }
+	float OxFlat() const { return OxR + OxNear() + 2.f; }
+	float OxValley() const { return 8.f + 2.f * Width; }
+	float OxReach() const { return OxFlat() + OxValley() + 2.f; }
+	/** Whether its channel leaves the valley's line (meanders, or a tributary bending into the main river). */
+	bool Winds() const { return Omega[0] > 0.f || Omega[1] > 0.f || JoinFrom < 1.f; }
 	/** The water surface (m) a way along one of its pieces (0..3, Frac 0..1). */
 	double WaterAt(int32 Piece, double Frac) const { return FMath::Lerp(double(Wl[Piece]), double(Wl[Piece + 1]), Frac); }
 };
@@ -114,7 +148,7 @@ public:
 	static constexpr int32 ClimNodes = 100;
 	static constexpr int32 ClimPad = 4;
 	static constexpr int32 ClimN = ClimNodes + 2 * ClimPad;
-	static constexpr int32 SegPad = 4;                    // river nodes this far outside the tile are kept too (their reach)
+	static constexpr int32 SegPad = 6;                    // river nodes this far outside the tile are kept too (their reach)
 	static constexpr double WaterCellM = 2500.0;          // the squares the water meshes are built in
 
 	/** Rivers start where this much land (km2, weighted by the rain) drains through: "many streams". */
@@ -149,8 +183,20 @@ public:
 	/** The water surfaces in a square WaterCellM wide (Cell: its index from the origin); bNear: the small streams too. */
 	void BuildWaterMesh(const FIntPoint& Cell, bool bNear, FProcWaterMesh& Out) const;
 
+	/** The middle of a stretch's channel (m from the tile's corner; Z: the water surface), a point at least every MaxStepM. */
+	void ChannelLine(const FProcLandTile& T, const FProcRiverSeg& S, double MaxStepM, TArray<FVector3f>& Out) const;
+
 	/** How many tiles are kept now. */
 	int32 NumTiles() const;
+
+	// --- Checks (-TerrainStats) ---
+
+	/** Works the water out again for a tile on this thread alone, into a scratch tile: how long it took (ms). */
+	double TimeWaterStage(const FIntPoint& Key) const;
+	/** The land at a point (m) as it is without its rivers and lakes (nor the small bumps), whatever they carve into it. */
+	double DryLandM(const FProcLandTile& T, double Xm, double Ym) const;
+	/** What a full-detail land sample costs (us) and how far the full-detail land strays from the 100 m lattice (m). */
+	FString ProfileGround(const FIntPoint& Key, int32 Count) const;
 
 private:
 	void BuildStage1(FProcLandTile& T) const;

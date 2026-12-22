@@ -36,10 +36,27 @@ struct INTROUNREALPROJECT_API FProcModelSection
 	void TagRange(int32 First, const FVector& Pivot, int32 Tag, float Random);
 };
 
+/** A named spot on a model (MakeMesh makes it a static mesh socket). */
+struct INTROUNREALPROJECT_API FProcModelSocket
+{
+	FName Name;
+	FVector Location = FVector::ZeroVector;
+	FRotator Rotation = FRotator::ZeroRotator;
+	FVector Scale = FVector::OneVector;
+};
+
 /** A generated mesh: sections (one per material slot) and simple collision shapes. Units: centimetres. */
 struct INTROUNREALPROJECT_API FProcModel
 {
 	struct FCapsule { FVector Center; FRotator Rotation; float Radius; float Length; };
+
+	/**
+	 * Trees of the species with a foot of their own (OceanNearTrunks): "BoleCut" is where the trunk is cut (its centre, the
+	 * trunk's direction there as the rotation, its radius as Scale.X); below it the trunk and the roots are tagged 4 in UV2
+	 * (about the cut's centre), so the material can fold them away where a one-off trunk stands in for them.
+	 * "BoleColour" carries the bark's linear colour (x100) in its location.
+	 */
+	TArray<FProcModelSocket> Sockets;
 
 	TArray<FProcModelSection> Sections;
 	TArray<FCapsule> Capsules;
@@ -121,6 +138,8 @@ enum class EProcWeedType : uint8
 	Count
 };
 
+struct FPlantSpecies;
+
 /**
  * Builders for the plants, trees, corals and rocks the ocean world scatters around. Each is deterministic for
  * its seed. Material slots are documented per function.
@@ -179,6 +198,16 @@ namespace ProcPlants
 	INTROUNREALPROJECT_API FProcModel DesertShrub(uint32 Seed);
 	/** Slot 0 wood. Kind 0 sailing ship, 1 small boat, 2 broken-off bow. Keel at Z = 0. */
 	INTROUNREALPROJECT_API FProcModel Shipwreck(uint32 Seed, int32 Kind);
+	/**
+	 * A species' model (see ProcPlantSpecies): trees slot 0 bark, slot 1 leaves, needles or fronds; bushes slot 0 stems,
+	 * slot 1 leaves; small plants everything in slot 0 (with the leaf material). Grown to fit its triangle budget (0: the
+	 * species' own, SpeciesTriangleBudget). Leaves that come and go are tagged 1, blossom 2, fruit and berries 3.
+	 */
+	INTROUNREALPROJECT_API FProcModel SpeciesModel(const FPlantSpecies& Species, int32 Variant, int32 TriangleBudget = 0);
+	INTROUNREALPROJECT_API int32 SpeciesTriangleBudget(const FPlantSpecies& Species, int32 Variant);
+	/** Slot 0: a few of a species' fruit, nuts or berries lying on the ground. */
+	INTROUNREALPROJECT_API FProcModel SpeciesFallenFruit(const FPlantSpecies& Species, uint32 Seed);
+
 	/** A tileable wood grain detail texture (grey, grain along U). */
 	INTROUNREALPROJECT_API void WoodGrainTexture(int32 Size, TArray<FColor>& OutPixels);
 }

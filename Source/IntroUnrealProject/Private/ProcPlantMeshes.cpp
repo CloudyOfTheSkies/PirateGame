@@ -635,6 +635,9 @@ FLeafProfile GetLeafProfile(ELeafShape Shape)
 
 /** The leaf outline AddLeaf draws (set per species while a plant is built). */
 thread_local ELeafShape GLeafShape = ELeafShape::Diamond;
+/** Big trees on a triangle budget: fewer stations down each leaf blade (below 1), leaves further apart down willow strands (above 1). */
+thread_local float GLeafStations = 1.f;
+thread_local float GLeafSpacing = 1.f;
 
 struct FLeafShapeScope
 {
@@ -938,7 +941,7 @@ void AddLeafBlade(FSection& S, ELeafShape Shape, const FVector& Stalk, const FVe
 		S.AddTriFacing(A, B, C, Face);
 	}
 	const bool bLobed = Shape == ELeafShape::OakLobed || Shape == ELeafShape::Palmate;
-	const int32 N = Shape == ELeafShape::OakLobed ? 12 : (bLobed ? 9 : 7); // (the oak's rounded lobes take more)
+	const int32 N = FMath::Max(4, FMath::RoundToInt32((Shape == ELeafShape::OakLobed ? 12 : (bLobed ? 9 : 7)) * GLeafStations)); // (the oak's rounded lobes take more)
 	const float Half = Width * 0.5f;
 	int32 PL = -1, PM = -1, PR = -1;
 	auto Tri = [&S, &Face](int32 A, int32 B, int32 C)
@@ -1206,7 +1209,7 @@ void AddWeepingStrand(FSection& Wood, FSection& Leaves, FProcRandom& Rng, const 
 		C.Add(MakeColor(LerpColor(Bark, Light.Tint, 0.5f), 0.55f + 0.4f * s));
 	}
 	AddTube(Wood, P, R, C, 4);
-	const int32 N = FMath::Max(6, int32(Length / 5.5f));
+	const int32 N = FMath::Max(6, int32(Length / (5.5f * GLeafSpacing)));
 	FLeafLight Here = Light;
 	for (int32 i = 1; i <= N; ++i)
 	{
@@ -2303,6 +2306,13 @@ struct FTreeStyle
 	int32 Fruit = 0;          // 1 apples, 2 cherries, 3 olives (with their blossom first)
 	float Buttress = 0.f;     // 0..1: buttress roots (rainforest trees)
 	bool bDeciduous = false;  // loses its leaves in autumn: each leaf is tagged for the seasons (see FProcModelSection::TagParts)
+	// (The species' trees, ProcSpeciesModels.inl.)
+	float Gnarl = 0.f;        // 0..1: crooked, kinked limbs (oaks, olives)
+	float CutZ = 0.f;         // above 0: the trunk below this height and the roots are its foot (tagged 4, see FProcModel::Sockets)
+	int32 FruitShape = 0;     // Fruit 4: an EPlantFruit, with its colour and size
+	FLinearColor FruitCol = FLinearColor(0.5f, 0.05f, 0.03f);
+	float FruitCm = 4.f;
+	FLinearColor PetalCol = FLinearColor::Black; // (black: no blossom)
 };
 
 /** A trunk, limb or twig: the points down its middle and how thick it is there. */
@@ -2354,6 +2364,11 @@ void AddLimb(FSection& S, const FWood& W, const TArray<FColor>& Colors, int32 Si
  */
 void AddPetalRing(FSection& S, FProcRandom& Rng, const FVector& At, const FVector& Facing, int32 Petals, float PetalLen, float PetalWidth,
 	const FLinearColor& PetalCol, float Cup);
+/**
+ * A trunk with a foot of its own (ProcSpeciesModels.inl): the tube (W, C) with a ring added at CutZ, and its roots; the
+ * rings below the cut and the roots are tagged 4 about the cut's centre, and the cut is the model's BoleCut socket.
+ */
+void AddCutTrunk(FProcModel& M, FProcRandom& Rng, FWood& W, TArray<FColor>& C, int32 Sides, const FLinearColor& RootBark, float Buttress, float CutZ);
 
 struct FTreeBuilder
 {
@@ -2446,11 +2461,17 @@ struct FTreeBuilder
 		const FVector N1 = AnyPerpendicular((To - A).GetSafeNormal());
 		const FVector N2 = FVector::CrossProduct((To - A).GetSafeNormal(), N1);
 		const float P1 = Rng.Range(0.f, 2.f * PI), P2 = Rng.Range(0.f, 2.f * PI);
+		const float Crook = 1.f + 2.f * St.Gnarl;
 		for (int32 k = 0; k <= Rings; ++k)
 		{
 			const float t = float(k) / Rings;
-			const double Off = Wobble * L * FMath::Sin(PI * t);
-			const FVector Q = A * ((1 - t) * (1 - t)) + B * (2 * (1 - t) * t) + To * (t * t) + N1 * (Off * FMath::Sin(t * 6.f + P1)) + N2 * (Off * FMath::Sin(t * 5.f + P2));
+			const double Off = Wobble * Crook * L * FMath::Sin(PI * t);
+			FVector Q = A * ((1 - t) * (1 - t)) + B * (2 * (1 - t) * t) + To * (t * t) + N1 * (Off * FMath::Sin(t * 6.f + P1)) + N2 * (Off * FMath::Sin(t * 5.f + P2));
+			if (St.Gnarl > 0.f && k > 0 && k < Rings)
+			{
+				// Kinks: a gnarled limb changes its mind every so often.
+				Q += (N1 * Rng.Range(-1.f, 1.f) + N2 * Rng.Range(-1.f, 1.f)) * (St.Gnarl * L * 0.035f * FMath::Sin(PI * t));
+			}
 			const float Collar = FMath::Max(0.f, 1.f - t / 0.2f); // it swells where it joins the wood it grows from
 			W.P.Add(Q);
 			W.R.Add(R0 * FMath::Lerp(1.f, EndFrac, FMath::Pow(t, 0.85f)) * (1.f + 0.4f * Collar * Collar));
@@ -2498,10 +2519,19 @@ struct FTreeBuilder
 				W.P.Add(Axis(Z) + Up * Z + ForkDir * (FMath::Max(0.f, Z - ZFork) * TanA));
 				const float Taper = FMath::Lerp(1.f, St.TrunkEnd, FMath::Pow(t, St.TrunkTaper));
 				W.R.Add(FMath::Max(Trunk * Taper * (bFork && Z > ZFork ? 0.86f : 1.f), FMath::Min(2.2f, Trunk * 0.5f)));
-				C.Add(WoodColor(Z, 0, t * 0.14f));
+				C.Add(WoodColor(Z, 0, St.CutZ > 0.f ? FMath::Max(0.f, (Z - St.CutZ) / FMath::Max(TopZ - St.CutZ, 1.f)) * 0.14f : t * 0.14f));
 			}
-			AddLimb(M.Sections[0], W, C, 14);
-			AddTreeRoots(M.Sections[0], Rng, W.P, W.R, St.BarkPattern == 1 ? FLinearColor(0.10f, 0.09f, 0.08f) : Bark, St.Buttress);
+			const FLinearColor RootBark = St.BarkPattern == 1 ? FLinearColor(0.10f, 0.09f, 0.08f) : Bark;
+			if (St.CutZ > 0.f)
+			{
+				// (A trunk that divides keeps its cut below where the second one leaves it.)
+				AddCutTrunk(M, Rng, W, C, 14, RootBark, St.Buttress, bFork ? FMath::Min(St.CutZ, ZFork - 70.f) : St.CutZ);
+			}
+			else
+			{
+				AddLimb(M.Sections[0], W, C, 14);
+				AddTreeRoots(M.Sections[0], Rng, W.P, W.R, RootBark, St.Buttress);
+			}
 		}
 		if (bFork)
 		{
@@ -2770,8 +2800,15 @@ struct FTreeBuilder
 	 * Blossom (tagged 2) and fruit (tagged 3) at the spots: the material opens the blossom in late spring, then swaps it
 	 * for small green fruit that swell and ripen through the summer and drop in the autumn.
 	 */
+	void AddSpeciesFruit(FSection& Leaves, const TArray<FSpot>& Spots);
+
 	void AddBlossomAndFruit(FSection& Leaves, const TArray<FSpot>& Spots)
 	{
+		if (St.Fruit == 4)
+		{
+			AddSpeciesFruit(Leaves, Spots);
+			return;
+		}
 		if (St.Fruit == 3)
 		{
 			AddOliveBlossomAndFruit(Leaves, Spots);
@@ -2889,6 +2926,11 @@ struct FConiferStyle
 	FLinearColor Bark = FLinearColor(0.15f, 0.085f, 0.055f); // (a spruce's: red-brown wood)
 	FLinearColor Inner = FLinearColor(0.026f, 0.058f, 0.026f), Outer = FLinearColor(0.065f, 0.13f, 0.042f);
 	float Snow = 0.f;                    // share of its twigs with snow on them
+	// (The species' trees, ProcSpeciesModels.inl.)
+	float Scale = 1.f;                   // twigs, needles and the gaps between them this much bigger (big trees on a triangle budget)
+	float CutZ = 0.f;                    // above 0: the trunk below this and the roots are its foot (see FTreeStyle::CutZ)
+	bool bDeciduous = false;             // larches: each needle is tagged as a leaf
+	float TopShare = 1.f;                // how far up the trunk goes (1 = to the top)
 };
 
 /** One branch: wood along the middle, twigs of needles out to either side of it, longest near the trunk. */
@@ -2944,21 +2986,21 @@ void AddConiferBranch(FProcModel& M, FProcRandom& Rng, const FConiferStyle& St, 
 		const float s = FMath::Lerp(St.bFlatTop ? 0.2f : 0.08f, 0.97f, (k + Rng.Range(0.2f, 0.8f)) / N);
 		const FVector P = At(s);
 		const FVector T = (At(FMath::Min(s + 0.04f, 1.f)) - At(FMath::Max(s - 0.04f, 0.f))).GetSafeNormal();
-		const float Len = FMath::Clamp(Length * St.TwigShare * FMath::Pow(1.f - s, 0.75f) * FMath::Min(1.f, s * 3.5f + 0.35f) + 12.f, 12.f, 75.f);
+		const float Len = FMath::Clamp(Length * St.TwigShare * FMath::Pow(1.f - s, 0.75f) * FMath::Min(1.f, s * 3.5f + 0.35f) + 12.f * St.Scale, 12.f * St.Scale, 75.f * St.Scale);
 		for (int32 Sign = -1; Sign <= 1; Sign += 2)
 		{
 			const FVector Along = (T * Rng.Range(0.5f, 0.75f) + Side * (Sign * 0.85f) - Up * Rng.Range(0.f, 0.2f)).GetSafeNormal();
 			const float L = Len * Rng.Range(0.8f, 1.15f);
-			Twig(P, Along, L, Sign * Rng.Range(0.05f, 0.5f), s, L > 26.f);
-			if (L > 34.f)
+			Twig(P, Along, L, Sign * Rng.Range(0.05f, 0.5f), s, L > 26.f * St.Scale);
+			if (L > 34.f * St.Scale)
 			{
 				// A long one has twigs of its own.
-				const int32 Subs = int32(L / 20.f);
+				const int32 Subs = int32(L / (20.f * St.Scale));
 				for (int32 q = 1; q <= Subs; ++q)
 				{
 					const float w = float(q) / (Subs + 1);
 					const FVector SubOut = (Along * 0.65f + T * ((q % 2) ? 0.8f : -0.8f) - Up * Rng.Range(0.f, 0.25f)).GetSafeNormal();
-					Twig(P + Along * (L * w), SubOut, FMath::Max(L * 0.5f * (1.f - w * 0.6f), 11.f), Rng.Range(-0.4f, 0.4f), s, false);
+					Twig(P + Along * (L * w), SubOut, FMath::Max(L * 0.5f * (1.f - w * 0.6f), 11.f * St.Scale), Rng.Range(-0.4f, 0.4f), s, false);
 				}
 			}
 		}
@@ -2966,10 +3008,10 @@ void AddConiferBranch(FProcModel& M, FProcRandom& Rng, const FConiferStyle& St, 
 		if (k % 3 == 0)
 		{
 			Twig(P, (T * 0.55f - Up * 0.8f + Side * Rng.Range(-0.5f, 0.5f)).GetSafeNormal(), FMath::Min(Len * 0.8f, St.Hang), Rng.Range(-1.2f, 1.2f), s * 0.6f, false);
-			Twig(P, (T * 0.9f + Up * 0.3f + Side * Rng.Range(-0.3f, 0.3f)).GetSafeNormal(), FMath::Min(Len * 0.5f, 18.f), Rng.Range(-0.8f, 0.8f), s, false);
+			Twig(P, (T * 0.9f + Up * 0.3f + Side * Rng.Range(-0.3f, 0.3f)).GetSafeNormal(), FMath::Min(Len * 0.5f, 18.f * St.Scale), Rng.Range(-0.8f, 0.8f), s, false);
 		}
 	}
-	Twig(At(0.94f), (At(1.f) - At(0.94f)).GetSafeNormal(), 20.f, 0.f, 1.f, true);
+	Twig(At(0.94f), (At(1.f) - At(0.94f)).GetSafeNormal(), 20.f * St.Scale, 0.f, 1.f, true);
 }
 
 FProcModel ConiferTree(const FConiferStyle& St, uint32 Seed)
@@ -3000,15 +3042,24 @@ FProcModel ConiferTree(const FConiferStyle& St, uint32 Seed)
 		W.P = { FVector(0, 0, -60), FVector(0, 0, 25), FVector(0, 0, 80) };
 		W.R = { Trunk * 1.7f, Trunk * 1.28f, Trunk };
 		C = { MakeColor(Bark * 0.8f, 0.f), MakeColor(Bark * 0.9f, 0.f), MakeColor(Bark, 0.f) };
-		for (int32 k = 1; k <= 10; ++k)
+		const int32 TrunkRings = St.CutZ > 0.f ? 16 : 10;
+		for (int32 k = 1; k <= TrunkRings; ++k)
 		{
-			const float t = k / 10.f;
-			W.P.Add(TrunkAt(FMath::Lerp(80.f, H, t)));
+			const float t = float(k) / TrunkRings;
+			const float Zk = FMath::Lerp(80.f, H, t);
+			W.P.Add(TrunkAt(Zk));
 			W.R.Add(FMath::Max(Trunk * FMath::Lerp(1.f, 0.05f, FMath::Pow(t, St.bFlatTop ? 1.2f : 0.95f)), 1.5f));
-			C.Add(MakeColor(Bark * Rng.Range(0.88f, 1.1f), t * 0.2f));
+			C.Add(MakeColor(Bark * Rng.Range(0.88f, 1.1f), St.CutZ > 0.f ? FMath::Max(0.f, (Zk - St.CutZ) / FMath::Max(H - St.CutZ, 1.f)) * 0.2f : t * 0.2f));
 		}
-		AddLimb(M.Sections[0], W, C, 12);
-		AddTreeRoots(M.Sections[0], Rng, W.P, W.R, Bark);
+		if (St.CutZ > 0.f)
+		{
+			AddCutTrunk(M, Rng, W, C, 12, Bark, 0.f, St.CutZ);
+		}
+		else
+		{
+			AddLimb(M.Sections[0], W, C, 12);
+			AddTreeRoots(M.Sections[0], Rng, W.P, W.R, Bark);
+		}
 		FVector D;
 		float R1 = 0.f;
 		FProcModel::FCapsule Cap;
@@ -3048,6 +3099,10 @@ FProcModel ConiferTree(const FConiferStyle& St, uint32 Seed)
 		const FColor C = MakeColor(LerpColor(Inner, Outer, 0.8f), 0.5f);
 		AddNeedleTwig(M.Sections[1], Rng, TrunkAt(H * 0.97f), Along, AnyPerpendicular(Along), H * 0.03f + 24.f, St.NeedleLen, (Up + Out).GetSafeNormal(), C, C,
 			MakeColor(Bark, 0.5f), St.Needles, St.NeedleWidth, St.NeedleGap);
+	}
+	if (St.bDeciduous)
+	{
+		M.Sections[1].TagParts(0, 1, Rng.NextUInt());
 	}
 	return M;
 }
@@ -4854,3 +4909,6 @@ FProcModel ProcPlants::FieldStone(uint32 Seed)
 	Raw.Emit(M.Sections[0], 0.06f);
 	return M;
 }
+
+// The species' own models (they use the helpers above).
+#include "ProcSpeciesModels.inl"

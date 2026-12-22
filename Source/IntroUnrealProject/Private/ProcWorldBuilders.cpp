@@ -1,5 +1,6 @@
 #include "ProcWorldBuilders.h"
 #include "ProcForest.h"
+#include "ProcPlantPlacement.h"
 #include "OceanCalendar.h"
 #include "OceanSettlements.h"
 
@@ -800,6 +801,19 @@ namespace ProcWorldBuild
 	static void BuildFoliageCellUncleared(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,
 		float DensityScale, FProcFoliageCell& OutCell, const FProcFoliageType* Parent, int32 ParentIndex, int32 ParentVariants)
 	{
+		// The species table's plants go by their species (ProcPlantPlacement.h).
+		if (ProcPlantPlacement::IsSpeciesRow(Type))
+		{
+			if (Type.Child != EProcFoliageChild::None)
+			{
+				ProcPlantPlacement::BuildChildCell(Gen, Type, NumVariants, Cell, OutCell, Parent ? ParentIndex : INDEX_NONE);
+			}
+			else
+			{
+				ProcPlantPlacement::BuildCell(Gen, Type, TypeIndex, NumVariants, Cell, DensityScale, OutCell);
+			}
+			return;
+		}
 		if (Type.Child != EProcFoliageChild::None)
 		{
 			if (Parent)
@@ -843,7 +857,7 @@ namespace ProcWorldBuild
 			return;
 		}
 		// And each kind in its own climate.
-		const bool bClimate = ProcForest::HasClimate(Type.MinTempC, Type.MaxTempC, Type.bNorthOnly);
+		const bool bClimate = ProcForest::HasClimate(Type.MinTempC, Type.MaxTempC);
 		FProcRandom Rng(FProcNoise::Hash(uint32(Gen.GetSettings().Seed), uint32(Cell.X), uint32(Cell.Y), uint32(TypeIndex) * 7919u + 17u));
 
 		// A stand of a few variants per cell (or all of them).
@@ -903,7 +917,7 @@ namespace ProcWorldBuild
 				{
 					continue;
 				}
-				if (bClimate && FMath::Frac(Rh * 7.31f + Rw * 3.7f) >= ProcForest::ClimateFit(Gen, Type.MinTempC, Type.MaxTempC, Type.bNorthOnly, X, Hm))
+				if (bClimate && FMath::Frac(Rh * 7.31f + Rw * 3.7f) >= ProcForest::ClimateFit(Gen, Type.MinTempC, Type.MaxTempC, X, Hm))
 				{
 					continue;
 				}

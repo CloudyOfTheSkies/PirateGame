@@ -3,6 +3,7 @@
 #if WITH_EDITOR
 
 #include "ProcPlantMeshes.h"
+#include "ProcPlantSpecies.h"
 #include "ProcTextures.h"
 #include "OceanWaves.h"
 #include "OceanRainField.h"
@@ -23,6 +24,7 @@
 #include "Misc/FeedbackContext.h"
 
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshSocket.h"
 #include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
 #include "StaticMeshAttributes.h"
@@ -1915,8 +1917,11 @@ return col * Night / max(Exposure, 1e-6) * 0.12;
  * different: a warmer or cooler, lighter or darker colour, now and then one already turning, and a gentle lean or
  * bend of the whole tree in its own direction.
  */
+#include "OceanPlantMaterial.inl"
+
 UMaterial* BuildVegetationMaterial(UTexture2D* NeutralDetail, UTexture2D* FlatNormal)
 {
+	GPlants = BuildPlantCollection();
 	UMaterial* M = BeginMaterial(TEXT("M_OW_Vegetation"));
 	M->SetShadingModel(MSM_TwoSidedFoliage);
 	M->MaxWorldPositionOffsetDisplacement = 300.f;
@@ -1934,7 +1939,21 @@ UMaterial* BuildVegetationMaterial(UTexture2D* NeutralDetail, UTexture2D* FlatNo
 	DetailN->SamplerType = SAMPLERTYPE_Normal;
 	DetailN->Coordinates.Connect(0, UV);
 	UMaterialExpression* Strength = G.Scalar(TEXT("DetailStrength"), 0.f);
-	UMaterialExpression* Random = G.Add<UMaterialExpressionPerInstanceRandom>();
+	// Each plant's own random number: a tree's from its custom data 3 (so its own trunk near the player, a mesh of its
+	// own, can match it: see OceanNearTrunks), that trunk's from its UV3, anything else the instance's.
+	UMaterialExpression* Unique = G.Scalar(TEXT("Unique"), 0.f);
+	auto* UV3 = G.Add<UMaterialExpressionTextureCoordinate>();
+	UV3->CoordinateIndex = 3;
+	auto* TreeRand = G.Add<UMaterialExpressionPerInstanceCustomData>();
+	TreeRand->DataIndex = 3;
+	UMaterialExpression* Random = G.Custom(TEXT("Tree random"), TEXT("return Unique > 0.5 ? frac(U3.x) : (CD3 > 0.0 ? CD3 : PIR);"), CMOT_Float1, {
+		{ TEXT("Unique"), Unique },
+		{ TEXT("U3"), UV3 },
+		{ TEXT("CD3"), TreeRand },
+		{ TEXT("PIR"), G.Add<UMaterialExpressionPerInstanceRandom>() },
+	});
+	auto* RandomPS = G.Add<UMaterialExpressionVertexInterpolator>();
+	RandomPS->Input.Connect(0, Random);
 	// The seasons. SeasonKind: 0 none, 1 leaves that fall (a share of the plants, EvergreenShare, keep theirs), 2 grass,
 	// 3 flowers, 4 a fruit tree's leaves, blossom and fruit, 5 fruit on the ground, 6 pinecones, 7 evergreen leaves,
 	// 8 an evergreen fruit tree (an olive: its leaves stay all year, its blossom and fruit come and go as a fruit tree's).
@@ -2000,7 +2019,7 @@ return c;
 )"), CMOT_Float3, {
 		{ TEXT("VC"), VC, 0 },
 		{ TEXT("WP"), G.WorldPos() },
-		{ TEXT("R"), Random },
+		{ TEXT("R"), RandomPS },
 		{ TEXT("Detail"), Detail },
 		{ TEXT("DetailStrength"), Strength },
 		{ TEXT("Tint"), G.Vector(TEXT("Tint"), FLinearColor(1.f, 1.f, 1.f)) },
@@ -2044,6 +2063,16 @@ return normalize(lerp(float3(0.0, 0.0, 1.0), N, DetailStrength)) * Sided;
 	LocalWS->TransformSourceType = TRANSFORMSOURCE_Instance;
 	LocalWS->TransformType = TRANSFORM_World;
 	LocalWS->Input.Connect(0, LocalPos);
+	// Where a tree's own trunk is cut off its model (custom data 2, model cm; 0: it has none), the same in world space
+	// from its base, and how far from the camera the trees have their own trunks up (OceanNearTrunks).
+	auto* CutZ = G.Add<UMaterialExpressionPerInstanceCustomData>();
+	CutZ->DataIndex = 2;
+	UMaterialExpressionCustom* CutUp = G.Custom(TEXT("Cut point"), TEXT("return float3(0.0, 0.0, max(Cut, 0.0));"), CMOT_Float3, { { TEXT("Cut"), CutZ } });
+	auto* CutWS = G.Add<UMaterialExpressionTransform>();
+	CutWS->TransformSourceType = TRANSFORMSOURCE_Instance;
+	CutWS->TransformType = TRANSFORM_World;
+	CutWS->Input.Connect(0, CutUp);
+	UMaterialExpression* TrunkReady = PlantParam(G, TEXT("TrunkReady"));
 	// The seasons' shape: leaves, blossom and fruit shrink to their stalks when they are not out (and the material is
 	// opaque, so that is how they go), and flowers, fruit and pinecones on the ground sink into it out of season.
 	UMaterialExpressionCustom* SeasonShape = G.Custom(TEXT("Seasons: what is out"), TEXT(R"(
@@ -2054,7 +2083,7 @@ float3 pivot = float3(Pivot.x, Pivot.y, Part.x);
 float3 off = float3(0.0, 0.0, 0.0);
 Sink = 0.0;
 bool keeps = frac(R * 61.7) < Evergreen;
-if (((kind == 1.0 || kind == 4.0) && !keeps && tag > 0.5) || (kind == 8.0 && tag > 1.5))
+if (((kind == 1.0 || kind == 4.0) && !keeps && tag > 0.5 && tag < 3.5) || (kind == 8.0 && tag > 1.5 && tag < 3.5))
 {
 	float own = frac(R * 5.3); // (each tree a little ahead or behind the others)
 	float g = 1.0;
@@ -2065,7 +2094,8 @@ if (((kind == 1.0 || kind == 4.0) && !keeps && tag > 0.5) || (kind == 8.0 && tag
 }
 else if (kind == 3.0)
 {
-	float a = frac(R * 7.77) < 0.4 ? FlowersEarly : FlowersLate;
+	// (Spring flowers early, summer flowers late; FlowerTime -1: some of each.)
+	float a = FlowerTime < -0.5 ? (frac(R * 7.77) < 0.4 ? FlowersEarly : FlowersLate) : (FlowerTime < 0.5 ? FlowersEarly : FlowersLate);
 	Sink = 1.0 - saturate((a - frac(R * 3.3) * 0.6) / 0.4);
 }
 else if (kind == 5.0)
@@ -2075,6 +2105,12 @@ else if (kind == 5.0)
 else if (kind == 6.0)
 {
 	Sink = 1.0 - saturate((Cones - frac(R * 3.3) * 0.7) / 0.3);
+}
+// A tree near the player has a trunk of its own (OceanNearTrunks): its model's foot below the cut (tag 4) is drawn in to
+// the cut's middle out of sight. (Each tree decides by its base's distance, as its own trunk does.)
+if (tag > 3.5 && Cut > 0.5 && length(Rel - LW) < Ready)
+{
+	off = pivot - LP;
 }
 return off;
 )"), CMOT_Float3, {
@@ -2092,6 +2128,11 @@ return off;
 		{ TEXT("FlowersEarly"), G.Weather(TEXT("FlowersEarly")) },
 		{ TEXT("FlowersLate"), G.Weather(TEXT("FlowersLate")) },
 		{ TEXT("Cones"), G.Weather(TEXT("Cones")) },
+		{ TEXT("FlowerTime"), G.Scalar(TEXT("FlowerTime"), -1.f) },
+		{ TEXT("Cut"), CutZ },
+		{ TEXT("Rel"), G.WorldPos(WPT_CameraRelativeNoOffsets) },
+		{ TEXT("LW"), LocalWS },
+		{ TEXT("Ready"), TrunkReady },
 	}, { { TEXT("Sink"), CMOT_Float1 } });
 	auto* SeasonWS = G.Add<UMaterialExpressionTransform>();
 	SeasonWS->TransformSourceType = TRANSFORMSOURCE_Instance;
@@ -2104,6 +2145,15 @@ return off;
 	SlopeY->DataIndex = 1;
 
 	UMaterialExpressionCustom* Wind = G.Custom(TEXT("Wind and current sway, per-tree bend"), TEXT(R"(
+// A tree's own trunk near the player (Unique: a mesh of its own, see OceanNearTrunks) shows only while its tree's base
+// is nearer the camera than Ready, and the model's foot only while it is not. U1.xy, U2.x: the vertex from its tree's base.
+float3 toBase = Unique > 0.5 ? float3(U1.xy, U2.x) : LW;
+bool own = length(Rel - toBase) < Ready;
+if (Unique > 0.5)
+{
+	return own ? float3(0.0, 0.0, 0.0) : -toBase;
+}
+float cut = max(Cut, 0.0);
 float ph = (P.x * 3.0 + P.y * 2.0) * 6.2831853;
 // Above the sea the weather's wind: its direction, its strength (WindAmp 1 is a moderate breeze) and its gusts,
 // rolling across the land. Under the sea the plants keep the slow sway of the current.
@@ -2117,8 +2167,8 @@ float flutter = sin(t * 6.7 + (P.x * 997.0 + P.y * 761.0 + P.z * 613.0) * 6.2831
 float2 wd = lerp(WindDir.xy, float2(1.0, 0.35), under);
 float3 dir = normalize(float3(wd, 0.0) + float3(1e-4, 0.0, 0.0));
 float3 side = float3(-dir.y, dir.x, 0.0);
-// Each tree grows with its own gentle bend: more the higher up, in a direction of its own.
-float h = max(LP.z, 0.0) / 1000.0;
+// Each tree grows with its own gentle bend: more the higher up, in a direction of its own (from where its own trunk ends).
+float h = max(LP.z - cut, 0.0) / 1000.0;
 float ang = frac(R * 3.71) * 6.2831853;
 float bendAmt = min(Bend * (0.3 + 0.7 * frac(R * 17.3)) * h * h, 180.0);
 float3 bend = float3(cos(ang), sin(ang), 0.0) * bendAmt;
@@ -2131,7 +2181,8 @@ float shrink = ShrinkEnd > ShrinkStart ? saturate((length(Rel) - ShrinkStart) / 
 // into) nor far away, where the plants stop moving.
 if (Warp > 0.0)
 {
-	float wh = smoothstep(230.0, 1100.0, LW.z);
+	float w0 = max(CutW.z, 230.0);
+	float wh = smoothstep(w0, w0 + 870.0, LW.z);
 	float3 rr = frac(R * float3(5.17, 11.31, 23.9));
 	float tw = (rr.x - 0.5) * 1.1 * wh;
 	float2 q = LW.xy;
@@ -2144,7 +2195,8 @@ if (Warp > 0.0)
 }
 // On a slope the foot of a tree leans to the lie of the land, so its roots lie along the ground all the way round it
 // (the bark near the ground only: A, the sway, is nothing there).
-float foot = saturate(1.0 - A * 8.0) * (1.0 - smoothstep(80.0, 260.0, LW.z));
+// (Not when the tree's own trunk is up: that follows the ground itself.)
+float foot = saturate(1.0 - A * 8.0) * (1.0 - smoothstep(80.0, 260.0, LW.z)) * (own && cut > 0.5 ? 0.0 : 1.0);
 offset.z += clamp(LW.x * SlopeX + LW.y * SlopeY, -220.0, 220.0) * foot;
 // The seasons: leaves drawn in to their stalks, and things on the ground sunk into it, out of season.
 offset += Season;
@@ -2176,6 +2228,12 @@ return offset * (1.0 - shrink) - LZ * shrink;
 		{ TEXT("Gust"), G.Weather(TEXT("Gust")) },
 		{ TEXT("Season"), SeasonWS },
 		{ TEXT("Sink"), SeasonShape, 1 },
+		{ TEXT("Unique"), Unique },
+		{ TEXT("U1"), PivotUV },
+		{ TEXT("U2"), PartUV },
+		{ TEXT("Cut"), CutZ },
+		{ TEXT("CutW"), CutWS },
+		{ TEXT("Ready"), TrunkReady },
 	});
 	G.Data()->BaseColor.Connect(0, Surface);
 	G.Data()->SubsurfaceColor.Connect(1, Surface);
@@ -2357,6 +2415,8 @@ struct FMeshOptions
 	bool bPreserveArea = false;
 	float DistanceFieldScale = 1.f;
 	bool bComplexCollision = false; // collide with the triangles themselves (wrecks you can swim into)
+	bool bOwnTangents = false;      // tangents from the UVs here, not MikkTSpace in the build (many seconds a tree)
+	int32 MaxCards = -1;            // Lumen's surface cache cards (-1: the engine's usual)
 };
 
 UStaticMesh* MakeMesh(const FString& Name, const FProcModel& Model, const TArray<UMaterialInterface*>& Materials, const FMeshOptions& Opt)
@@ -2406,6 +2466,43 @@ UStaticMesh* MakeMesh(const FString& Name, const FProcModel& Model, const TArray
 			Colors[I] = FVector4f(FLinearColor::FromSRGBColor(Sec.Colors[v]));
 			Instances[v] = I;
 		}
+		if (Opt.bOwnTangents)
+		{
+			// Each vertex's tangent runs along its texture's U, from the triangles round it.
+			TArray<FVector3f> Tu, Tv;
+			Tu.SetNumZeroed(Sec.Positions.Num());
+			Tv.SetNumZeroed(Sec.Positions.Num());
+			for (int32 t = 0; t + 2 < Sec.Indices.Num(); t += 3)
+			{
+				const int32 Corner[3] = { Sec.Indices[t], Sec.Indices[t + 1], Sec.Indices[t + 2] };
+				const FVector3f E1 = Sec.Positions[Corner[1]] - Sec.Positions[Corner[0]], E2 = Sec.Positions[Corner[2]] - Sec.Positions[Corner[0]];
+				const FVector2f D1 = Sec.UVs[Corner[1]] - Sec.UVs[Corner[0]], D2 = Sec.UVs[Corner[2]] - Sec.UVs[Corner[0]];
+				const float Det = D1.X * D2.Y - D2.X * D1.Y;
+				if (FMath::Abs(Det) < 1e-9f)
+				{
+					continue;
+				}
+				const FVector3f U = (E1 * D2.Y - E2 * D1.Y) / Det, V = (E2 * D1.X - E1 * D2.X) / Det;
+				for (const int32 k : Corner)
+				{
+					Tu[k] += U;
+					Tv[k] += V;
+				}
+			}
+			TVertexInstanceAttributesRef<FVector3f> Tangents = Attr.GetVertexInstanceTangents();
+			TVertexInstanceAttributesRef<float> Signs = Attr.GetVertexInstanceBinormalSigns();
+			for (int32 v = 0; v < Sec.Positions.Num(); ++v)
+			{
+				const FVector3f N = Sec.Normals[v];
+				FVector3f T = (Tu[v] - N * FVector3f::DotProduct(N, Tu[v])).GetSafeNormal();
+				if (T.IsNearlyZero())
+				{
+					T = FVector3f::CrossProduct(N, FMath::Abs(N.Z) < 0.9f ? FVector3f::ZAxisVector : FVector3f::XAxisVector).GetSafeNormal();
+				}
+				Tangents[Instances[v]] = T;
+				Signs[Instances[v]] = FVector3f::DotProduct(FVector3f::CrossProduct(N, T), Tv[v]) < 0.f ? -1.f : 1.f;
+			}
+		}
 		for (int32 t = 0; t + 2 < Sec.Indices.Num(); t += 3)
 		{
 			const int32 A = Sec.Indices[t], B = Sec.Indices[t + 1], C = Sec.Indices[t + 2];
@@ -2422,7 +2519,11 @@ UStaticMesh* MakeMesh(const FString& Name, const FProcModel& Model, const TArray
 	SM->SetNumSourceModels(1);
 	FStaticMeshSourceModel& Src = SM->GetSourceModel(0);
 	Src.BuildSettings.bRecomputeNormals = false;
-	Src.BuildSettings.bRecomputeTangents = true;
+	Src.BuildSettings.bRecomputeTangents = !Opt.bOwnTangents;
+	if (Opt.MaxCards >= 0)
+	{
+		Src.BuildSettings.MaxLumenMeshCards = Opt.MaxCards;
+	}
 	Src.BuildSettings.bUseMikkTSpace = true;
 	Src.BuildSettings.bGenerateLightmapUVs = false;
 	Src.BuildSettings.bRemoveDegenerates = true;
@@ -2466,6 +2567,18 @@ UStaticMesh* MakeMesh(const FString& Name, const FProcModel& Model, const TArray
 	Body->CollisionTraceFlag = Opt.bComplexCollision ? CTF_UseComplexAsSimple : CTF_UseSimpleAsComplex;
 	Body->InvalidatePhysicsData();
 	Body->CreatePhysicsMeshes();
+
+	// Named points the game reads back (where a tree's own trunk is cut off, for the one-off trunks near the player).
+	SM->Sockets.Reset();
+	for (const FProcModelSocket& PS : Model.Sockets)
+	{
+		UStaticMeshSocket* Socket = NewObject<UStaticMeshSocket>(SM);
+		Socket->SocketName = PS.Name;
+		Socket->RelativeLocation = PS.Location;
+		Socket->RelativeRotation = PS.Rotation;
+		Socket->RelativeScale = PS.Scale;
+		SM->AddSocket(Socket);
+	}
 
 	SM->PostEditChange();
 	UE_LOG(LogOceanWorldBuild, Display, TEXT("Mesh %s: %d triangles, nanite %d, bounds %s, collision shapes %d"), *Name, Model.NumTriangles(),
@@ -3115,6 +3228,8 @@ void EnsureInstancedUsage(UStaticMesh* Mesh)
 	}
 }
 
+#include "OceanPlantAssets.inl"
+
 } // namespace
 
 bool BuildGround()
@@ -3246,8 +3361,13 @@ bool BuildSeasons(const FString& OnlyTrees)
 	MakeSeasonMaterials(Veg);
 	SetSeasonKinds();
 	BuildSeasonProps(true);
-	const TArray<UStaticMesh*> Bushes = BuildBushes();
-	const bool bOk = UpdateLevelFoliage(BuildTrees(OnlyTrees.IsEmpty() ? FString(TEXT("None")) : OnlyTrees), Bushes);
+	// The species table's plants (their models only of the species named: -TreeModels builds them side by side).
+	BuildPlantMaterials(Veg);
+	if (!OnlyTrees.IsEmpty())
+	{
+		BuildSpeciesModels(OnlyTrees, false, false, 0, 1);
+	}
+	const bool bOk = UpdateLevelPlants();
 	if (GShaderCompilingManager)
 	{
 		GShaderCompilingManager->FinishAllCompilation();
@@ -3257,8 +3377,45 @@ bool BuildSeasons(const FString& OnlyTrees)
 
 bool BuildTreeModels(const FString& OnlyTrees, int32 First, bool bBareOnly)
 {
-	BuildTrees(OnlyTrees, First, true, bBareOnly);
+	// The species table's models (First: as -Shard=i/n, see BuildPlantModels).
+	return BuildPlantModels(OnlyTrees, bBareOnly, false, 0, 1);
+}
+
+bool BuildPlantModels(const FString& Only, bool bBareOnly, bool bMissingOnly, int32 Shard, int32 Shards)
+{
+	BuildSpeciesModels(Only, bBareOnly, bMissingOnly, Shard, FMath::Max(Shards, 1));
 	return true;
+}
+
+bool BuildPlants()
+{
+	// Only the plants: their collection and material, the trees' and the plants' instances, and their rows in the level.
+	GWeather = LoadAsset<UMaterialParameterCollection>(*(FString(MaterialDir) / TEXT("MPC_OW_Weather.MPC_OW_Weather")));
+	auto Tex = [](const FString& Name) { return LoadAsset<UTexture2D>(*(FString(TextureDir) / Name + TEXT(".") + Name)); };
+	UTexture2D* NeutralDetail = Tex(TEXT("T_OW_DetailNeutral"));
+	UTexture2D* FlatNormal = Tex(TEXT("T_OW_FlatNormal"));
+	if (!GWeather || !NeutralDetail || !FlatNormal)
+	{
+		UE_LOG(LogOceanWorldBuild, Error, TEXT("Plants build: the weather collection or some textures are missing (run -Build once first)"));
+		return false;
+	}
+	UMaterial* Veg = BuildVegetationMaterial(NeutralDetail, FlatNormal);
+	BuildTreeMaterials(Veg);
+	MakeSeasonMaterials(Veg);
+	BuildPlantMaterials(Veg);
+	const bool bOk = UpdateLevelPlants();
+	if (GShaderCompilingManager)
+	{
+		GShaderCompilingManager->FinishAllCompilation();
+	}
+	if (const FMaterialResource* Res = Veg->GetMaterialResource(GMaxRHIShaderPlatform))
+	{
+		for (const FString& Err : Res->GetCompileErrors())
+		{
+			UE_LOG(LogOceanWorldBuild, Error, TEXT("%s: %s"), *Veg->GetName(), *Err);
+		}
+	}
+	return bOk;
 }
 
 bool BuildGrassAndTrees(const FString& OnlyTrees)
@@ -3294,10 +3451,15 @@ bool BuildGrassAndTrees(const FString& OnlyTrees)
 		return false;
 	}
 	BuildTerrainMaterial(SandTex, GrassTex, SoilTex);
-	BuildTreeMaterials(BuildVegetationMaterial(NeutralDetail, FlatNormal));
+	UMaterial* Veg = BuildVegetationMaterial(NeutralDetail, FlatNormal);
+	BuildTreeMaterials(Veg);
 	BuildTurfs();
-	const TArray<UStaticMesh*> Bushes = BuildBushes();
-	const bool bOk = UpdateLevelFoliage(BuildTrees(OnlyTrees), Bushes);
+	BuildPlantMaterials(Veg);
+	if (!OnlyTrees.IsEmpty() && OnlyTrees != TEXT("None"))
+	{
+		BuildSpeciesModels(OnlyTrees, false, false, 0, 1);
+	}
+	const bool bOk = UpdateLevelPlants();
 	if (GShaderCompilingManager)
 	{
 		GShaderCompilingManager->FinishAllCompilation();
@@ -3436,7 +3598,8 @@ bool BuildAll()
 	MakeSeasonMaterials(Veg);
 	SetSeasonKinds();
 	BuildSeasonProps(false);
-	TMap<EProcTreeSpecies, TArray<UStaticMesh*>> Trees = BuildTrees();
+	// (The old tree kinds are no longer built: the species table's plants take their rows over at the end.)
+	TMap<EProcTreeSpecies, TArray<UStaticMesh*>> Trees = BuildTrees(TEXT("None"));
 
 	// Five kinds of stone, three of each.
 	const TCHAR* StoneNames[] = { TEXT("Granite"), TEXT("Slate"), TEXT("Sandstone"), TEXT("Basalt"), TEXT("MossyLimestone") };
@@ -3814,8 +3977,12 @@ bool BuildAll()
 	const FVector Back = FRotator(0.f, SpawnYaw, 0.f).Vector();
 	World->EditorViews[LVT_Perspective] = FLevelViewportInfo(Spawn - Back * 6000.0 + FVector(0, 0, 2500), FRotator(-14.f, SpawnYaw, 0.f), 0.f);
 
-	const bool bSaved = SaveAsset(World);
+	bool bSaved = SaveAsset(World);
 	UE_LOG(LogOceanWorldBuild, Display, TEXT("Level %s: spawn %s yaw %.0f, %d foliage types"), LevelPackage, *Spawn.ToString(), SpawnYaw, Foliage.Num());
+	// The species table's plants: their materials and models, and their rows in place of the old trees'.
+	BuildPlantMaterials(Veg);
+	BuildSpeciesModels(FString(), false, true, 0, 1);
+	bSaved &= UpdateLevelPlants();
 
 	// Shader compile errors show up here rather than only when the level opens.
 	if (GShaderCompilingManager)

@@ -1,7 +1,7 @@
 #include "ProcForest.h"
 
 #include "ProceduralOceanWorld.h"
-#include "Algo/BinarySearch.h"
+#include "ProcPlantSpecies.h"
 
 namespace ProcForest
 {
@@ -12,80 +12,18 @@ namespace ProcForest
 			return float(FProcNoise::Hash(H, A, 0x0F0Eu, 0x57u) & 0xFFFFFFu) / float(0x1000000);
 		}
 
-		/**
-		 * The fractal noise's values, sorted: a value's place among them is how much of the land lies under it, so the
-		 * stands of evergreens cover just the share EvergreenShare asks for. (The noise is spread the same for every seed.)
-		 */
-		const TArray<float>& StandValues()
-		{
-			static const TArray<float> Table = []()
-			{
-				const FProcNoise N(424242);
-				FProcRandom R(0x5EA5u);
-				TArray<float> V;
-				V.Reserve(4096);
-				for (int32 i = 0; i < 4096; ++i)
-				{
-					V.Add(N.Fbm2(R.Unit() * 4000.0 - 2000.0, R.Unit() * 4000.0 - 2000.0, 3));
-				}
-				V.Sort();
-				return V;
-			}();
-			return Table;
-		}
-
-		/** 0..1: how much of the land has a smaller stand noise than V (spread evenly over 0..1). */
-		float StandRank(float V)
-		{
-			const TArray<float>& T = StandValues();
-			return float(Algo::LowerBound(T, V)) / float(T.Num());
-		}
+		/** The layers' spacings, as a share of the canopy's. */
+		constexpr float LayerSpacing[int32(ELayer::Count)] = { 1.f, 0.62f, 0.44f };
 	}
 
-	EKind KindOf(const FProcFoliageType& Type)
+	bool HasClimate(float MinTempC, float MaxTempC)
 	{
-		if (Type.Child != EProcFoliageChild::None || Type.DensityPer100m2 <= 0.f)
-		{
-			return EKind::None;
-		}
-		switch (Type.TreeLife)
-		{
-		case EProcTreeLife::Deciduous:
-		case EProcTreeLife::Fruit:
-		case EProcTreeLife::Evergreen: // (broad-leaved: olives and the rainforest's trees)
-			return EKind::Deciduous;
-		case EProcTreeLife::Conifer:
-			// (The tree table calls every tree that keeps its leaves a conifer, palms and acacias too.)
-			return Type.Name.Contains(TEXT("palm")) || Type.Name.Contains(TEXT("Acacia")) ? EKind::Other : EKind::Evergreen;
-		default:
-			return Type.Name == TEXT("Dead trees") ? EKind::Other : EKind::None;
-		}
+		return MinTempC > -60.f || MaxTempC < 60.f;
 	}
 
-	float EvergreenShareAt(const FProcWorldGenerator& Gen, double Xcm, float HeightM)
+	float ClimateFit(const FProcWorldGenerator& Gen, float MinTempC, float MaxTempC, double Xcm, float HeightM)
 	{
-		// Only in the north, and only where it is colder than temperate: none at 6.5 C and over (the start's latitudes by
-		// the sea), most of the woods at 3 C (high on the slopes there, or the far north), nearly all colder still.
-		if (Gen.GetLatitudeDeg(Xcm) < 0.0)
-		{
-			return 0.f;
-		}
-		const float T = Gen.MeanTempC(Xcm, HeightM);
-		return 0.97f * (1.f - FMath::SmoothStep(FProcWorldGenerator::TemperateMinC - 3.5f, FProcWorldGenerator::TemperateMinC + 0.5f, T));
-	}
-
-	bool HasClimate(float MinTempC, float MaxTempC, bool bNorthOnly)
-	{
-		return bNorthOnly || MinTempC > -60.f || MaxTempC < 60.f;
-	}
-
-	float ClimateFit(const FProcWorldGenerator& Gen, float MinTempC, float MaxTempC, bool bNorthOnly, double Xcm, float HeightM)
-	{
-		if (bNorthOnly && Gen.GetLatitudeDeg(Xcm) < 0.0)
-		{
-			return 0.f;
-		}
-		if (MinTempC <= -60.f && MaxTempC >= 60.f)
+		if (!HasClimate(MinTempC, MaxTempC))
 		{
 			return 1.f;
 		}
@@ -94,33 +32,10 @@ namespace ProcForest
 		return FMath::SmoothStep(MinTempC - Soft, MinTempC + Soft, T) * (1.f - FMath::SmoothStep(MaxTempC - Soft, MaxTempC + Soft, T));
 	}
 
-	bool IsEvergreenSpot(const FProcNoise& Noise, double Xcm, double Ycm, float Share, float Rand)
-	{
-		if (Share <= 0.001f)
-		{
-			return false;
-		}
-		if (Share >= 0.999f)
-		{
-			return true;
-		}
-		// Stands about 150 m across, which spread and join as the ground rises.
-		const float Stand = StandRank(Noise.Fbm2(Xcm / 15000.0 + 71.3, Ycm / 15000.0 - 29.7, 3));
-		return Stand + (Rand - 0.5f) * 0.3f < Share;
-	}
-
 	float SpotsPer100m2(float SpacingM)
 	{
 		// A hard-core pattern thinned from one candidate per (Spacing / sqrt 2)-wide square: (1 - e^-2pi) / (pi d^2).
 		return 100.f * 0.99813f / (PI * FMath::Square(FMath::Max(SpacingM, 0.5f)));
-	}
-
-	float WoodsPer100m2(float TablePer100m2, float TreeCover, float SpacingM, float Fill)
-	{
-		// The thick of the woods gets up to nearly three times what the table says, as far as the spots allow (the spots
-		// are closer than the spacing asked for: see SpotSpacing).
-		const float Boost = 1.f + 1.8f * FMath::SmoothStep(0.3f, 0.8f, TreeCover);
-		return FMath::Min(TablePer100m2 * Boost, Fill * SpotsPer100m2(SpotSpacing(SpacingM)));
 	}
 
 	float SpotSpacing(float SpacingM)
@@ -130,125 +45,184 @@ namespace ProcForest
 
 	float OpenCountry(const FProcWorldSample& Smp)
 	{
-		// Open grassland keeps only a fifth of the trees the table gives it (the odd copse and lone tree), and nothing grows
-		// in a river's bed or a lake.
+		// Open grassland keeps only a fifth of the trees (the odd copse and lone tree), and nothing grows in a river's bed or
+		// a lake.
 		return (1.f - 0.8f * Smp.Weight(EProcBiome::Grassland)) * (1.f - FMath::Clamp(Smp.WaterBed * 2.f, 0.f, 1.f));
+	}
+
+	float Closed(float TreeCover)
+	{
+		return FMath::SmoothStep(0.2f, 0.75f, TreeCover);
+	}
+
+	float FloorLight(float InClosed)
+	{
+		return 1.f - 0.84f * InClosed;
+	}
+
+	float ShadeFit(float Shade, float Light)
+	{
+		// A plant does in the light it gets as well as it stands the shade: a pioneer (0) wants nearly full light, a shade
+		// plant (1) does anywhere (and a little better in the shade, out of the competition).
+		const float Need = 1.f - Shade;
+		return FMath::Clamp(0.15f + (Light - Need * 0.85f) * 2.2f, 0.f, 1.f) * (Shade > 0.75f ? FMath::Lerp(1.f, 0.7f, Light) : 1.f);
+	}
+
+	bool LayerOf(const FProcFoliageType& Type, ELayer& Out)
+	{
+		if (Type.Child != EProcFoliageChild::None || Type.Species.IsEmpty() || Type.DensityPer100m2 <= 0.f)
+		{
+			return false;
+		}
+		const FPlantSpecies* Sp = ProcPlantSpecies::Find(Type.Species);
+		if (!Sp)
+		{
+			return false;
+		}
+		switch (Sp->Layer)
+		{
+		case EPlantLayer::Canopy: Out = ELayer::Canopy; return true;
+		case EPlantLayer::Understorey: Out = ELayer::Understorey; return true;
+		case EPlantLayer::Shrub: Out = ELayer::Shrub; return true;
+		default: return false;
+		}
+	}
+
+	float CanopyPer100m2(float StemsPerHa, const FProcWorldSample& Smp, float SpacingM, float Fill)
+	{
+		const float Spots = SpotsPer100m2(SpotSpacing(SpacingM));
+		return FMath::Min(StemsPerHa * 0.01f, Fill * Spots) * FMath::Lerp(0.12f, 1.f, Closed(Smp.TreeCover)) * OpenCountry(Smp);
 	}
 }
 
 FProcForest::FProcForest(const TArray<FProcFoliageType>& Foliage, float InDensityScale, float InSpacingM, float InFill, float InTreeLineM)
-	: NumTypes(Foliage.Num()), DensityScale(InDensityScale), AskedSpacingM(InSpacingM), SpacingM(ProcForest::SpotSpacing(InSpacingM)), Fill(FMath::Clamp(InFill, 0.f, 1.f)), TreeLineM(InTreeLineM)
+	: NumTypes(Foliage.Num()), DensityScale(InDensityScale), AskedSpacingM(InSpacingM), Fill(FMath::Clamp(InFill, 0.f, 1.f)), TreeLineM(InTreeLineM)
 {
-	CandidateCm = SpacingM * 100.0 / 1.4142135623730951;
-	CandidatesPerTile = FMath::Max(8, FMath::RoundToInt32(10000.0 / CandidateCm)); // tiles of about 100 m
+	using namespace ProcForest;
+	for (int32 l = 0; l < int32(ELayer::Count); ++l)
+	{
+		FLayer& L = Layers[l];
+		L.SpacingM = SpotSpacing(InSpacingM) * LayerSpacing[l];
+		L.SpacingM = FMath::Max(L.SpacingM, 0.9f);
+		L.CandidateCm = L.SpacingM * 100.0 / 1.4142135623730951;
+		L.CandidatesPerTile = FMath::Max(8, FMath::RoundToInt32(8000.0 / L.CandidateCm)); // tiles of about 80 m
+	}
 	for (int32 i = 0; i < Foliage.Num(); ++i)
 	{
 		const FProcFoliageType& T = Foliage[i];
-		const ProcForest::EKind Kind = ProcForest::KindOf(T);
-		if (Kind == ProcForest::EKind::None || T.Meshes.Num() == 0)
+		ELayer Layer;
+		if (!LayerOf(T, Layer))
 		{
 			continue;
 		}
 		FRow& R = Rows.AddDefaulted_GetRef();
 		R.TypeIndex = i;
-		R.Kind = Kind;
-		R.Density = T.DensityPer100m2;
-		R.bPalm = T.Name.Contains(TEXT("palm"));
-		R.bClimate = ProcForest::HasClimate(T.MinTempC, T.MaxTempC, T.bNorthOnly);
-		R.MinTempC = T.MinTempC;
-		R.MaxTempC = T.MaxTempC;
-		R.bNorthOnly = T.bNorthOnly;
-		R.bBiomes = T.Biomes.Max() > 0.f;
-		for (int32 b = 0; b < ProcBiomeCount; ++b)
-		{
-			R.Biome[b] = T.Biomes.Get(b);
-		}
-		R.MinBiome = T.MinBiomeWeight;
-		R.Ground = T.Ground;
-		R.DryMin = T.DryMin;
-		R.DryMax = T.DryMax;
-		R.bAvoidQuicksand = T.bAvoidQuicksand;
+		R.Species = ProcPlantSpecies::Find(T.Species);
+		R.Layer = Layer;
 		R.MinH = T.MinHeightM;
 		R.MaxH = T.MaxHeightM;
 		R.MaxSlopeCos = FMath::Cos(FMath::DegreesToRadians(T.MaxSlopeDeg));
-		R.ForestMin = T.ForestMin;
-		R.ForestMax = T.ForestMax;
-		R.PatchSizeM = T.PatchSizeM;
-		R.PatchCoverage = T.PatchCoverage;
 		RowOfType.Add(i, Rows.Num() - 1);
+		Layers[int32(Layer)].Rows.Add(Rows.Num() - 1);
 	}
 }
 
-void FProcForest::GetSites(const FProcWorldGenerator& Gen, const FVector2D& Min, const FVector2D& Max, TArray<FSite>& Out) const
+uint32 FProcForest::LayersOfRow(int32 TypeIndex) const
 {
-	const double TileCm = CandidateCm * CandidatesPerTile;
-	const int32 X0 = FMath::FloorToInt32(Min.X / TileCm), X1 = FMath::FloorToInt32((Max.X - 0.01) / TileCm);
-	const int32 Y0 = FMath::FloorToInt32(Min.Y / TileCm), Y1 = FMath::FloorToInt32((Max.Y - 0.01) / TileCm);
-	for (int32 Ty = Y0; Ty <= Y1; ++Ty)
+	const int32* R = RowOfType.Find(TypeIndex);
+	if (!R)
 	{
-		for (int32 Tx = X0; Tx <= X1; ++Tx)
+		return 0u;
+	}
+	const ProcForest::ELayer L = Rows[*R].Layer;
+	// (A canopy tree's young come up in the understorey.)
+	return L == ProcForest::ELayer::Canopy ? 3u : (1u << uint32(L));
+}
+
+void FProcForest::GetSites(const FProcWorldGenerator& Gen, const FVector2D& Min, const FVector2D& Max, TArray<FSite>& Out, uint32 LayerMask) const
+{
+	for (int32 l = 0; l < int32(ProcForest::ELayer::Count); ++l)
+	{
+		if (!(LayerMask & (1u << l)))
 		{
-			TSharedRef<FTile, ESPMode::ThreadSafe> Tile = GetTile(Gen, FIntPoint(Tx, Ty));
-			for (const FSite& S : Tile->Sites)
+			continue;
+		}
+		const FLayer& L = Layers[l];
+		if (L.Rows.Num() == 0 && !(l == int32(ProcForest::ELayer::Understorey) && Layers[0].Rows.Num() > 0))
+		{
+			continue;
+		}
+		const double TileCm = L.CandidateCm * L.CandidatesPerTile;
+		const int32 X0 = FMath::FloorToInt32(Min.X / TileCm), X1 = FMath::FloorToInt32((Max.X - 0.01) / TileCm);
+		const int32 Y0 = FMath::FloorToInt32(Min.Y / TileCm), Y1 = FMath::FloorToInt32((Max.Y - 0.01) / TileCm);
+		for (int32 Ty = Y0; Ty <= Y1; ++Ty)
+		{
+			for (int32 Tx = X0; Tx <= X1; ++Tx)
 			{
-				if (S.X >= Min.X && S.X < Max.X && S.Y >= Min.Y && S.Y < Max.Y)
+				TSharedRef<FTile, ESPMode::ThreadSafe> Tile = GetTile(Gen, l, FIntPoint(Tx, Ty));
+				for (const FSite& S : Tile->Sites)
 				{
-					Out.Add(S);
+					if (S.X >= Min.X && S.X < Max.X && S.Y >= Min.Y && S.Y < Max.Y)
+					{
+						Out.Add(S);
+					}
 				}
 			}
 		}
 	}
 }
 
-TSharedRef<FProcForest::FTile, ESPMode::ThreadSafe> FProcForest::GetTile(const FProcWorldGenerator& Gen, const FIntPoint& At) const
+TSharedRef<FProcForest::FTile, ESPMode::ThreadSafe> FProcForest::GetTile(const FProcWorldGenerator& Gen, int32 Layer, const FIntPoint& At) const
 {
+	const FLayer& L = Layers[Layer];
 	TSharedPtr<FTile, ESPMode::ThreadSafe> Tile;
 	{
-		FScopeLock Lock(&TilesLock);
-		if (TSharedRef<FTile, ESPMode::ThreadSafe>* Found = Tiles.Find(At))
+		FScopeLock Lock(&L.TilesLock);
+		if (TSharedRef<FTile, ESPMode::ThreadSafe>* Found = L.Tiles.Find(At))
 		{
 			Tile = *Found;
 		}
 		else
 		{
 			// Keep the tiles round the player (a few thousand, a few MB): forget the ones not asked for longest.
-			if (Tiles.Num() >= 4096)
+			if (L.Tiles.Num() >= 6144)
 			{
 				TArray<TPair<uint64, FIntPoint>> Ages;
-				for (const TPair<FIntPoint, TSharedRef<FTile, ESPMode::ThreadSafe>>& P : Tiles)
+				for (const TPair<FIntPoint, TSharedRef<FTile, ESPMode::ThreadSafe>>& P : L.Tiles)
 				{
 					Ages.Add({ P.Value->LastUse, P.Key });
 				}
 				Ages.Sort([](const TPair<uint64, FIntPoint>& A, const TPair<uint64, FIntPoint>& B) { return A.Key < B.Key; });
 				for (int32 i = 0; i < Ages.Num() / 2; ++i)
 				{
-					Tiles.Remove(Ages[i].Value);
+					L.Tiles.Remove(Ages[i].Value);
 				}
 			}
 			Tile = MakeShared<FTile, ESPMode::ThreadSafe>();
-			Tiles.Add(At, Tile.ToSharedRef());
+			L.Tiles.Add(At, Tile.ToSharedRef());
 		}
-		Tile->LastUse = ++UseCounter;
+		Tile->LastUse = ++L.UseCounter;
 	}
 	// The first to ask builds it; any other cell that wants it meanwhile waits (it is the same for all of them).
 	{
 		FScopeLock Lock(&Tile->Lock);
 		if (!Tile->bBuilt)
 		{
-			BuildTile(Gen, At, Tile->Sites);
+			BuildTile(Gen, Layer, At, Tile->Sites);
 			Tile->bBuilt = true;
 		}
 	}
 	return Tile.ToSharedRef();
 }
 
-void FProcForest::BuildTile(const FProcWorldGenerator& Gen, const FIntPoint& At, TArray<FSite>& Out) const
+void FProcForest::BuildTile(const FProcWorldGenerator& Gen, int32 Layer, const FIntPoint& At, TArray<FSite>& Out) const
 {
-	const uint32 Seed = uint32(Gen.GetSettings().Seed);
-	const double C = CandidateCm;
-	// Most of the world is open sea: a quick look over the tile first (every 25 m, enough for the smallest islets).
+	const FLayer& L = Layers[Layer];
+	const uint32 Seed = uint32(Gen.GetSettings().Seed) + uint32(Layer) * 0x9E3779B1u;
+	const double C = L.CandidateCm;
+	const double TileCm = C * L.CandidatesPerTile;
+	// Most of the world is open sea: a quick look over the tile first (every 20 m, enough for the smallest islets).
 	{
-		const double TileCm = C * CandidatesPerTile;
 		bool bLand = false;
 		for (int32 j = 0; j <= 4 && !bLand; ++j)
 		{
@@ -262,7 +236,23 @@ void FProcForest::BuildTile(const FProcWorldGenerator& Gen, const FIntPoint& At,
 			return;
 		}
 	}
-	const double MinDist2 = FMath::Square(SpacingM * 100.0);
+	// The region's flora changes over thousands of kilometres: once for the tile.
+	float Realms[EPlantRealm::Count];
+	ProcPlantSpecies::RealmsAt(Gen, (At.X + 0.5) * TileCm, (At.Y + 0.5) * TileCm, Realms);
+	// The lower layers keep off the canopy's trunks: those round the tile.
+	TArray<FVector2D> Trunks;
+	if (Layer != int32(ProcForest::ELayer::Canopy) && Layers[0].Rows.Num() > 0)
+	{
+		TArray<FSite> Canopy;
+		const FVector2D Min(At.X * TileCm - 250.0, At.Y * TileCm - 250.0);
+		GetSites(Gen, Min, Min + FVector2D(TileCm + 500.0, TileCm + 500.0), Canopy, 1u);
+		Trunks.Reserve(Canopy.Num());
+		for (const FSite& S : Canopy)
+		{
+			Trunks.Emplace(S.X, S.Y);
+		}
+	}
+	const double MinDist2 = FMath::Square(L.SpacingM * 100.0);
 	// One candidate per square of the fine grid: where in it, and how much it counts.
 	auto Candidate = [Seed, C](int32 I, int32 J, FVector2D& P) -> uint32
 	{
@@ -271,10 +261,10 @@ void FProcForest::BuildTile(const FProcWorldGenerator& Gen, const FIntPoint& At,
 		P.Y = (J + FProcNoise::HashToUnit(H * 2654435761u + 0x9E37u)) * C;
 		return FProcNoise::Hash(H, 0xB1A5u);
 	};
-	const int32 I0 = At.X * CandidatesPerTile, J0 = At.Y * CandidatesPerTile;
-	for (int32 J = J0; J < J0 + CandidatesPerTile; ++J)
+	const int32 I0 = At.X * L.CandidatesPerTile, J0 = At.Y * L.CandidatesPerTile;
+	for (int32 J = J0; J < J0 + L.CandidatesPerTile; ++J)
 	{
-		for (int32 I = I0; I < I0 + CandidatesPerTile; ++I)
+		for (int32 I = I0; I < I0 + L.CandidatesPerTile; ++I)
 		{
 			FVector2D P;
 			const uint32 Priority = Candidate(I, J, P);
@@ -303,8 +293,9 @@ void FProcForest::BuildTile(const FProcWorldGenerator& Gen, const FIntPoint& At,
 			FSite S;
 			S.X = P.X;
 			S.Y = P.Y;
+			S.Layer = uint8(Layer);
 			S.Hash = FProcNoise::Hash(Priority, Seed, 0x7EE5u);
-			S.TypeIndex = ChooseRow(Gen, S);
+			S.TypeIndex = ChooseRow(Gen, Layer, S, Realms, Trunks);
 			if (S.TypeIndex != INDEX_NONE)
 			{
 				Out.Add(S);
@@ -313,10 +304,13 @@ void FProcForest::BuildTile(const FProcWorldGenerator& Gen, const FIntPoint& At,
 	}
 }
 
-int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, FSite& Site) const
+int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, int32 Layer, FSite& Site, const float Realms[5], const TArray<FVector2D>& Trunks) const
 {
 	using namespace ProcForest;
-	if (Rows.Num() == 0)
+	const FLayer& L = Layers[Layer];
+	const bool bUnder = Layer == int32(ELayer::Understorey);
+	const TArray<int32>& Canopy = Layers[0].Rows;
+	if (L.Rows.Num() == 0 && !(bUnder && Canopy.Num() > 0))
 	{
 		return INDEX_NONE;
 	}
@@ -325,140 +319,173 @@ int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, FSite& Site) const
 	{
 		return INDEX_NONE;
 	}
+	// The lower layers keep off the canopy's trunks (and their roots).
+	if (Layer != int32(ELayer::Canopy))
+	{
+		const double Keep2 = FMath::Square(bUnder ? 170.0 : 120.0);
+		for (const FVector2D& T : Trunks)
+		{
+			if (FMath::Square(T.X - Site.X) + FMath::Square(T.Y - Site.Y) < Keep2)
+			{
+				return INDEX_NONE;
+			}
+		}
+	}
 	const FProcWorldSample Smp = Gen.Sample(Site.X, Site.Y);
 	const double Hc = Smp.HeightCm;
 	const float Hm = float(Hc * 0.01);
-	if (Hm < 0.3f || Smp.WaterBed > 0.3f)
+	if (Hm < 0.3f || Smp.WaterBed > 0.3f || Smp.Water > 0.2f || Smp.Quicksand > 0.02f)
 	{
-		return INDEX_NONE; // (the sea, and the wet sand at its edge; rivers, lakes and their banks)
+		return INDEX_NONE; // (the sea and the wet sand at its edge; rivers, lakes and their banks; quicksand)
+	}
+	const float Rh = HashUnit(Site.Hash, 1u);
+	if (Layer != int32(ELayer::Shrub) && Hm > TreeLineM + (Rh - 0.5f) * 120.f)
+	{
+		return INDEX_NONE; // (only the dwarf shrubs go higher than the trees)
 	}
 	const double Step = 150.0;
 	const FVector Nrm = FVector(Hc - Gen.GetHeight(Site.X + Step, Site.Y), Hc - Gen.GetHeight(Site.X, Site.Y + Step), Step).GetSafeNormal();
 	Site.Z = Hc;
 	Site.Normal = FVector3f(Nrm);
-	const float Rh = HashUnit(Site.Hash, 1u);
 	const FProcGroundCover G = Gen.GetGroundCover(Smp, Nrm);
-	const FProcNoise& Noise = Gen.GetNoise();
-
-	// Palms only near the equator.
-	const float Palms = Gen.PalmClimate(Site.X);
-	// How much each row's trees want this spot (the tree table's rules, as BuildFoliageCell has them).
-	TArray<float, TInlineAllocator<16>> W;
-	W.SetNumZeroed(Rows.Num());
-	float Sum[4] = { 0.f, 0.f, 0.f, 0.f }; // by kind
-	for (int32 r = 0; r < Rows.Num(); ++r)
+	const float Ground = (1.f - G.Rock) * (1.f - G.Snow);
+	if (Ground <= 0.02f)
 	{
-		const FRow& R = Rows[r];
-		const float Fuzz = (Rh - 0.5f) * 0.1f * FMath::Max(R.MaxH - R.MinH, 1.f);
-		if (Hm < R.MinH || Hm > R.MaxH + FMath::Min(Fuzz, 0.f) || Nrm.Z < R.MaxSlopeCos || (R.bAvoidQuicksand && Smp.Quicksand > 0.02f))
-		{
-			continue;
-		}
-		if (R.bPalm && Rh >= Palms)
-		{
-			continue;
-		}
-		// Each kind of tree in its own climate (the evergreens only in the cold north, olives where it is temperate, the
-		// canopy trees in the rainforest).
-		if (R.bClimate && HashUnit(Site.Hash, 6u) >= ClimateFit(Gen, R.MinTempC, R.MaxTempC, R.bNorthOnly, Site.X, Hm))
-		{
-			continue;
-		}
-		if (R.ForestMin > 0.f || R.ForestMax < 1.f)
-		{
-			const float Forest = Smp.TreeCover + (Rh - 0.5f) * 0.1f;
-			if (Forest < R.ForestMin || Forest > R.ForestMax)
-			{
-				continue;
-			}
-		}
-		if (R.DryMin > 0.f || R.DryMax < 1.f)
-		{
-			const float Dry = Smp.Dryness + (Rh - 0.5f) * 0.12f;
-			if (Dry < R.DryMin || Dry > R.DryMax)
-			{
-				continue;
-			}
-		}
-		float Want = R.Density;
-		switch (R.Ground)
-		{
-		case EProcGroundRule::Grass: Want *= G.Grass; break;
-		case EProcGroundRule::Sand: Want *= G.Sand * (1.f - G.Rock); break;
-		case EProcGroundRule::NotRock: Want *= (1.f - G.Rock) * (1.f - G.Snow); break;
-		case EProcGroundRule::Rock: Want *= G.Rock; break;
-		case EProcGroundRule::Meadow: Want *= G.Grass * (1.f - 0.45f * FMath::SmoothStep(0.3f, 0.75f, Smp.TreeCover)); break;
-		default: break;
-		}
-		if (R.bBiomes)
-		{
-			float Mult = 0.f, Match = 0.f;
-			for (int32 b = 0; b < ProcBiomeCount; ++b)
-			{
-				Mult += Smp.W[b] * R.Biome[b];
-				Match += R.Biome[b] > 0.f ? Smp.W[b] : 0.f;
-			}
-			if (Match < R.MinBiome)
-			{
-				continue;
-			}
-			Want *= Mult;
-		}
-		// Groves (palms along a beach, an oasis, an orchard): the row's own patches. The evergreens' stands come from
-		// the height instead (IsEvergreenSpot).
-		if (R.PatchSizeM > 0.f && R.Kind != EKind::Evergreen)
-		{
-			const double Ps = R.PatchSizeM * 100.0;
-			const float Pv = Noise.Fbm2(Site.X / Ps + R.TypeIndex * 13.17, Site.Y / Ps - R.TypeIndex * 7.31, 3) * 0.5f + 0.5f;
-			const float Edge = 1.f - R.PatchCoverage;
-			Want *= FMath::SmoothStep(Edge - 0.04f, Edge + 0.04f, Pv);
-		}
-		W[r] = FMath::Max(Want, 0.f);
-		Sum[int32(R.Kind)] += W[r];
+		return INDEX_NONE;
 	}
-	const float Total = Sum[int32(EKind::Evergreen)] + Sum[int32(EKind::Deciduous)] + Sum[int32(EKind::Other)];
-	if (Total <= 1e-6f)
+	const float Cl = Closed(Smp.TreeCover);
+	const float Light = FloorLight(Cl);
+	Site.Closed = Cl;
+
+	// The climate here, as the plants feel it.
+	FPlantClimate Cm;
+	Cm.HeightM = Hm;
+	Cm.TempC = Gen.MeanTempC(Site.X, Hm);
+	Cm.Wet = FMath::Clamp(1.f - Smp.Dryness, 0.f, 1.f);
+	Cm.Soil = FMath::Clamp(0.2f + 0.45f * Cm.Wet + 2.f * Smp.WaterBed + 0.5f * Smp.Lake - 0.35f * Smp.Sand, 0.f, 1.f);
+	Cm.bCoast = Smp.Weight(EProcBiome::Beach) > 0.15f || (Hm < 6.f && Smp.Landness < 0.08f);
+	Cm.bSouth = Gen.GetLatitudeDeg(Site.X) < 0.0;
+	for (int32 r = 0; r < EPlantRealm::Count; ++r)
+	{
+		Cm.Realm[r] = Realms[r];
+	}
+
+	// How much each species wants this spot: suited to the climate (the best suited much more often), as common as it is,
+	// and in the lower layers as well as it stands the shade there.
+	auto Want = [&](const FRow& R) -> float
+	{
+		const FPlantSpecies& Sp = *R.Species;
+		if (Hm < R.MinH || Hm > R.MaxH || Nrm.Z < R.MaxSlopeCos || Cm.TempC < Sp.MinTempC - 2.5f || Cm.TempC > Sp.MaxTempC + 2.5f)
+		{
+			return 0.f;
+		}
+		const float F = ProcPlantSpecies::Fit(Sp, Cm);
+		return F < 0.05f ? 0.f : F * F * FMath::Max(Sp.Abundance, 0.01f);
+	};
+	TArray<float, TInlineAllocator<64>> W;
+	W.SetNumZeroed(L.Rows.Num());
+	float Sum = 0.f, StemSum = 0.f;
+	for (int32 k = 0; k < L.Rows.Num(); ++k)
+	{
+		const FRow& R = Rows[L.Rows[k]];
+		float w = Want(R);
+		if (w > 0.f && Layer != int32(ELayer::Canopy))
+		{
+			w *= ShadeFit(R.Species->Shade, Light);
+		}
+		W[k] = w;
+		Sum += w;
+		StemSum += w * R.Species->StemsPerHa;
+	}
+	// The understorey has the canopy's young too: those that stand the shade there.
+	TArray<float, TInlineAllocator<64>> Young;
+	float YoungSum = 0.f;
+	if (bUnder)
+	{
+		Young.SetNumZeroed(Canopy.Num());
+		for (int32 k = 0; k < Canopy.Num(); ++k)
+		{
+			const FRow& R = Rows[Canopy[k]];
+			if (R.Species->Form == EPlantForm::Dead)
+			{
+				continue;
+			}
+			const float w = Want(R);
+			Young[k] = w > 0.f ? w * 0.7f * ShadeFit(R.Species->Shade, Light) : 0.f;
+			YoungSum += Young[k];
+		}
+	}
+	const float Total = Sum + YoungSum;
+	if (Total <= 1e-5f)
 	{
 		return INDEX_NONE;
 	}
 
-	// A tree here, or not: as thick as the woods are here, as a share of the spots.
-	const float Per100 = WoodsPer100m2(Total * DensityScale, Smp.TreeCover, AskedSpacingM, Fill) * OpenCountry(Smp);
-	if (HashUnit(Site.Hash, 2u) >= Per100 / SpotsPer100m2(SpacingM))
+	// A plant here, or not: as thick as the layer is here, as a share of the spots.
+	const float Spots = SpotsPer100m2(L.SpacingM);
+	const float Suits = FMath::Min(Total / 0.12f, 1.f); // (thinning out where little suits the place)
+	float Per100 = 0.f;
+	if (Layer == int32(ELayer::Canopy))
+	{
+		// As thick as a grown stand of these trees, thinner as the woods open out (the odd copse and lone tree in the open).
+		const float Stems = StemSum / Sum;
+		Per100 = FMath::Min(Stems * 0.01f * DensityScale, Fill * Spots) * FMath::Lerp(0.12f, 1.f, Cl) * OpenCountry(Smp) * Suits;
+		if (Cm.bCoast)
+		{
+			// (Palms and the like along the shore, wooded or not.)
+			Per100 = FMath::Max(Per100, FMath::Min(Stems * 0.01f * DensityScale, Fill * Spots) * 0.35f * Suits);
+		}
+	}
+	else if (bUnder)
+	{
+		// Small trees and saplings: a few hundred a hectare in the woods, fewer in the open.
+		Per100 = DensityScale * FMath::Lerp(0.5f, 3.4f, Cl) * OpenCountry(Smp) * Suits;
+	}
+	else
+	{
+		// Bushes: most where light gets into the woods, and the scrub and heath in the open.
+		const float Stems = StemSum / FMath::Max(Sum, 1e-6f);
+		const float Habitat = Cl * (0.25f + 0.75f * Light) + (1.f - Cl) * 0.3f;
+		Per100 = FMath::Min(Stems * 0.01f * DensityScale, 0.8f * Spots) * Habitat * (1.f - FMath::Clamp(Smp.WaterBed * 2.f, 0.f, 1.f)) * Suits;
+	}
+	Per100 *= Ground;
+	if (HashUnit(Site.Hash, 2u) >= Per100 / Spots)
 	{
 		return INDEX_NONE;
 	}
 
-	// Which kind: palms and the like as often as the table has them; the rest evergreen or broadleaf by the height.
-	EKind Kind = EKind::Other;
-	if (HashUnit(Site.Hash, 3u) * Total >= Sum[int32(EKind::Other)])
+	// Which: the ones that suit the spot best most often.
+	float Pick = HashUnit(Site.Hash, 5u) * Total;
+	for (int32 k = 0; k < L.Rows.Num(); ++k)
 	{
-		Kind = IsEvergreenSpot(Noise, Site.X, Site.Y, EvergreenShareAt(Gen, Site.X, Hm), HashUnit(Site.Hash, 4u)) ? EKind::Evergreen : EKind::Deciduous;
-		if (Sum[int32(Kind)] <= 1e-6f)
+		if (W[k] > 0.f)
 		{
-			// (None of that kind grows here: the other.)
-			Kind = Kind == EKind::Evergreen ? EKind::Deciduous : EKind::Evergreen;
+			if (Pick < W[k])
+			{
+				return Rows[L.Rows[k]].TypeIndex;
+			}
+			Pick -= W[k];
 		}
 	}
-	if (Sum[int32(Kind)] <= 1e-6f)
+	for (int32 k = 0; k < Young.Num(); ++k)
 	{
-		return INDEX_NONE;
+		if (Young[k] > 0.f)
+		{
+			if (Pick < Young[k])
+			{
+				Site.bYoung = true;
+				return Rows[Canopy[k]].TypeIndex;
+			}
+			Pick -= Young[k];
+		}
 	}
-	// And which tree of that kind: the ones that suit the spot best most often.
-	float Pick = HashUnit(Site.Hash, 5u) * Sum[int32(Kind)];
-	int32 Last = INDEX_NONE;
-	for (int32 r = 0; r < Rows.Num(); ++r)
+	// (Rounding: the last that wants it.)
+	for (int32 k = L.Rows.Num() - 1; k >= 0; --k)
 	{
-		if (Rows[r].Kind != Kind || W[r] <= 0.f)
+		if (W[k] > 0.f)
 		{
-			continue;
+			return Rows[L.Rows[k]].TypeIndex;
 		}
-		Last = r;
-		if (Pick < W[r])
-		{
-			break;
-		}
-		Pick -= W[r];
 	}
-	return Last != INDEX_NONE ? Rows[Last].TypeIndex : INDEX_NONE;
+	return INDEX_NONE;
 }

@@ -8,6 +8,10 @@
 
 #include "ProcWorldBuilders.h"
 #include "ProcFarTrees.h"
+#include "ProcPlantSpecies.h"
+#include "ProcPlantPlacement.h"
+#include "OceanPlantLoader.h"
+#include "OceanNearTrunks.h"
 #include "ProcRiverWater.h"
 #include "ProcTerrainTour.h"
 #include "OceanBuildingKit.h"
@@ -1896,6 +1900,12 @@ void AProceduralOceanWorld::DestroyGeneratedComponents()
 	LiveNanite.Empty();
 	NanitePool.Empty();
 	for (UActorComponent* C : CaveComponents) Kill(C);
+	if (NearTrunks.IsValid())
+	{
+		NearTrunks->Release();
+		NearTrunks.Reset();
+	}
+	PlantLoader.Reset();
 	for (UActorComponent* C : FoliageComponents) Kill(C);
 	if (FarTrees.IsValid())
 	{
@@ -2051,7 +2061,9 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	{
 		UpdateFootKick(DeltaSeconds);
 	}
+	UpdatePlantRows(View);
 	UpdateFoliage(View);
+	UpdateNearTrunks(View);
 	// The woods past where the trees are drawn: cheap stand-ins out to the render distance (ProcFarTrees.h).
 	if (FarTrees.IsValid() && !FarTrees->Uses(Generator.Get()))
 	{
@@ -5827,6 +5839,12 @@ void AProceduralOceanWorld::HidePlayerFromInsideCamera()
 
 bool AProceduralOceanWorld::HasRoots(const FProcFoliageType& Type) const
 {
+	// (A species' row goes by its species: its models may not be in yet.)
+	if (!Type.Species.IsEmpty())
+	{
+		const FPlantSpecies* Sp = Type.Child == EProcFoliageChild::None ? ProcPlantSpecies::Find(Type.Species) : nullptr;
+		return Sp && Sp->IsTree();
+	}
 	return Type.Meshes.Num() > 0 && Type.Meshes[0] && Type.Meshes[0]->GetName().StartsWith(TEXT("SM_OW_Tree_"));
 }
 
@@ -5954,7 +5972,8 @@ UInstancedStaticMeshComponent* AProceduralOceanWorld::AcquireFoliageComponent(in
 	}
 	if (HasRoots(T))
 	{
-		C->SetNumCustomDataFloats(2);
+		// The ground's slopes under it, where its own trunk is cut off (OceanNearTrunks) and its own random number.
+		C->SetNumCustomDataFloats(4);
 	}
 	C->SetupAttachment(Root);
 	C->RegisterComponent();
@@ -5977,6 +5996,138 @@ void AProceduralOceanWorld::RefreshSeasonalFoliage()
 		}
 	}
 	LastFoliageView = FVector(1e30);
+}
+
+void AProceduralOceanWorld::UpdatePlantRows(const FVector& View)
+{
+	// The species' models are loaded as their plants come near, and let go of again (OceanPlantLoader.h).
+	if (!Generator.IsValid())
+	{
+		return;
+	}
+	if (!PlantLoader.IsValid())
+	{
+		PlantLoader = MakeShared<FOceanPlantLoader>();
+	}
+	const double Now = FPlatformTime::Seconds();
+	if (PlantLoader->Update(Foliage, *Generator, View, Now))
+	{
+		LastFoliageView = FVector(1e30);
+	}
+	TArray<int32> Old;
+	PlantLoader->RowsToForget(Foliage, Old, Now);
+	for (const int32 TypeIndex : Old)
+	{
+		ForgetPlantRow(TypeIndex);
+	}
+}
+
+void AProceduralOceanWorld::ForgetPlantRow(int32 TypeIndex)
+{
+	auto Drop = [this](TArray<UInstancedStaticMeshComponent*>& Comps)
+	{
+		for (UInstancedStaticMeshComponent* C : Comps)
+		{
+			if (IsValid(C))
+			{
+				FoliageComponents.Remove(C);
+				C->DestroyComponent();
+			}
+		}
+	};
+	for (auto It = FoliageCells.CreateIterator(); It; ++It)
+	{
+		if (It->Key.Type == TypeIndex)
+		{
+			Drop(It->Value);
+			StaleFoliageCells.Remove(It->Key);
+			It.RemoveCurrent();
+			bNearTreesChanged = true;
+		}
+	}
+	for (auto It = PendingFoliage.CreateIterator(); It; ++It)
+	{
+		if (It->Key.Type == TypeIndex)
+		{
+			It.RemoveCurrent();
+		}
+	}
+	for (auto It = FoliagePool.CreateIterator(); It; ++It)
+	{
+		if (int32(It->Key >> 16) == TypeIndex)
+		{
+			Drop(It->Value);
+			It.RemoveCurrent();
+		}
+	}
+	if (Foliage.IsValidIndex(TypeIndex))
+	{
+		Foliage[TypeIndex].Meshes.Reset();
+		Foliage[TypeIndex].BareMeshes.Reset();
+	}
+	PlantLoader->Forgot(TypeIndex);
+}
+
+void AProceduralOceanWorld::UpdateNearTrunks(const FVector& View)
+{
+	// A trunk of its own for every tree near the view (OceanNearTrunks.h).
+	if (NearTrunks.IsValid() && !NearTrunks->Uses(Generator.Get()))
+	{
+		NearTrunks->Release();
+		NearTrunks.Reset();
+	}
+	if (!NearTrunks.IsValid() && Generator.IsValid())
+	{
+		NearTrunks = MakeShared<FOceanNearTrunks>(*this, Generator, FoliageComponents);
+		bNearTreesChanged = true;
+	}
+	if (!NearTrunks.IsValid())
+	{
+		return;
+	}
+	NearTrunks->Update(View, [this, &View](TArray<UInstancedStaticMeshComponent*>& Trees)
+	{
+		for (const TPair<FFoliageCellKey, TArray<UInstancedStaticMeshComponent*>>& Cell : FoliageCells)
+		{
+			if (!Foliage.IsValidIndex(Cell.Key.Type) || Cell.Value.Num() == 0)
+			{
+				continue;
+			}
+			const double Cs = FoliageCellCm(Cell.Key.Type);
+			const double Dx = FMath::Max3(Cell.Key.Cell.X * Cs - View.X, 0.0, View.X - (Cell.Key.Cell.X + 1) * Cs);
+			const double Dy = FMath::Max3(Cell.Key.Cell.Y * Cs - View.Y, 0.0, View.Y - (Cell.Key.Cell.Y + 1) * Cs);
+			if (Dx * Dx + Dy * Dy <= FMath::Square(FOceanNearTrunks::BuildCm) && HasRoots(Foliage[Cell.Key.Type]))
+			{
+				Trees.Append(Cell.Value);
+			}
+		}
+	}, bNearTreesChanged);
+	bNearTreesChanged = false;
+}
+
+void AProceduralOceanWorld::Serialize(FArchive& Ar)
+{
+	// (The species' rows' models come and go as the player moves (OceanPlantLoader.h); none of them is saved.)
+	TArray<TTuple<int32, TArray<TObjectPtr<UStaticMesh>>, TArray<TObjectPtr<UStaticMesh>>>> Held;
+	if (Ar.IsSaving() && Ar.IsPersistent() && !Ar.IsTransacting())
+	{
+		for (int32 i = 0; i < Foliage.Num(); ++i)
+		{
+			FProcFoliageType& T = Foliage[i];
+			if (T.SoftMeshes.Num() > 0 && (T.Meshes.Num() > 0 || T.BareMeshes.Num() > 0))
+			{
+				Held.Emplace(i, MoveTemp(T.Meshes), MoveTemp(T.BareMeshes));
+				T.Meshes.Reset();
+				T.BareMeshes.Reset();
+			}
+		}
+	}
+	Super::Serialize(Ar);
+	for (auto& Row : Held)
+	{
+		Foliage[Row.Get<0>()].Meshes = MoveTemp(Row.Get<1>());
+		Foliage[Row.Get<0>()].BareMeshes = MoveTemp(Row.Get<2>());
+	}
 }
 
 void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
@@ -6059,11 +6210,16 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 					}
 					C->SetWorldLocation(FVector(Center, 0.0));
 					C->AddInstances(Result->Instances[v], false, true);
-					if (Result->bWantSlopes && C->NumCustomDataFloats == 2 && Result->Slopes.IsValidIndex(v))
+					if (C->NumCustomDataFloats == 4)
 					{
-						for (int32 i = 0; i < Result->Slopes[v].Num() && i < Result->Instances[v].Num(); ++i)
+						const float Cut = FOceanNearTrunks::CutOf(Type.Meshes[v]);
+						for (int32 i = 0; i < Result->Instances[v].Num(); ++i)
 						{
-							C->SetCustomData(i, MakeArrayView(&Result->Slopes[v][i].X, 2));
+							const FVector At = Result->Instances[v][i].GetLocation();
+							const FVector2f Slope = Result->bWantSlopes && Result->Slopes.IsValidIndex(v) && Result->Slopes[v].IsValidIndex(i)
+								? Result->Slopes[v][i] : FVector2f::ZeroVector;
+							const float Data[4] = { Slope.X, Slope.Y, Cut, ProcPlantPlacement::TreeRandom(World.Seed, At.X, At.Y) };
+							C->SetCustomData(i, MakeArrayView(Data, 4));
 						}
 					}
 					Comps.Add(C);
@@ -6078,6 +6234,7 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 		}
 		StaleFoliageCells.Remove(Key);
 		FoliageCells.Add(Key, MoveTemp(Comps));
+		bNearTreesChanged = true;
 	}
 
 	if (FVector::Dist(View, LastFoliageView) < 800.0)
@@ -6101,7 +6258,7 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 		const double R = FoliageReachCm(Type);
 		FReach& Rc = Reach[TypeIndex];
 		Rc.Cs = FoliageCellCm(TypeIndex);
-		Rc.bInRange = Type.Meshes.Num() > 0 && Type.DensityPer100m2 > 0.f && Above < R;
+		Rc.bInRange = Type.Meshes.Num() > 0 && Type.DensityPer100m2 > 0.f && Above < R && (!PlantLoader.IsValid() || PlantLoader->IsWanted(TypeIndex));
 		Rc.Horizontal = Rc.bInRange ? FMath::Sqrt(FMath::Max(R * R - Above * Above, 0.0)) : 0.0;
 	}
 
@@ -6122,6 +6279,7 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 			ReleaseCell(TypeIndex, It->Value);
 			StaleFoliageCells.Remove(It->Key);
 			It.RemoveCurrent();
+			bNearTreesChanged = true;
 		}
 		else if (Foliage[TypeIndex].TreeLife == EProcTreeLife::Deciduous || Foliage[TypeIndex].TreeLife == EProcTreeLife::Fruit)
 		{

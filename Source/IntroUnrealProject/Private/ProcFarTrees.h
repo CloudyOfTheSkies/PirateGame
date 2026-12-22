@@ -54,7 +54,7 @@ namespace OceanFarTrees
 		float Size = 1.f;                   // how big its trees are next to the stand-ins (the rainforest's are giants)
 		bool bClimate = false;              // only in its own climate (ProcForest::ClimateFit)
 		float MinTempC = -100.f, MaxTempC = 100.f;
-		bool bNorthOnly = false;
+		int32 Species = INDEX_NONE;         // a canopy tree of the species table (ProcPlantSpecies::All()): grows where it does
 	};
 	/** The kinds of the tree table that stand-ins are made for (not dead trees, nor what grows round other trees). */
 	TArray<FTreeKind> TreeKinds(const TArray<FProcFoliageType>& Foliage, TFunctionRef<bool(const FProcFoliageType&)> IsTree);

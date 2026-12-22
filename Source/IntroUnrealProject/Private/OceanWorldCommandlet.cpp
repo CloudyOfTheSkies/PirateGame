@@ -921,11 +921,25 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	else if (FParse::Param(*Params, TEXT("TreeModels")))
 	{
 		FString OnlyTrees;
-		int32 First = MAX_int32;
 		FParse::Value(*Params, TEXT("OnlyTrees="), OnlyTrees);
-		FParse::Value(*Params, TEXT("First="), First);
-		// (-BareOnly: only the bare models of the trees that lose their leaves.)
-		bOk &= OceanWorldAssets::BuildTreeModels(OnlyTrees, First, FParse::Param(*Params, TEXT("BareOnly")));
+		// The species table's models. (-BareOnly: only the bare models of the trees that lose their leaves; -Missing: only
+		// those not built yet; -Shard=i/n: every n-th species, for several commandlets side by side.)
+		FString ShardText;
+		int32 Shard = 0, Shards = 1;
+		if (FParse::Value(*Params, TEXT("Shard="), ShardText))
+		{
+			FString A, B;
+			if (ShardText.Split(TEXT("/"), &A, &B))
+			{
+				Shard = FCString::Atoi(*A);
+				Shards = FMath::Max(FCString::Atoi(*B), 1);
+			}
+		}
+		bOk &= OceanWorldAssets::BuildPlantModels(OnlyTrees, FParse::Param(*Params, TEXT("BareOnly")), FParse::Param(*Params, TEXT("Missing")), Shard, Shards);
+	}
+	else if (FParse::Param(*Params, TEXT("Plants")))
+	{
+		bOk &= OceanWorldAssets::BuildPlants();
 	}
 	else if (FParse::Param(*Params, TEXT("GrassTrees")))
 	{

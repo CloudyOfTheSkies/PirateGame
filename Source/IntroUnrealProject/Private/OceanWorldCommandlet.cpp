@@ -6,6 +6,7 @@
 #include "ProcNaniteTerrain.h"
 #include "ProcWorldBuilders.h"
 #include "ProcTerrainStats.h"
+#include "OceanSeaPlants.h"
 
 #if WITH_EDITOR
 #include "Engine/Blueprint.h"
@@ -631,6 +632,19 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 		FParse::Value(*Params, TEXT("SeaStatsKm="), Km);
 		OceanWorldCmd::SeaStats(Seed, Km);
 	}
+	// -SeaPlantStats [-Seed=N]: the sea plants and corals by latitude, their cost per cell, and their tour stops.
+	if (FParse::Param(*Params, TEXT("SeaPlantStats")))
+	{
+		FProcWorldSettings Settings;
+		int32 Seed = INDEX_NONE;
+		if (FParse::Value(*Params, TEXT("Seed="), Seed) && Seed != INDEX_NONE)
+		{
+			Settings.Seed = Seed;
+		}
+		FProcWorldGenerator Gen;
+		Gen.Initialize(Settings);
+		OceanSeaPlants::PrintStats(Gen);
+	}
 	// -TerrainStats [-Seed=N]: sample costs, hills, rivers and trees per hectare (ProcTerrainStats.h).
 	if (FParse::Param(*Params, TEXT("TerrainStats")))
 	{
@@ -972,6 +986,13 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	if (FParse::Param(*Params, TEXT("RainWet")))
 	{
 		bOk &= OceanWorldAssets::BuildRainAndWet();
+	}
+	// -SeaPlants [-OnlyKinds=Eelgrass+Wrack]: the sea plants and corals (M_OW_SeaPlants, MI_OW_Sea_*, SM_OW_Sea_*; needs -Sea built).
+	if (FParse::Param(*Params, TEXT("SeaPlants")))
+	{
+		FString OnlyKinds;
+		FParse::Value(*Params, TEXT("OnlyKinds="), OnlyKinds);
+		bOk &= OceanWorldAssets::BuildSeaPlants(OnlyKinds);
 	}
 	if (FParse::Param(*Params, TEXT("Pirate")) || bPiratePreview)
 	{

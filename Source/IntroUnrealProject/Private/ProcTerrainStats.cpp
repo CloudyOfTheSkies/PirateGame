@@ -129,6 +129,23 @@ namespace ProcTerrainStats
 				100.0 * ErosionFill / FMath::Max<double>(double(ErosionLand), 1.0), MtnSum / FMath::Max<double>(double(MtnLand), 1.0), 100.0 * MtnDeep / FMath::Max<double>(double(MtnLand), 1.0));
 			UE_LOG(LogTerrainStats, Display, TEXT("Land tiles: %d worked out in %.2f s (16 threads); each on one thread: climate %.0f ms, land %.0f ms, water %.0f ms"),
 				Tiles.Num(), TileSecs, Ms[0] / FMath::Max(Built, 1), Ms[1] / FMath::Max(Built, 1), Ms[2] / FMath::Max(Built, 1));
+			// (Those times are taken with every thread busy: the water again for a few tiles, one at a time, on this thread.)
+			{
+				double Sum = 0.0, Most = 0.0;
+				int32 Count = 0;
+				for (int32 Ty = -2; Ty <= 1; ++Ty)
+				{
+					for (int32 Tx = -2; Tx <= 1; Tx += 3)
+					{
+						const double Ms1 = LT->TimeWaterStage(FIntPoint(Tx, Ty));
+						Sum += Ms1;
+						Most = FMath::Max(Most, Ms1);
+						++Count;
+					}
+				}
+				UE_LOG(LogTerrainStats, Display, TEXT("Water stage alone on one thread: %d tiles, %.0f ms on average, %.0f ms at most"), Count, Sum / FMath::Max(Count, 1), Most);
+				UE_LOG(LogTerrainStats, Display, TEXT("Ground cost: %s"), *LT->ProfileGround(FIntPoint(-1, -1), 20000));
+			}
 		}
 #endif
 		if (FParse::Param(*Params, TEXT("StatsMapsOnly")) == false)
@@ -156,7 +173,8 @@ namespace ProcTerrainStats
 		// How far the rivers' water lies under the ground beside them (a river in a slot has been cut through something).
 		{
 			const FProcLandTiles* Tiles = Gen.GetLandTiles();
-			int32 Looked = 0, Deep8 = 0, Deep20 = 0;
+			int32 Looked = 0, Deep8 = 0, Deep20 = 0, DeepValley = 0, DeepCut = 0, DeepSteep = 0, DeepWinds = 0;
+			double SumValley = 0.0, SumCut = 0.0;
 			TArray<TPair<double, FVector2D>> Slots;
 			for (int32 Ty = -3; Ty <= 2; ++Ty)
 			{
@@ -166,13 +184,33 @@ namespace ProcTerrainStats
 					for (const int32 q : A->OwnSegs)
 					{
 						const FProcRiverSeg& G = A->Segs[q];
+						if (G.Flags & FProcRiverSeg::FlagOutOfLake)
+						{
+							continue; // (half of it is in the lake)
+						}
 						const FVector2D At(A->X0 + G.P[2].X, A->Y0 + G.P[2].Y), Way = FVector2D(G.P[3] - G.P[1]).GetSafeNormal(), Across(-Way.Y, Way.X);
-						const double Aside = G.Reach * 0.8 + 4.0;
+						// (Measured as far out as before the meanders, so the numbers stay comparable: the reach a straight river had.)
+						const double OldReach = G.Half() + G.BankW() + G.ValleyReach() + FMath::Min(0.8 * G.Width + 0.8, 22.0) + 2.0;
+						const double Aside = OldReach * 0.8 + 4.0;
 						const double Lower = FMath::Min(Gen.GetHeight((At.X + Across.X * Aside) * 100.0, (At.Y + Across.Y * Aside) * 100.0),
 							Gen.GetHeight((At.X - Across.X * Aside) * 100.0, (At.Y - Across.Y * Aside) * 100.0)) * 0.01 - G.Wl[2];
 						++Looked;
 						Deep8 += Lower > 8.0 ? 1 : 0;
 						Deep20 += Lower > 20.0 ? 1 : 0;
+						if (Lower > 8.0)
+						{
+							// Why: the valley itself deep there (its sides over its floor on the land without its rivers), or the water cut
+							// down under that land at its line; and how steep it falls.
+							const double Floor = Tiles->DryLandM(*A, At.X, At.Y);
+							const double Sides = FMath::Min(Tiles->DryLandM(*A, At.X + Across.X * Aside, At.Y + Across.Y * Aside), Tiles->DryLandM(*A, At.X - Across.X * Aside, At.Y - Across.Y * Aside));
+							const double Fall = FMath::Max(double(G.Wl[0] - G.Wl[4]), 0.0) / FMath::Max(double(G.Cum[4]), 1.0);
+							DeepValley += Sides - Floor > 6.0 ? 1 : 0;
+							DeepCut += Floor - G.Wl[2] > 4.0 ? 1 : 0;
+							DeepSteep += Fall > 0.03 ? 1 : 0;
+							DeepWinds += G.Winds() ? 1 : 0;
+							SumValley += Sides - Floor;
+							SumCut += Floor - G.Wl[2];
+						}
 						if (Lower > 12.0)
 						{
 							Slots.Add({ Lower, At / 1000.0 });
@@ -187,6 +225,8 @@ namespace ProcTerrainStats
 				Where += FString::Printf(TEXT(" %.0f m at %.2f,%.2f;"), Slots[i].Key, Slots[i].Value.X, Slots[i].Value.Y);
 			}
 			UE_LOG(LogTerrainStats, Display, TEXT("Rivers under both their banks: of %d stretches, %d by over 8 m, %d by over 20 m.%s"), Looked, Deep8, Deep20, *Where);
+			UE_LOG(LogTerrainStats, Display, TEXT("  of those over 8 m: in a valley over 6 m deep on the land without its rivers at %d (%.1f m on average), the water cut over 4 m under that land at its line at %d (%.1f m on average); falling over 3%% at %d; winding at %d"),
+				DeepValley, SumValley / FMath::Max(Deep8, 1), DeepCut, SumCut / FMath::Max(Deep8, 1), DeepSteep, DeepWinds);
 		}
 
 		// Do neighbouring tiles agree where they meet? (Each is worked out on its own window: the ground must not step.)
@@ -222,6 +262,397 @@ namespace ProcTerrainStats
 				}
 			}
 			UE_LOG(LogTerrainStats, Display, TEXT("Where tiles meet: %d nodes, %d differ by over 1 m, %d by over 10 m, at most %.1f m (at %.1f, %.1f km)"), Nodes, Off1, Off10, Worst, WorstAt.X, WorstAt.Y);
+		}
+
+		// The rivers' own checks, over the 6 x 6 tiles round the start.
+		{
+			const FProcLandTiles* Tiles = Gen.GetLandTiles();
+			TArray<TSharedPtr<FProcLandTile, ESPMode::ThreadSafe>> Ts;
+			for (int32 Ty = -3; Ty <= 2; ++Ty)
+			{
+				for (int32 Tx = -3; Tx <= 2; ++Tx)
+				{
+					Ts.Add(Tiles->GetTile(FIntPoint(Tx, Ty), 3));
+				}
+			}
+			auto Line = [&](const FProcLandTile& T, const FProcRiverSeg& S, TArray<FVector3f>& Out)
+			{
+				Out.Reset();
+				Tiles->ChannelLine(T, S, 2.0, Out);
+			};
+			auto Length = [](const TArray<FVector3f>& L)
+			{
+				double Sum = 0.0;
+				for (int32 i = 1; i < L.Num(); ++i)
+				{
+					Sum += FVector2f::Distance(FVector2f(L[i - 1]), FVector2f(L[i]));
+				}
+				return Sum;
+			};
+
+			// How much they wind by how steep: over reaches of at least 25 widths (and 150 m), the length of the channel over the
+			// straight line from end to end, by the water's fall over that line.
+			{
+				static const double Edges[] = { 0.001, 0.003, 0.01, 0.03, 0.1 };
+				constexpr int32 NBins = 6;
+				double SumSin[NBins] = {}, SumSinW[NBins] = {};
+				int32 Count[NBins] = {}, Straight[NBins] = {}, CountW[NBins] = {};
+				TArray<FVector3f> L;
+				for (const TSharedPtr<FProcLandTile, ESPMode::ThreadSafe>& T : Ts)
+				{
+					TMap<FIntPoint, int32> ByNode;
+					for (int32 s = 0; s < T->Segs.Num(); ++s)
+					{
+						ByNode.Add(FIntPoint(T->Segs[s].NodeX, T->Segs[s].NodeY), s);
+					}
+					for (const int32 First : T->OwnSegs)
+					{
+						const FProcRiverSeg& S0 = T->Segs[First];
+						const double Want = FMath::Max(25.0 * S0.Width, 150.0);
+						double Run = 0.0;
+						FVector2f Start(0.f, 0.f), End(0.f, 0.f);
+						float W0 = 0.f, W1 = 0.f;
+						int32 s = First;
+						bool bFirst = true;
+						while (Run < Want)
+						{
+							const FProcRiverSeg& S = T->Segs[s];
+							Line(*T, S, L);
+							if (bFirst)
+							{
+								Start = FVector2f(L[0]);
+								W0 = L[0].Z;
+								bFirst = false;
+							}
+							Run += Length(L);
+							End = FVector2f(L.Last());
+							W1 = L.Last().Z;
+							const int32* Next = ByNode.Find(FIntPoint(S.ToX, S.ToY));
+							if (!Next || (S.Flags & (FProcRiverSeg::FlagIntoLake | FProcRiverSeg::FlagIntoSea)))
+							{
+								break;
+							}
+							s = *Next;
+						}
+						const double Chord = FVector2f::Distance(Start, End);
+						if (Run < Want || Chord < 1.0)
+						{
+							continue;
+						}
+						const double Sin = Run / Chord, Slope = FMath::Max(double(W0 - W1), 0.0) / Chord;
+						int32 b = 0;
+						while (b < NBins - 1 && Slope >= Edges[b])
+						{
+							++b;
+						}
+						SumSin[b] += Sin;
+						Count[b]++;
+						Straight[b] += Sin < 1.05 ? 1 : 0;
+						if (S0.Width >= 5.f)
+						{
+							SumSinW[b] += Sin;
+							CountW[b]++;
+						}
+					}
+				}
+				FString Bins;
+				static const TCHAR* Names[NBins] = { TEXT("<0.1%"), TEXT("0.1-0.3%"), TEXT("0.3-1%"), TEXT("1-3%"), TEXT("3-10%"), TEXT(">10%") };
+				for (int32 b = 0; b < NBins; ++b)
+				{
+					Bins += FString::Printf(TEXT("  %s: %.2f (%d reaches, %.0f%% under 1.05; 5 m wide and over %.2f of %d)"), Names[b], SumSin[b] / FMath::Max(Count[b], 1), Count[b],
+						100.0 * Straight[b] / FMath::Max(Count[b], 1), SumSinW[b] / FMath::Max(CountW[b], 1), CountW[b]);
+				}
+				UE_LOG(LogTerrainStats, Display, TEXT("Rivers' sinuosity by slope (channel over straight line, reaches of 25 widths):%s"), *Bins);
+			}
+
+			// How many stretches meander (and how widely), and the oxbow lakes.
+			{
+				int32 Own = 0, Winding = 0, Wide = 0, Oxbows = 0;
+				FString OxWhere, LoopWhere;
+				FVector2f LastLoop(-1e9f, -1e9f);
+				double Len = 0.0, LenWinding = 0.0;
+				for (const TSharedPtr<FProcLandTile, ESPMode::ThreadSafe>& T : Ts)
+				{
+					for (const int32 q : T->OwnSegs)
+					{
+						const FProcRiverSeg& S = T->Segs[q];
+						++Own;
+						Len += S.Cum[4];
+						if (S.Omega[0] > 0.f || S.Omega[1] > 0.f)
+						{
+							++Winding;
+							LenWinding += S.Cum[4];
+							Wide += FMath::Min(S.Omega[0], S.Omega[1]) >= 1.4f ? 1 : 0;
+						}
+						if (S.OxR > 0.f && Oxbows < 6)
+						{
+							OxWhere += FString::Printf(TEXT(" %.2f,%.2f (%.0f m wide);"), (T->X0 + S.OxC.X) / 1000.0, (T->Y0 + S.OxC.Y) / 1000.0, S.Width);
+						}
+						Oxbows += S.OxR > 0.f ? 1 : 0;
+						if (S.Width >= 8.f && FMath::Min(S.Omega[0], S.Omega[1]) >= 1.4f && LoopWhere.Len() < 200 && FVector2f::Distance(S.P[2], LastLoop) > 3000.f)
+						{
+							LoopWhere += FString::Printf(TEXT(" %.2f,%.2f (%.0f m wide);"), (T->X0 + S.P[2].X) / 1000.0, (T->Y0 + S.P[2].Y) / 1000.0, S.Width);
+							LastLoop = S.P[2];
+						}
+					}
+				}
+				UE_LOG(LogTerrainStats, Display, TEXT("Rivers' meanders: %d of %d stretches wind (%.0f%% of the length), %d in wide loops (turning up to 1.4 rad and over); %d oxbow lakes"),
+					Winding, Own, 100.0 * LenWinding / FMath::Max(Len, 1.0), Wide, Oxbows);
+				UE_LOG(LogTerrainStats, Display, TEXT("  oxbows at (km):%s  wide loops on rivers 8 m wide and over at:%s"), *OxWhere, *LoopWhere);
+			}
+
+			// How tight their bends are, and whether a river's channel crosses its own or another's (4 m wide and over; a stream
+			// runs into the river it joins, so not where they meet).
+			{
+				struct FLineOf
+				{
+					TArray<FVector3f> Pts;
+					FBox2f Box = FBox2f(ForceInit);
+				};
+				int32 Bends = 0, Tight2 = 0, Tight15 = 0, Tight1 = 0, Looked = 0, OwnCross = 0, OtherCross = 0;
+				FString OwnWhere, OtherWhere;
+				auto Crosses = [](const TArray<FVector3f>& La, const TArray<FVector3f>& Lb, bool bSame, FVector2f& Where)
+				{
+					auto Side = [](const FVector3f& P, const FVector3f& Q, const FVector3f& R) { return (Q.X - P.X) * (R.Y - P.Y) - (Q.Y - P.Y) * (R.X - P.X); };
+					for (int32 i = 1; i < La.Num(); ++i)
+					{
+						for (int32 j = bSame ? i + 2 : 1; j < Lb.Num(); ++j)
+						{
+							if (Side(La[i - 1], La[i], Lb[j - 1]) * Side(La[i - 1], La[i], Lb[j]) < 0.f && Side(Lb[j - 1], Lb[j], La[i - 1]) * Side(Lb[j - 1], Lb[j], La[i]) < 0.f)
+							{
+								Where = FVector2f(La[i]);
+								return true;
+							}
+						}
+					}
+					return false;
+				};
+				for (const TSharedPtr<FProcLandTile, ESPMode::ThreadSafe>& T : Ts)
+				{
+					TArray<FLineOf> Lines;
+					Lines.SetNum(T->Segs.Num());
+					for (int32 s = 0; s < T->Segs.Num(); ++s)
+					{
+						Tiles->ChannelLine(*T, T->Segs[s], 20.0, Lines[s].Pts);
+						for (const FVector3f& P : Lines[s].Pts)
+						{
+							Lines[s].Box += FVector2f(P);
+						}
+					}
+					for (const int32 q : T->OwnSegs)
+					{
+						const FProcRiverSeg& S = T->Segs[q];
+						const TArray<FVector3f>& La = Lines[q].Pts;
+						if (S.Omega[0] > 0.f && S.Omega[1] > 0.f && S.JoinFrom >= 1.f)
+						{
+							double Least = 1e9;
+							for (int32 i = 1; i + 1 < La.Num(); ++i)
+							{
+								const FVector2f A(La[i] - La[i - 1]), B(La[i + 1] - La[i]);
+								const double Len = 0.5 * (A.Size() + B.Size());
+								if (Len > 0.1 * S.Width)
+								{
+									Least = FMath::Min(Least, Len / FMath::Max(double(FMath::Acos(FMath::Clamp(A.GetSafeNormal() | B.GetSafeNormal(), -1.f, 1.f))), 1e-4));
+								}
+							}
+							++Bends;
+							Tight2 += Least < 2.0 * S.Width ? 1 : 0;
+							Tight15 += Least < 1.5 * S.Width ? 1 : 0;
+							Tight1 += Least < S.Width ? 1 : 0;
+						}
+						if (S.Width < 4.f)
+						{
+							continue;
+						}
+						++Looked;
+						bool bOwn = false, bOther = false;
+						FVector2f At(0.f, 0.f);
+						for (int32 o = 0; o < T->Segs.Num(); ++o)
+						{
+							const FProcRiverSeg& O = T->Segs[o];
+							if (!Lines[o].Box.Intersect(Lines[q].Box))
+							{
+								continue;
+							}
+							// (Those that meet at a node share its place: on the same river they count as itself, a side stream not at all.)
+							const FIntPoint Sf(S.NodeX, S.NodeY), St(S.ToX, S.ToY), Of(O.NodeX, O.NodeY), To(O.ToX, O.ToY);
+							const bool bNext = St == Of || To == Sf;
+							if ((To == St && o != q) || !Crosses(La, Lines[o].Pts, o == q, At))
+							{
+								continue;
+							}
+							const bool bSelf = o == q || (bNext && FMath::Max(S.Width, O.Width) < 1.4f * FMath::Min(S.Width, O.Width));
+							if (bSelf && !bOwn)
+							{
+								bOwn = true;
+								++OwnCross;
+								OwnWhere += OwnWhere.Len() < 200 ? FString::Printf(TEXT(" %.2f,%.2f (%.0f m wide);"), (T->X0 + At.X) / 1000.0, (T->Y0 + At.Y) / 1000.0, S.Width) : FString();
+							}
+							else if (!bSelf && !bNext && !bOther)
+							{
+								bOther = true;
+								++OtherCross;
+								OtherWhere += OtherWhere.Len() < 200 ? FString::Printf(TEXT(" %.2f,%.2f (%.0f and %.0f m wide);"), (T->X0 + At.X) / 1000.0, (T->Y0 + At.Y) / 1000.0, S.Width, O.Width) : FString();
+							}
+						}
+					}
+				}
+				UE_LOG(LogTerrainStats, Display, TEXT("Rivers' tightest bends: of %d winding stretches, a radius under 2 widths on %d, under 1.5 on %d, under 1 on %d"), Bends, Tight2, Tight15, Tight1);
+				UE_LOG(LogTerrainStats, Display, TEXT("Rivers crossing: of %d stretches 4 m wide and over, %d cross their own river,%s %d another away from where they meet:%s"), Looked, OwnCross, *OwnWhere, OtherCross, *OtherWhere);
+			}
+
+			// The water's edge: is the ground beside the water mesh above it (no water hanging in the air), and under it in the
+			// middle (no channel buried)? At the middle of each stretch.
+			{
+				int32 Looked = 0, Float03 = 0, Float2 = 0, Buried = 0, Joins = 0, JoinsBuried = 0, BroadLow = 0, Hanging = 0;
+				FString JoinsWhere, BuriedWhere;
+				TArray<TPair<double, FVector2D>> Worst;
+				TArray<FVector3f> L;
+				for (const TSharedPtr<FProcLandTile, ESPMode::ThreadSafe>& T : Ts)
+				{
+					TMap<FIntPoint, int32> ByNode;
+					for (int32 s = 0; s < T->Segs.Num(); ++s)
+					{
+						ByNode.Add(FIntPoint(T->Segs[s].NodeX, T->Segs[s].NodeY), s);
+					}
+					for (const int32 q : T->OwnSegs)
+					{
+						const FProcRiverSeg& S = T->Segs[q];
+						Line(*T, S, L);
+						if (L.Num() < 3 || (S.Flags & FProcRiverSeg::FlagOutOfLake))
+						{
+							continue;
+						}
+						// (Does its water end where the next stretch's begins?)
+						if (const int32* Into = (S.Flags & FProcRiverSeg::FlagIntoLake) ? nullptr : ByNode.Find(FIntPoint(S.ToX, S.ToY)))
+						{
+							Hanging += FMath::Abs(T->Segs[*Into].Wl[0] - S.Wl[4]) > 0.5f ? 1 : 0;
+						}
+						// (And all along a side stream's bend into the river it joins: its bed must be there under its water.)
+						if (S.JoinFrom < 1.f)
+						{
+							bool bBuried = false;
+							for (int32 i = FMath::FloorToInt32(S.JoinFrom * (L.Num() - 1)); i < L.Num() && !bBuried; i += FMath::Max(1, L.Num() / 40))
+							{
+								bBuried = Gen.GetHeight((T->X0 + L[i].X) * 100.0, (T->Y0 + L[i].Y) * 100.0) * 0.01 > L[i].Z + 0.05;
+								if (bBuried && JoinsWhere.Len() < 200)
+								{
+									JoinsWhere += FString::Printf(TEXT(" %.2f,%.2f;"), (T->X0 + L[i].X) / 1000.0, (T->Y0 + L[i].Y) / 1000.0);
+								}
+							}
+							++Joins;
+							JoinsBuried += bBuried ? 1 : 0;
+						}
+						const int32 m = L.Num() / 2;
+						const FVector2D Mid(T->X0 + L[m].X, T->Y0 + L[m].Y);
+						const FVector2D Way = FVector2D(FVector2f(L[m + 1]) - FVector2f(L[m - 1])).GetSafeNormal(), Across(-Way.Y, Way.X);
+						const double Edge = S.Half() + 0.5 * S.BankW() + 0.5;
+						const double Water = L[m].Z;
+						const double Low = FMath::Min(Gen.GetHeight((Mid.X + Across.X * Edge) * 100.0, (Mid.Y + Across.Y * Edge) * 100.0), Gen.GetHeight((Mid.X - Across.X * Edge) * 100.0, (Mid.Y - Across.Y * Edge) * 100.0)) * 0.01;
+						const double Bed = Gen.GetHeight(Mid.X * 100.0, Mid.Y * 100.0) * 0.01;
+						++Looked;
+						Float03 += Low < Water - 0.3 ? 1 : 0;
+						Float2 += Low < Water - 2.0 ? 1 : 0;
+						Buried += Bed > Water + 0.05 ? 1 : 0;
+						if (Bed > Water + 0.05 && BuriedWhere.Len() < 400)
+						{
+							BuriedWhere += FString::Printf(TEXT(" %.1f m at %.3f,%.3f (%.1f m wide, water %.1f, flags %d);"), Bed - Water, Mid.X / 1000.0, Mid.Y / 1000.0, S.Width, Water, S.Flags);
+						}
+						if (Low < Water - 2.0)
+						{
+							// (The broad ground itself under the water there, or cut away or roughened since.)
+							BroadLow += Tiles->SmoothHeightM(*T, Mid.X, Mid.Y) < Water - 1.0 ? 1 : 0;
+						}
+						if (Low < Water - 2.0)
+						{
+							Worst.Add({ Water - Low, Mid / 1000.0 });
+						}
+					}
+				}
+				Worst.Sort([](const TPair<double, FVector2D>& A, const TPair<double, FVector2D>& B) { return A.Key > B.Key; });
+				FString Where;
+				for (int32 i = 0; i < FMath::Min(5, Worst.Num()); ++i)
+				{
+					Where += FString::Printf(TEXT(" %.1f m at %.2f,%.2f;"), Worst[i].Key, Worst[i].Value.X, Worst[i].Value.Y);
+				}
+				UE_LOG(LogTerrainStats, Display, TEXT("Rivers' water edge: of %d stretches, the ground beside the water lower than it by over 0.3 m at %d, over 2 m at %d; the bed above the water at %d.%s"),
+					Looked, Float03, Float2, Buried, *Where);
+				UE_LOG(LogTerrainStats, Display, TEXT("  of those over 2 m, the broad ground itself lower than the water at %d; stretches whose water ends over 0.5 m off the next one's: %d; side streams bending into a river: %d, the ground over their water somewhere along the bend at %d.%s"),
+					BroadLow, Hanging, Joins, JoinsBuried, *JoinsWhere);
+				if (!BuriedWhere.IsEmpty())
+				{
+					UE_LOG(LogTerrainStats, Display, TEXT("  the bed above the water:%s"), *BuriedWhere);
+				}
+			}
+
+			// Do neighbouring tiles draw the same river where they meet? (A stretch near the edge is worked out by both.)
+			{
+				int32 Pairs = 0, Off05 = 0, OffArea = 0;
+				FString SameWidth;
+				double WorstOff = 0.0;
+				FVector2D WorstAt(0.0, 0.0);
+				TArray<FVector3f> La, Lb;
+				for (int32 a = 0; a < Ts.Num(); ++a)
+				{
+					for (int32 b = 0; b < Ts.Num(); ++b)
+					{
+						const FProcLandTile& A = *Ts[a];
+						const FProcLandTile& B = *Ts[b];
+						if (a == b || FMath::Abs(A.Key.X - B.Key.X) > 1 || FMath::Abs(A.Key.Y - B.Key.Y) > 1)
+						{
+							continue;
+						}
+						TMap<FIntPoint, int32> ByNode;
+						for (int32 s = 0; s < B.Segs.Num(); ++s)
+						{
+							ByNode.Add(FIntPoint(B.Segs[s].NodeX, B.Segs[s].NodeY), s);
+						}
+						for (const int32 q : A.OwnSegs)
+						{
+							const FProcRiverSeg& Sa = A.Segs[q];
+							const int32* Found = ByNode.Find(FIntPoint(Sa.NodeX, Sa.NodeY));
+							if (!Found)
+							{
+								continue;
+							}
+							const FProcRiverSeg& Sb = B.Segs[*Found];
+							Line(A, Sa, La);
+							Line(B, Sb, Lb);
+							double Off = FMath::Abs(Sa.Width - Sb.Width);
+							if (La.Num() != Lb.Num())
+							{
+								Off = 1e3;
+							}
+							else
+							{
+								for (int32 i = 0; i < La.Num(); ++i)
+								{
+									const FVector2D Pa(A.X0 + La[i].X, A.Y0 + La[i].Y), Pb(B.X0 + Lb[i].X, B.Y0 + Lb[i].Y);
+									Off = FMath::Max3(Off, FVector2D::Distance(Pa, Pb), double(FMath::Abs(La[i].Z - Lb[i].Z)));
+								}
+							}
+							++Pairs;
+							Off05 += Off > 0.5 ? 1 : 0;
+							// (A different width: the land draining into it differs, as the two windows see it.)
+							OffArea += Off > 0.5 && FMath::Abs(Sa.Width - Sb.Width) > 0.01f ? 1 : 0;
+							if (Off > 0.5 && FMath::Abs(Sa.Width - Sb.Width) <= 0.01f && SameWidth.Len() < 400)
+							{
+								SameWidth += FString::Printf(TEXT(" %.2f,%.2f (%.1f m wide, %.1f m off);"), (A.X0 + Sa.P[0].X) / 1000.0, (A.Y0 + Sa.P[0].Y) / 1000.0, Sa.Width, Off);
+							}
+							if (Off > WorstOff)
+							{
+								WorstOff = Off;
+								WorstAt = FVector2D(A.X0 + Sa.P[0].X, A.Y0 + Sa.P[0].Y) / 1000.0;
+							}
+						}
+					}
+				}
+				UE_LOG(LogTerrainStats, Display, TEXT("Rivers where tiles meet: %d stretches drawn by two tiles, %d differ by over 0.5 m (%d of them in width: the land draining into them differs), at most %.2f m (at %.2f, %.2f km)"), Pairs, Off05, OffArea, WorstOff, WorstAt.X, WorstAt.Y);
+				if (!SameWidth.IsEmpty())
+				{
+					UE_LOG(LogTerrainStats, Display, TEXT("  the same width but drawn apart:%s"), *SameWidth);
+				}
+			}
 		}
 
 		// -StatsMaps=X,Y,S+X,Y,S... -StatsDir=<folder>: shaded maps of squares (km: middle north, east; width) with the

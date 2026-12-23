@@ -177,6 +177,36 @@ namespace ProcTerrainTour
 				Out.Add({ TEXT("R5_HillsAir"), Up, FRotator(-12.f, float(FMath::RadiansToDegrees(FMath::Atan2(Dir.Y, Dir.X))), 0.f) });
 			}
 		}
+		// Meanders from above: the nearest river at least 5 m wide in wide loops (an oxbow lake by it if there is one near),
+		// looked down on from high enough to see a few loops.
+		{
+			const FSegAt* Best = nullptr;
+			double BestScore = 1e30;
+			for (const FSegAt& S : Segs)
+			{
+				if (S.S.Width >= 5.f && FMath::Min(S.S.Omega[0], S.S.Omega[1]) >= 1.4f)
+				{
+					// (An oxbow counts as 10 km nearer.)
+					const double Score = S.Dist - (S.S.OxR > 0.f ? 10000.0 : 0.0);
+					if (Score < BestScore)
+					{
+						Best = &S;
+						BestScore = Score;
+					}
+				}
+			}
+			if (Best)
+			{
+				const FVector2D Mid(Best->X0 + Best->S.P[2].X, Best->Y0 + Best->S.P[2].Y), P0(Best->X0 + Best->S.P[0].X, Best->Y0 + Best->S.P[0].Y);
+				const FVector2D Dir = (Mid - P0).GetSafeNormal();
+				const double Up = FMath::Clamp(Best->S.Lambda[0] * 1.6, 120.0, 900.0);
+				const FVector2D C = Mid - Dir * Up * 0.35;
+				const FVector Cam(C.X * 100.0, C.Y * 100.0, Best->S.Wl[2] * 100.0 + Up * 100.0);
+				Out.Add({ TEXT("R6_Meanders"), Cam, LookAt(Cam, FVector(Mid.X * 100.0, Mid.Y * 100.0, Best->S.Wl[2] * 100.0)) });
+				UE_LOG(LogProcTerrainTour, Display, TEXT("Terrain tour: meanders on a river %.1f m wide at %.1f, %.1f km (wavelength %.0f m%s)"), Best->S.Width, Mid.X / 1000.0, Mid.Y / 1000.0, Best->S.Lambda[0],
+					Best->S.OxR > 0.f ? TEXT(", oxbow lake beside it") : TEXT(""));
+			}
+		}
 		return Out;
 	}
 }

@@ -968,13 +968,14 @@ namespace ProcWorldBuild
 					float Allowed = 1.f;
 					switch (Type.Ground)
 					{
-					case EProcGroundRule::Grass: Allowed = G.Grass; break;
+					// (Little grass under a closed wood: the floor there is fallen leaves, ferns and young trees.)
+					case EProcGroundRule::Grass: Allowed = G.Grass * (1.f - 0.7f * FMath::SmoothStep(0.4f, 0.85f, Smp.TreeCover)); break;
 					case EProcGroundRule::Sand: Allowed = G.Sand * (1.f - G.Rock); break;
 					case EProcGroundRule::NotRock: Allowed = (1.f - G.Rock) * (1.f - G.Snow); break;
 					case EProcGroundRule::Rock: Allowed = G.Rock; break;
-					// The terrain material's forest floor takes over from the grass textures between these tree covers: the
-					// grass carries on under the trees, but thinner.
-					case EProcGroundRule::Meadow: Allowed = G.Grass * (1.f - 0.45f * FMath::SmoothStep(0.3f, 0.75f, Smp.TreeCover)); break;
+					// The terrain material's forest floor takes over from the grass textures between these tree covers: under
+					// the trees the grass is thin, among their ferns, saplings and fallen leaves.
+					case EProcGroundRule::Meadow: Allowed = G.Grass * (1.f - 0.75f * FMath::SmoothStep(0.3f, 0.8f, Smp.TreeCover)); break;
 					default: break;
 					}
 					if (Rg >= Allowed)

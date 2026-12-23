@@ -983,7 +983,7 @@ bool AProceduralOceanWorld::FindAlongside(const AOceanShip* Ship, FVector& OutAt
 	return true;
 }
 
-void AProceduralOceanWorld::CarryJumper()
+void AProceduralOceanWorld::UpdateAboard()
 {
 	// Standing on a deck the player goes with the ship by themself; in the air (a jump, or let go of the wheel) the ship
 	// would sail on from under them. So they are carried along with her until they land.
@@ -994,13 +994,13 @@ void AProceduralOceanWorld::CarryJumper()
 	AOceanShip* On = Base ? Cast<AOceanShip>(Base->GetOwner()) : (bAtHelm ? PlayerShip.Get() : nullptr);
 	if (On)
 	{
-		JumpShip = On;
+		AboardShip = On;
 	}
 	else if (!Move || Move->MovementMode != MOVE_Falling)
 	{
-		JumpShip = nullptr;
+		AboardShip = nullptr;
 	}
-	const AOceanShip* Ship = JumpShip.Get();
+	const AOceanShip* Ship = AboardShip.Get();
 	if (!Ship)
 	{
 		return;
@@ -1008,23 +1008,28 @@ void AProceduralOceanWorld::CarryJumper()
 	const FTransform Now(FRotator(0.0, Ship->GetHeading(), 0.0), FVector(Ship->GetActorLocation().X, Ship->GetActorLocation().Y, 0.0));
 	if (!On)
 	{
-		const FVector Local = JumpShipWas.InverseTransformPosition(Char->GetActorLocation());
-		if (FMath::Abs(Local.X) < Ship->GetSpec().LengthM * 50.0 && FMath::Abs(Local.Y) < Ship->GetSpec().BeamM * 50.0)
+		const FOceanShipSpec& S = Ship->GetSpec();
+		const FVector Local = AboardWas.InverseTransformPosition(Char->GetActorLocation());
+		// (Her sides draw in towards the bow and the stern: beside them the player falls past the deck, and into the sea.)
+		const double HalfHeight = Char->GetCapsuleComponent() ? Char->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 90.0;
+		const double FeetZ = Ship->GetActorTransform().InverseTransformPosition(Char->GetActorLocation() - FVector(0.0, 0.0, HalfHeight)).Z;
+		const double LowestZ = OceanShipModels::FHull(Ship->GetShipType()).DeckZ(0.5) - 40.0; // (amidships her deck, or a boat's floor, is lowest)
+		if (FMath::Abs(Local.X) < S.LengthM * 50.0 && FMath::Abs(Local.Y) < S.BeamM * 50.0 && FeetZ > LowestZ)
 		{
 			Char->AddActorWorldOffset(Now.TransformPosition(Local) - Char->GetActorLocation(), true);
 		}
 		else
 		{
-			JumpShip = nullptr; // (over the side)
+			AboardShip = nullptr; // (over the side)
 		}
 	}
-	JumpShipWas = Now;
+	AboardWas = Now;
 }
 
 void AProceduralOceanWorld::UpdatePlayerShip(const FVector& View, float DeltaSeconds)
 {
 	UpdateSailTest();
-	CarryJumper();
+	UpdateAboard();
 	// The ships' windows and lanterns lit as the daylight goes.
 	AOceanShip::SetNight(SkyCycle ? 1.f - FMath::SmoothStep(0.04f, 0.4f, SkyCycle->GetDaylight()) : 0.f);
 	const double Range = ShipViewDistanceM * 100.0;

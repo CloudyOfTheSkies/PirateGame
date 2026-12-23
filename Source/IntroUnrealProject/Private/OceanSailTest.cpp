@@ -37,6 +37,7 @@ namespace
 		int32 Step = 0;
 		double Since = 0.0;
 		int32 Tries = 0;
+		double SeaAt = -1.0;
 		TWeakObjectPtr<AOceanShip> Ship, Boat;
 		TArray<TWeakObjectPtr<AOceanShip>> Fleet;
 		FVector LocalWas = FVector::ZeroVector, Berth = FVector::ZeroVector, Sea = FVector::ZeroVector;
@@ -446,6 +447,23 @@ void AProceduralOceanWorld::UpdateSailTest()
 		{
 			Char->StopJumping();
 			T.Check(DeckUnder(Char) == Ship && FVector::Dist2D(Local, T.LocalWas) < 40.0, FString::Printf(TEXT("a jump lands back where it began (%.0f cm off)"), FVector::Dist2D(Local, T.LocalWas)));
+			T.Next(Now, 50);
+		}
+		break;
+	case 50: // Over the side, where her stern is narrower than she is amidships: into the sea, not through it.
+		if (T.Tries == 0)
+		{
+			T.Tries = 1;
+			Put(FVector(Ship->GetSpec().LengthM * -49.0, Ship->GetSpec().BeamM * 47.0, Ship->GetSpec().FreeboardM * 100.0 + 60.0));
+		}
+		else if (T.SeaAt < 0.0 && Char->GetCharacterMovement()->MovementMode == MOVE_Swimming)
+		{
+			T.SeaAt = FMath::Max(Weather->GetSurfaceAt(Feet.X, Feet.Y) - Feet.Z, 0.0);
+		}
+		if (In > 5.0)
+		{
+			T.Check(Char->GetCharacterMovement()->MovementMode == MOVE_Swimming && T.SeaAt >= 0.0 && T.SeaAt < 250.0, FString::Printf(TEXT("over the side the sea catches the player (movement %d, feet %.0f cm under when they began to swim)"),
+				int32(Char->GetCharacterMovement()->MovementMode.GetValue()), T.SeaAt));
 			T.Next(Now, 100);
 		}
 		break;
@@ -469,7 +487,15 @@ void AProceduralOceanWorld::UpdateSailTest()
 			}
 		}
 		++T.Ticks;
-		T.OffDeck += DeckUnder(Char) == Ship ? 0 : 1;
+		if (DeckUnder(Char) != Ship)
+		{
+			++T.OffDeck;
+			if (T.OffDeck % 20 == 1)
+			{
+				UE_LOG(LogOceanSailTest, Display, TEXT("Sail test: off the deck: movement %d, feet %.0f, %.0f, %.0f in her frame, the sea %.0f above them"), int32(Char->GetCharacterMovement()->MovementMode.GetValue()),
+					Local.X, Local.Y, Local.Z, Weather->GetSurfaceAt(Feet.X, Feet.Y) - Feet.Z);
+			}
+		}
 		if (In > 40.0)
 		{
 			for (int32 i = 0; i < T.Fleet.Num(); ++i)

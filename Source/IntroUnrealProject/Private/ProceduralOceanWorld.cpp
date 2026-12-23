@@ -1285,6 +1285,8 @@ bool AProceduralOceanWorld::BoardShip(AOceanShip* Ship)
 				Move->StopMovementImmediately();
 				Move->SetMovementMode(MOVE_Falling);
 			}
+			AboardShip = Ship; // (from the first moment, or a wave beside her could keep them swimming)
+			AboardWas = FTransform(FRotator(0.0, Ship->GetHeading(), 0.0), FVector(Ship->GetActorLocation().X, Ship->GetActorLocation().Y, 0.0));
 			return true;
 		}
 	}
@@ -6227,7 +6229,9 @@ void AProceduralOceanWorld::UpdateSwimWater()
 	// Up in the air or inland there is no sea to keep up with.
 	if (Loc.Z < 5000.0)
 	{
-		const FVector Want(Loc.X, Loc.Y, Surface - SwimDepthCm * 0.5);
+		// (Aboard a ship her deck keeps them out of a wave that stands higher than it.)
+		const double Top = AboardShip.IsValid() ? FMath::Min(Surface, Loc.Z - 150.0) : Surface;
+		const FVector Want(Loc.X, Loc.Y, Top - SwimDepthCm * 0.5);
 		const FVector Have = SwimVolume->GetActorLocation();
 		if (FVector::Dist2D(Want, Have) > 4000.0)
 		{

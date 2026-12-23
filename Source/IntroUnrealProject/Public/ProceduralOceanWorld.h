@@ -634,10 +634,10 @@ private:
 	TArray<TWeakObjectPtr<class AOceanShip>> LeftShips;
 	bool bAtHelm = false;
 	float HelmArmWas = -1.f;
-	/** Carries the player, jumping on a ship's deck, along with her; the ship, and where she was at the last tick. */
-	void CarryJumper();
-	TWeakObjectPtr<class AOceanShip> JumpShip;
-	FTransform JumpShipWas;
+	/** The ship the player is aboard (on her deck, at her helm, or in the air over her: then carried along), and where she was at the last tick. */
+	void UpdateAboard();
+	TWeakObjectPtr<class AOceanShip> AboardShip;
+	FTransform AboardWas;
 	/** The new wrecks (OceanWrecks.cpp); false when their meshes are missing (the old ones are put out instead). */
 	bool UpdateShipwrecks(const FVector& View);
 	TMap<FIntPoint, TWeakObjectPtr<class UStaticMeshComponent>> ShipwreckParts;

@@ -144,7 +144,13 @@ namespace
 		}
 		// The keel.
 		const double Tk = (T0 + T1) * 0.5;
-		Kit::Box(M, FTransform(FVector(H.X(Tk), 0.0, H.Keel(Tk) - 8.0)) * Xf, FVector((T1 - T0) * H.L * 0.5, 9.0, 9.0), W.Rib);
+		constexpr int32 Lengths = 16; // (following her curve up to the stem and the stern)
+		for (int32 i = 0; i < Lengths; ++i)
+		{
+			const double Ta = FMath::Lerp(T0, T1, double(i) / Lengths), Tb = FMath::Lerp(T0, T1, double(i + 1) / Lengths);
+			const FVector A(H.X(Ta), 0.0, H.Keel(Ta) - 8.0), B(H.X(Tb), 0.0, H.Keel(Tb) - 8.0);
+			Kit::Box(M, FTransform(FRotationMatrix::MakeFromXZ(B - A, FVector::UpVector).ToQuat(), (A + B) * 0.5) * Xf, FVector((B - A).Size() * 0.5 + 1.0, 9.0, 9.0), W.Rib);
+		}
 		Kit::CollideBox(M, FTransform(FVector(H.X(Tk), 0.0, H.Keel(Tk) + 10.0)) * Xf, FVector((T1 - T0) * H.L * 0.5, H.bBoat ? 8.0 : 30.0, 22.0));
 	}
 

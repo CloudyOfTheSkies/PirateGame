@@ -9,6 +9,7 @@
 #include "ProcWorldBuilders.h"
 #include "ProcFarTrees.h"
 #include "ProcRiverWater.h"
+#include "OceanSeaPlants.h"
 #include "ProcTerrainTour.h"
 #include "OceanBuildingKit.h"
 #include "OceanSettlements.h"
@@ -1911,6 +1912,13 @@ void AProceduralOceanWorld::DestroyGeneratedComponents()
 	}
 	for (UActorComponent* C : RiverWaterComponents) Kill(C);
 	RiverWaterComponents.Empty();
+	if (SeaPlants.IsValid())
+	{
+		SeaPlants->Release();
+		SeaPlants.Reset();
+	}
+	for (UActorComponent* C : SeaPlantComponents) Kill(C);
+	SeaPlantComponents.Empty();
 	if (Settlements.IsValid())
 	{
 		Settlements->Release();
@@ -2090,6 +2098,20 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 		// (Never more than the furthest a player may set: in the editor RenderDistanceCm is endless, and the water
 		// squares wanted out to there ran the editor out of memory.)
 		RiverWater->Update(View, FMath::Min(RenderDistanceCm(), double(MaxRenderDistanceM) * 100.0));
+	}
+	// The sea plants and corals (OceanSeaPlants.h).
+	if (SeaPlants.IsValid() && !SeaPlants->Uses(Generator.Get()))
+	{
+		SeaPlants->Release();
+		SeaPlants.Reset();
+	}
+	if (!SeaPlants.IsValid() && Generator.IsValid())
+	{
+		SeaPlants = MakeShared<FOceanSeaPlants>(*this, Generator, SeaPlantComponents);
+	}
+	if (SeaPlants.IsValid())
+	{
+		SeaPlants->Update(View, Weather.Get(), FoliageDistanceScale());
 	}
 	UpdateSettlements(View);
 	if (W->IsGameWorld())
@@ -2578,6 +2600,7 @@ bool AProceduralOceanWorld::IsStreamingSettled() const
 {
 	return PendingChunks.Num() == 0 && ReadyChunks.Num() == 0 && PendingFoliage.Num() == 0 && PendingCaves.Num() == 0 &&
 		(!FarTrees.IsValid() || FarTrees->IsSettled()) && (!Settlements.IsValid() || Settlements->IsSettled()) &&
+		(!SeaPlants.IsValid() || SeaPlants->IsSettled()) &&
 		LastFoliageView.X < 1e29 && LastCaveView.X < 1e29;
 }
 
@@ -3527,6 +3550,16 @@ void AProceduralOceanWorld::BuildTourStops()
 				}
 			}
 		}
+	}
+	// The sea plants and corals (-OceanWorldTourOnly=A; OceanSeaPlants.h): seagrass, kelp, the wracks at low and high
+	// water, mangroves, a reef from under water and over its flat, soft corals and sargassum; in summer, fair, at 11:00.
+	for (const OceanSeaPlants::FTourStop& S : OceanSeaPlants::TourStops(Gen, Spawn))
+	{
+		Add(*S.Name, S.Location, S.Rotation);
+		TourStops.Last().Weather = int32(EOceanWeather::Fair);
+		TourStops.Last().Hour = 11.f;
+		TourStops.Last().Season = 4.5f;
+		TourStops.Last().WorldDay = S.WorldDay;
 	}
 	UE_LOG(LogOceanWorldActor, Display, TEXT("Screenshot tour: %d stops"), TourStops.Num());
 }
@@ -6140,7 +6173,9 @@ void AProceduralOceanWorld::UpdateFoliage(const FVector& View)
 		const double R = FoliageReachCm(Type);
 		FReach& Rc = Reach[TypeIndex];
 		Rc.Cs = FoliageCellCm(TypeIndex);
-		Rc.bInRange = Type.Meshes.Num() > 0 && Type.DensityPer100m2 > 0.f && Above < R;
+		Rc.bInRange = Type.Meshes.Num() > 0 && Type.DensityPer100m2 > 0.f && Above < R &&
+			// (The old kelp, sea grass and coral rows give way to the sea plants, once their models are built.)
+			!(SeaPlants.IsValid() && SeaPlants->HasMeshes() && OceanSeaPlants::ReplacesFoliageRow(Type.Name));
 		Rc.Horizontal = Rc.bInRange ? FMath::Sqrt(FMath::Max(R * R - Above * Above, 0.0)) : 0.0;
 	}
 

@@ -5918,4 +5918,7 @@ bool BuildRainAndWet()
 
 } // namespace OceanWorldAssets
 
+// The sea plants and corals: their material, instances and models (BuildSeaPlants).
+#include "OceanSeaPlantAssets.inl"
+
 #endif // WITH_EDITOR

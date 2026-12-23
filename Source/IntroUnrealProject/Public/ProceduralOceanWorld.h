@@ -794,6 +794,12 @@ private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UActorComponent>> RiverWaterComponents;
 
+	// --- sea plants and corals ---
+	/** Seagrass, kelp, wracks, mangroves, sargassum and coral reefs round the view (see OceanSeaPlants.h). */
+	TSharedPtr<class FOceanSeaPlants> SeaPlants;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UActorComponent>> SeaPlantComponents;
+
 	// --- settlements (OceanSettlements.h) ---
 	/** The hamlets, villages, towns and cities round the view: their buildings near, blocks far off (OceanSettlementStream.h). */
 	TSharedPtr<class FOceanSettlementStream> Settlements;

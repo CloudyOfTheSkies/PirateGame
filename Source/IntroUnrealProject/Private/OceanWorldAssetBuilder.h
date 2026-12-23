@@ -72,6 +72,13 @@ namespace OceanWorldAssets
 	 */
 	bool BuildRainAndWet();
 
+	/**
+	 * The sea plants and corals (OceanSeaPlants.h): their material M_OW_SeaPlants (moved by the waves, the current, the
+	 * wind and the tide), its instances MI_OW_Sea_* and the models SM_OW_Sea_* (of only those kinds, as Eelgrass+Wrack,
+	 * if any are named). Touches nothing else. (OceanSeaPlantAssets.inl)
+	 */
+	bool BuildSeaPlants(const FString& OnlyKinds = FString());
+
 	/** Removes the health, fall damage and sprint features (and their bars) from the third person character. */
 	bool RemoveHealthAndSprint();
 

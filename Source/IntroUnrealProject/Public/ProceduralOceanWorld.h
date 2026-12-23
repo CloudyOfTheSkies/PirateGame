@@ -88,6 +88,22 @@ struct INTROUNREALPROJECT_API FProcFoliageType
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Foliage")
 	FString Name;
 
+	/**
+	 * A plant of the species table (ProcPlantSpecies.h): its key. Where it grows, how thick and in which layer of the
+	 * woods, and how it grows and ages, come from there (ProcPlantPlacement.h), not from the rules below.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Species")
+	FString Species;
+
+	/**
+	 * A species' models, loaded only while it grows near the player (OceanPlantLoader.h): Meshes and BareMeshes are
+	 * filled from these at runtime, and emptied again before the level is saved.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Species")
+	TArray<TSoftObjectPtr<UStaticMesh>> SoftMeshes;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Species")
+	TArray<TSoftObjectPtr<UStaticMesh>> SoftBareMeshes;
+
 	/** Look-alike variants; each instance is one of them. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Foliage")
 	TArray<TObjectPtr<UStaticMesh>> Meshes;
@@ -133,7 +149,8 @@ struct INTROUNREALPROJECT_API FProcFoliageType
 
 	/**
 	 * The climate it grows in: the mean yearly temperature (C) at the ground where it stands (FProcWorldGenerator::
-	 * MeanTempC), with a soft edge of a degree or two; bNorthOnly: only north of the equator.
+	 * MeanTempC), with a soft edge of a degree or two. (bNorthOnly is no longer used: every tree grows where it really
+	 * does, from the species table.)
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rules")
 	float MinTempC = -100.f;
@@ -541,6 +558,8 @@ public:
 	TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> GetGeneratorShared() const { return Generator; }
 
 	virtual void OnConstruction(const FTransform& Transform) override;
+	/** (The species' models the plant loader filled in are not saved with the level: see OceanPlantLoader.h.) */
+	virtual void Serialize(FArchive& Ar) override;
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 	virtual void Tick(float DeltaSeconds) override;
@@ -821,6 +840,15 @@ private:
 	/** The woods' shared tree spots (see ProcForest.h), for this generator. */
 	TSharedPtr<class FProcForest, ESPMode::ThreadSafe> ForestSpots;
 	const FProcWorldGenerator* ForestSpotsFor = nullptr;
+	/** Loads the models of the species that grow near the view (OceanPlantLoader.h). */
+	TSharedPtr<class FOceanPlantLoader> PlantLoader;
+	/** Drops a species row's cells and spare components and lets go of its models (it is reloaded when wanted again). */
+	void ForgetPlantRow(int32 TypeIndex);
+	/** Every tree near the player with a trunk of its own (OceanNearTrunks.h); told when the plants' cells change. */
+	TSharedPtr<class FOceanNearTrunks> NearTrunks;
+	bool bNearTreesChanged = true;
+	void UpdatePlantRows(const FVector& View);
+	void UpdateNearTrunks(const FVector& View);
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UActorComponent>> FoliageComponents;

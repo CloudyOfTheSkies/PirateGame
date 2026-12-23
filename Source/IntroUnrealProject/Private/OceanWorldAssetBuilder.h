@@ -36,6 +36,17 @@ namespace OceanWorldAssets
 	 * Several can run side by side, each with its own kinds, before one BuildGrassAndTrees("None") for all the rest.
 	 */
 	bool BuildTreeModels(const FString& OnlyTrees, int32 First, bool bBareOnly = false);
+	/**
+	 * The species table's models (ProcPlantSpecies.h): of those named in Only (keys as Oak+Birch, or Trees, Bushes,
+	 * Ground; all if empty), every variant, the bare copies of those that lose their leaves, the fruit trees' fallen
+	 * fruit. Shard i of n takes every n-th species (several commandlets side by side); bMissingOnly skips those built.
+	 */
+	bool BuildPlantModels(const FString& Only, bool bBareOnly, bool bMissingOnly, int32 Shard, int32 Shards);
+	/**
+	 * Only the plants: MPC_OW_Plants, M_OW_Vegetation and the plants' instances, and the species' rows in the level's
+	 * foliage table (the old tree, bush and fern rows out). Touches nothing else.
+	 */
+	bool BuildPlants();
 
 	/**
 	 * Builds the woods past where the trees are drawn (ProcFarTrees.h): /Game/OceanWorld/Meshes/SM_OW_FarTrees_* and

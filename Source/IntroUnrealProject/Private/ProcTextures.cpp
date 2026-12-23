@@ -556,44 +556,62 @@ void ProcTextures::Bark(EBark Type, int32 Size, TArray<FColor>& OutDetail, TArra
 		}, OutDetail, OutNormal);
 		break;
 	case EBark::Smooth:
-		BakeDetailMaps(Size, true, 4.f, [&](float U, float V, float& H, float& D)
+		BakeDetailMaps(Size, true, 6.f, [&](float U, float V, float& H, float& D)
 		{
-			// Smooth grey skin, faintly mottled, with fine rings.
+			// Smooth grey skin: blotched with paler and darker patches (lichen, old wounds), short breathing slits across
+			// it, faint rings and a few wrinkles.
 			const float M1 = TileFbm(U, V, 4, 3, Seed);
 			const float M2 = TileFbm(U, V, 24, 2, Seed + 3u);
+			const float Patch = SmoothStepF(0.08f, 0.3f, TileFbm(U, V, 5, 4, Seed + 7u));
+			const float Shade = SmoothStepF(0.1f, 0.35f, TileFbm(U, V, 3, 4, Seed + 11u));
+			const float Slit = SmoothStepF(0.22f, 0.42f, TileNoise2(U, V, 10, 44, Seed + 13u));
+			const float Wrinkle = SmoothStepF(0.1f, 0.f, FMath::Abs(TileNoise2(U + M1 * 0.05f, V, 5, 16, Seed + 17u))) * Shade;
 			const float Rings = 0.5f + 0.5f * FMath::Cos(2.f * PI * (V * 14.f + M1 * 0.4f));
-			H = M2 * 0.3f + Rings * 0.1f;
-			D = 0.5f + M1 * 0.06f + M2 * 0.03f - Rings * 0.02f;
+			H = M2 * 0.35f + Rings * 0.1f - Slit * 0.45f - Wrinkle * 0.3f + Patch * 0.08f;
+			D = 0.47f + M1 * 0.1f + M2 * 0.07f + Patch * 0.13f - Shade * 0.08f - Slit * 0.14f - Wrinkle * 0.08f - Rings * 0.02f;
 		}, OutDetail, OutNormal);
 		break;
 	case EBark::Plated:
-		BakeDetailMaps(Size, true, 14.f, [&](float U, float V, float& H, float& D)
+		BakeDetailMaps(Size, true, 7.f, [&](float U, float V, float& H, float& D)
 		{
-			// Flat plates, longer than they are wide, between deep dark fissures.
-			float F1, F2;
-			uint32 Id;
-			const float Wu = U + TileFbm(U, V, 4, 2, Seed + 3u) * 0.03f;
-			TileVoronoi(Wu, V, 5, 3, Seed, F1, F2, Id);
-			const float Edge = F2 - F1;
-			const float Fissure = SmoothStepF(0.12f, 0.f, Edge);
-			const float Tone = FProcNoise::HashToUnit(Id);
-			const float Flake = TileFbm(U, V, 40, 2, Seed + 9u);
-			H = SmoothStepF(0.f, 0.25f, Edge) + Flake * 0.06f;
-			D = (0.45f + 0.14f * Tone + Flake * 0.04f) * (1.f - 0.75f * Fissure);
+			// Long ragged plates running up the trunk, between meandering furrows, broken here and there across, each
+			// peeling in thin layers.
+			constexpr int32 Columns = 7, Rows = 2;
+			const float Wu = U + TileFbm(U, V, 3, 3, Seed + 3u) * 0.09f + TileNoise2(U, V, 17, 9, Seed + 5u) * 0.012f;
+			const float X = Wu * Columns;
+			const int32 Col = FMath::FloorToInt32(X);
+			const float Fx = X - Col;
+			const uint32 ColHash = FProcNoise::Hash(uint32(((Col % Columns) + Columns) % Columns), Seed + 1u);
+			const float Y = V * Rows + FProcNoise::HashToUnit(ColHash) + TileNoise2(U, V, 12, 6, Seed + 7u) * 0.12f;
+			const int32 Row = FMath::FloorToInt32(Y);
+			const float Fy = Y - Row;
+			const uint32 Id = FProcNoise::Hash(ColHash, uint32(((Row % Rows) + Rows) % Rows), Seed + 2u);
+			const float Ragged = TileFbm(U, V, 14, 3, Seed + 9u);
+			const float Furrow = SmoothStepF(0.2f, 0.02f, FMath::Min(Fx, 1.f - Fx) + Ragged * 0.12f);
+			const float Break = SmoothStepF(0.045f, 0.005f, FMath::Min(Fy, 1.f - Fy) + Ragged * 0.03f);
+			const float Dark = FMath::Max(Furrow, Break * 0.7f);
+			const float Layer = TileNoise2(U + Ragged * 0.03f, V, 26, 9, Seed + 11u) * 0.7f + TileNoise2(U, V, 52, 18, Seed + 13u) * 0.3f;
+			const float Step = FMath::FloorToFloat((Layer + 1.f) * 3.f) / 6.f; // (the layers' edges)
+			const float Fine = TileFbm(U, V, 56, 2, Seed + 15u);
+			H = (1.f - Dark) * (0.65f + Step * 0.45f) + Fine * 0.06f;
+			D = (0.43f + 0.08f * FProcNoise::HashToUnit(Id) + Step * 0.1f + Fine * 0.05f) * (1.f - 0.36f * Dark);
 		}, OutDetail, OutNormal);
 		break;
 	case EBark::Scaly:
-		BakeDetailMaps(Size, true, 10.f, [&](float U, float V, float& H, float& D)
+		BakeDetailMaps(Size, true, 4.f, [&](float U, float V, float& H, float& D)
 		{
-			// Small overlapping scales, each lighter at its lower edge.
+			// Thin flaking scales of uneven size, each lifting a little at its lower edge.
 			float F1, F2;
 			uint32 Id;
-			TileVoronoi(U, V, 14, 16, Seed, F1, F2, Id);
+			const float Warp = TileFbm(U, V, 6, 3, Seed + 3u);
+			const float Wu = U + Warp * 0.08f, Wv = V + TileFbm(U, V, 7, 3, Seed + 5u) * 0.07f;
+			TileVoronoi(Wu, Wv, 16, 11, Seed, F1, F2, Id);
 			const float Edge = F2 - F1;
 			const float Tone = FProcNoise::HashToUnit(Id);
-			const float Lip = SmoothStepF(0.05f, 0.25f, Edge);
-			H = Lip * (0.7f + 0.3f * Tone);
-			D = (0.4f + 0.16f * Tone) * (0.55f + 0.45f * Lip);
+			const float Lip = SmoothStepF(0.01f, 0.2f, Edge + TileNoise2(U, V, 40, 40, Seed + 7u) * 0.08f);
+			const float Fine = TileFbm(U, V, 40, 2, Seed + 9u);
+			H = Lip * (0.4f + 0.6f * Tone) + Fine * 0.2f;
+			D = (0.4f + 0.16f * Tone + Fine * 0.08f + Warp * 0.04f) * (0.84f + 0.16f * Lip);
 		}, OutDetail, OutNormal);
 		break;
 	case EBark::Palm:

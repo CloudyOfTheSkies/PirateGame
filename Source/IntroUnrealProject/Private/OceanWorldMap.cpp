@@ -1,4 +1,5 @@
 #include "OceanWorldMap.h"
+#include "OceanPlantMap.h"
 
 #include "OceanPixelUI.h"
 #include "OceanSailing.h"
@@ -6,7 +7,6 @@
 #include "OceanSettlements.h"
 #include "OceanWorldDebugOverlay.h"
 #include "OceanWorldMenu.h"
-#include "ProcForest.h"
 #include "ProcWorldGenerator.h"
 #include "ProceduralOceanWorld.h"
 #include "Async/ParallelFor.h"
@@ -60,7 +60,9 @@ namespace OceanMap
 		const FProcWorldSettings& Set = Gen.GetSettings();
 		FColor C = Mix(Lush, Dry, S.Dryness);
 		C = Mix(C, Sand, S.Sand + (Hm < 1.2f ? 1.f : 0.f));
-		const FColor Wood = Mix(Broadleaf, Evergreen, ProcForest::EvergreenShareAt(Gen, S.Xcm, Hm));
+		// (Dark evergreen woods in the cold and the tropics, broadleaf green between.)
+		const float TempC = Gen.MeanTempC(S.Xcm, Hm);
+		const FColor Wood = Mix(Broadleaf, Evergreen, FMath::Max(1.f - FMath::SmoothStep(2.f, 8.f, TempC), FMath::SmoothStep(19.f, 24.f, TempC)));
 		C = Mix(C, Wood, FMath::SmoothStep(0.25f, 0.7f, S.TreeCover));
 		C = Mix(C, Rock, FMath::Max(S.Alpine, S.Weight(EProcBiome::Mountain) * (1.f - S.TreeCover)) * 0.8f);
 		C = Mix(C, Snow, FMath::SmoothStep(Set.SnowLineM - 60.f, Set.SnowLineM + 60.f, Hm));
@@ -325,10 +327,11 @@ FVector2D UOceanWorldMap::BigCenter() const
 // ----------------------------------------------------------------------------------------------------
 
 TSharedPtr<UOceanWorldMap::FChartPixels> UOceanWorldMap::DrawPixels(TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> GenPtr, FVector2D Center, double CmPerPx, int32 W, int32 H,
-	bool bBigChart)
+	bool bBigChart, uint8 Layer)
 {
 	using namespace OceanMap;
 	TSharedPtr<FChartPixels> R = MakeShared<FChartPixels>();
+	R->Layer = Layer;
 	R->W = W;
 	R->H = H;
 	R->Center = Center;
@@ -372,8 +375,14 @@ TSharedPtr<UOceanWorldMap::FChartPixels> UOceanWorldMap::DrawPixels(TSharedPtr<F
 				Hm = Gen.MapHeightM(Wx, Wy);
 				C = Hm < 0.f ? Mix(Sea, Deep, -Hm / 600.f) : Mix(Sea, RoughColor(Gen, Hm), 0.8f);
 			}
+			// The other layers colour it their own way (past the world's edge it stays bare parchment).
+			const EOceanMapLayer Shown = EOceanMapLayer(Layer);
+			if (Shown != EOceanMapLayer::Chart && (!bBounded || (Wx >= Min.X && Wx <= Max.X && Wy >= Min.Y && Wy <= Max.Y)))
+			{
+				C = OceanPlantMap::PixelColor(Shown, Gen, Wx, Wy, Hm, bDetailed, CmPerPx);
+			}
 			// The polar snows and the pack ice.
-			if (!bBounded || (Wx >= Min.X && Wx <= Max.X && Wy >= Min.Y && Wy <= Max.Y))
+			if (Shown == EOceanMapLayer::Chart && (!bBounded || (Wx >= Min.X && Wx <= Max.X && Wy >= Min.Y && Wy <= Max.Y)))
 			{
 				if (Hm >= 0.f)
 				{
@@ -482,7 +491,8 @@ void UOceanWorldMap::KeepChart(int32 Index, const FVector& Player, double ViewWi
 	}
 	const double CmPerPx = ViewWidthCm / ViewW;
 	const int32 W = FMath::CeilToInt32(ViewW * Spare), H = FMath::CeilToInt32(ViewH * Spare);
-	bool bNeed = !C.bValid || FMath::Abs(C.CmPerPx - CmPerPx) > CmPerPx * 0.01 || FMath::Abs(C.H - H) > 2;
+	const uint8 Layer = Index == 1 ? BigLayer : 0;
+	bool bNeed = !C.bValid || FMath::Abs(C.CmPerPx - CmPerPx) > CmPerPx * 0.01 || FMath::Abs(C.H - H) > 2 || C.Layer != Layer;
 	if (!bNeed)
 	{
 		// Moved most of the way to the edge of what was drawn.
@@ -502,7 +512,10 @@ void UOceanWorldMap::KeepChart(int32 Index, const FVector& Player, double ViewWi
 	C.bBusy = true;
 	C.BusyCmPerPx = CmPerPx;
 	const bool bBigChart = Index == 1;
-	C.Task = UE::Tasks::Launch(UE_SOURCE_LOCATION, [Gen, Center, CmPerPx, W, H, bBigChart]() { return DrawPixels(Gen, Center, CmPerPx, W, H, bBigChart); },
+	C.Task = UE::Tasks::Launch(UE_SOURCE_LOCATION, [Gen, Center, CmPerPx, W, H, bBigChart, Layer]()
+		{
+			return DrawPixels(Gen, Center, CmPerPx, W, H, bBigChart, Layer);
+		},
 		UE::Tasks::ETaskPriority::BackgroundNormal);
 }
 
@@ -523,6 +536,7 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 	}
 	// The mouse, free over the big chart (or the corner one while Alt is held); Enter teleports to the mark.
 	UpdatePointer();
+	UpdateLayer(*O);
 	if (bMarked && IsBigShown())
 	{
 		if (APlayerController* PC = GetOwningPlayer(); PC && PC->WasInputKeyJustPressed(EKeys::Enter))
@@ -568,6 +582,7 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 		C.Center = P->Center;
 		C.CmPerPx = P->CmPerPx;
 		C.Towns = MoveTemp(P->Towns);
+		C.Layer = P->Layer;
 		C.W = P->W;
 		C.H = P->H;
 		C.bValid = true;
@@ -613,6 +628,11 @@ void UOceanWorldMap::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
 		if (Charts[1].bBusy)
 		{
 			Info = TEXT("Drawing the chart...   ") + Info;
+		}
+		Info += FString::Printf(TEXT("\nL: %s layer"), OceanPlantMap::LayerName(EOceanMapLayer(BigLayer)));
+		if (BigLayer != 0 && !HoverText.IsEmpty() && bHover && bHoverBig)
+		{
+			Info = HoverText + TEXT("\n") + Info;
 		}
 		// Where the mouse points, and the spot marked.
 		if (bMarked)
@@ -819,6 +839,10 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 
 	// The player's ship (OceanSailing.cpp).
 	OceanSailing::PaintChartShip(O, Geo, Out, Top + 6, [&](double X, double Y) { return ToLocal(X, Y); }, bBigChart ? 1.3f : 1.f);
+	if (bBigChart && C.bValid && C.Layer != 0 && Args && Cull)
+	{
+		PaintLegend(Geo, Out, Top + 6, *Args, *Cull);
+	}
 
 	// The player: an arrow in the middle, pointing the way they look (yaw 0 is north, up).
 	{
@@ -847,6 +871,81 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 		FSlateDrawElement::MakeLines(Out, Top + 3, Geo.ToPaintGeometry(), Tick, ESlateDrawEffect::None, Color::Gold(), false, 3.f);
 	}
 	return Top + 10;
+}
+
+// ----------------------------------------------------------------------------------------------------
+// The other layers (OceanPlantMap.h)
+// ----------------------------------------------------------------------------------------------------
+
+void UOceanWorldMap::UpdateLayer(AProceduralOceanWorld& World)
+{
+	APlayerController* PC = GetOwningPlayer();
+	// L, while the big chart is up (not while typing in the command box).
+	bool bTyping = false;
+	if (FSlateApplication::IsInitialized())
+	{
+		const TSharedPtr<SWidget> Focus = FSlateApplication::Get().GetKeyboardFocusedWidget();
+		bTyping = Focus.IsValid() && Focus->GetType().ToString().Contains(TEXT("EditableText"));
+	}
+	if (PC && IsBigShown() && !bTyping && PC->WasInputKeyJustPressed(EKeys::L))
+	{
+		BigLayer = uint8((BigLayer + 1) % uint8(EOceanMapLayer::Count));
+		HoverText.Reset();
+		HoverTextAt = FVector2D(1e30, 1e30);
+	}
+	// What grows where the mouse points (worked out off the game thread).
+	if (bHoverBusy && HoverTask.IsCompleted())
+	{
+		HoverText = HoverTask.GetResult();
+		bHoverBusy = false;
+	}
+	const TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> Gen = World.GetGeneratorShared();
+	if (BigLayer == 0 || !bHover || !bHoverBig || bHoverBusy || !Gen.IsValid() || FVector2D::Distance(HoverAt, HoverTextAt) < 200.0)
+	{
+		return;
+	}
+	HoverTextAt = HoverAt;
+	bHoverBusy = true;
+	HoverTask = UE::Tasks::Launch(UE_SOURCE_LOCATION, [Gen, At = HoverAt]() { return OceanPlantMap::Describe(*Gen, At.X, At.Y); },
+		UE::Tasks::ETaskPriority::BackgroundNormal);
+}
+
+int32 UOceanWorldMap::PaintLegend(const FGeometry& Geo, FSlateWindowElementList& Out, int32 Layer, const FPaintArgs& Args, const FSlateRect& Cull) const
+{
+	using namespace OceanPixelUI;
+	const EOceanMapLayer Shown = EOceanMapLayer(Charts[1].Layer);
+	TArray<TPair<FColor, FString>> Key;
+	OceanPlantMap::Legend(Shown, Key);
+	if (LegendFor != Charts[1].Layer || LegendLabels.Num() != Key.Num())
+	{
+		LegendLabels.Reset();
+		for (const TPair<FColor, FString>& K : Key)
+		{
+			LegendLabels.Add(SNew(SPixelText).Text(K.Value).Scale(2.f).Color(Color::Bone()));
+		}
+		LegendFor = Charts[1].Layer;
+	}
+	const FSlateBrush* White = FCoreStyle::Get().GetBrush("GenericWhiteBox");
+	const float Row = 20.f, Swatch = 14.f;
+	float Widest = 0.f;
+	for (const TSharedPtr<SPixelText>& L : LegendLabels)
+	{
+		Widest = FMath::Max(Widest, float(L->ComputeDesiredSize(1.f).X));
+	}
+	const FVector2f Size = FVector2f(Geo.GetLocalSize());
+	const FVector2f Box(Swatch + Widest + 24.f, Row * Key.Num() + 12.f);
+	const FVector2f From(8.f, FMath::Max(8.f, Size.Y - Box.Y - 8.f));
+	FSlateDrawElement::MakeBox(Out, Layer, Geo.ToPaintGeometry(Box, FSlateLayoutTransform(From)), White, ESlateDrawEffect::None,
+		FLinearColor(0.02f, 0.012f, 0.006f, 0.78f));
+	for (int32 i = 0; i < Key.Num(); ++i)
+	{
+		const FVector2f At = From + FVector2f(8.f, 6.f + Row * i);
+		FSlateDrawElement::MakeBox(Out, Layer + 1, Geo.ToPaintGeometry(FVector2f(Swatch, Swatch), FSlateLayoutTransform(At + FVector2f(0.f, 2.f))), White,
+			ESlateDrawEffect::None, FLinearColor::FromSRGBColor(Key[i].Key));
+		const FVector2f TextSize = FVector2f(LegendLabels[i]->ComputeDesiredSize(1.f));
+		LegendLabels[i]->OnPaint(Args, Geo.MakeChild(TextSize, FSlateLayoutTransform(At + FVector2f(Swatch + 8.f, 0.f))), Cull, Out, Layer + 1, FWidgetStyle(), true);
+	}
+	return Layer + 2;
 }
 
 // ----------------------------------------------------------------------------------------------------

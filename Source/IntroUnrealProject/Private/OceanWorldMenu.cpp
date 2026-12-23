@@ -400,6 +400,7 @@ TSharedRef<SWidget> UOceanWorldMenu::MakeControlsBoard(bool bCompact)
 				KeyList({ { TEXT("W A S D"), TEXT("walk and swim") }, { TEXT("Mouse"), TEXT("look about") }, { TEXT("Space"), TEXT("jump, swim up") },
 					{ TEXT("C / Ctrl"), TEXT("dive") }, { TEXT("F"), TEXT("fly, or stop flying") }, { TEXT("E"), TEXT("dig for treasure, climb aboard") },
 					{ TEXT("F9"), TEXT("mark this spot") }, { TEXT("F7"), TEXT("sail to a marked spot") }, { TEXT("M"), TEXT("the chart (admins: click to teleport)") },
+					{ TEXT("L"), TEXT("on the chart: temperature and forests") },
 					{ TEXT("/"), TEXT("captain's commands (admins)") }, { TEXT("F12"), TEXT("captain's log") }, { TEXT("Esc"), TEXT("this menu") } },
 					bCompact ? 2.9f : 3.3f, bCompact ? 1.f : 3.f)
 			]

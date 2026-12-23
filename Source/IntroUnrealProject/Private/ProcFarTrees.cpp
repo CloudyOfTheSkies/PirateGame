@@ -3,6 +3,7 @@
 #include "OceanSettlements.h"
 
 #include "ProcPlantMeshes.h"
+#include "ProcPlantSpecies.h"
 #include "ProcWorldGenerator.h"
 #include "ProceduralOceanWorld.h"
 #include "ProcWorldNoise.h"
@@ -246,6 +247,24 @@ TArray<FTreeKind> TreeKinds(const TArray<FProcFoliageType>& Foliage, TFunctionRe
 	TArray<FTreeKind> Out;
 	for (const FProcFoliageType& T : Foliage)
 	{
+		// The species table's canopy trees (their models may not be loaded: they go by their species).
+		if (!T.Species.IsEmpty())
+		{
+			const FPlantSpecies* Sp = ProcPlantSpecies::Find(T.Species);
+			if (!Sp || T.Child != EProcFoliageChild::None || !Sp->IsTree() || Sp->Layer != EPlantLayer::Canopy || Sp->Form == EPlantForm::Dead)
+			{
+				continue;
+			}
+			FTreeKind& K = Out.AddDefaulted_GetRef();
+			K.Species = ProcPlantSpecies::IndexOf(T.Species);
+			K.PerM2 = Sp->StemsPerHa * 1e-4f;
+			K.MinH = T.MinHeightM;
+			K.MaxH = T.MaxHeightM;
+			const bool bPalm = Sp->Form == EPlantForm::Palm || Sp->Form == EPlantForm::FanPalm || Sp->Form == EPlantForm::TreeFern || Sp->Form == EPlantForm::Banana;
+			K.Look = bPalm ? 2 : (Sp->IsConifer() && Sp->Habit != EPlantHabit::DeciduousNeedles ? 1 : (Sp->LosesLeaves() ? 0 : 3));
+			K.Size = FMath::Clamp(Sp->HeightM / 20.f, 0.5f, 2.8f);
+			continue;
+		}
 		if (!IsTree(T) || T.Child != EProcFoliageChild::None || T.Name.Contains(TEXT("Dead")) || T.DensityPer100m2 <= 0.f)
 		{
 			continue;
@@ -265,10 +284,9 @@ TArray<FTreeKind> TreeKinds(const TArray<FProcFoliageType>& Foliage, TFunctionRe
 		K.DryMax = T.DryMax;
 		K.Look = T.Name.Contains(TEXT("palm")) ? 2 : (T.TreeLife == EProcTreeLife::Conifer ? 1 : (T.TreeLife == EProcTreeLife::Evergreen ? 3 : 0));
 		K.Size = T.Name.Contains(TEXT("Canopy")) ? 2.6f : (T.Name.Contains(TEXT("Olive")) ? 0.6f : 1.f);
-		K.bClimate = ProcForest::HasClimate(T.MinTempC, T.MaxTempC, T.bNorthOnly);
+		K.bClimate = ProcForest::HasClimate(T.MinTempC, T.MaxTempC);
 		K.MinTempC = T.MinTempC;
 		K.MaxTempC = T.MaxTempC;
-		K.bNorthOnly = T.bNorthOnly;
 	}
 	return Out;
 }
@@ -456,6 +474,42 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 	const double Step = 300.0;
 	const double MaxSlopeCos = FMath::Cos(FMath::DegreesToRadians(36.0));
 	const int32 FirstVariant = int32(FProcNoise::Hash(uint32(Cell.X), uint32(Cell.Y), 0xF1u) % uint32(NumVariants));
+	// The species table's trees: only those that could grow in this cell at all are looked at (by its climate), with
+	// the region's flora of the cell's middle.
+	const TArray<FPlantSpecies>& AllSpecies = ProcPlantSpecies::All();
+	float Realms[EPlantRealm::Count];
+	ProcPlantSpecies::RealmsAt(Gen, X0 + CellCm * 0.5, Y0 + CellCm * 0.5, Realms);
+	const bool bSouth = Gen.GetLatitudeDeg(X0 + CellCm * 0.5) < 0.0;
+	TArray<int32, TInlineAllocator<48>> Near;
+	{
+		float Lo = 1e9f, Hi = -1e9f;
+		for (int32 k = 0; k < 9; ++k)
+		{
+			const double X = X0 + CellCm * (0.1 + 0.4 * (k % 3));
+			const double Y = Y0 + CellCm * (0.1 + 0.4 * (k / 3));
+			const float T = Gen.MeanTempC(X, FMath::Max(Gen.GetHeight(X, Y) * 0.01, 0.0));
+			Lo = FMath::Min(Lo, T);
+			Hi = FMath::Max(Hi, T);
+		}
+		for (int32 k = 0; k < Kinds.Num(); ++k)
+		{
+			const FTreeKind& K = Kinds[k];
+			if (K.Species == INDEX_NONE || !AllSpecies.IsValidIndex(K.Species))
+			{
+				continue;
+			}
+			const FPlantSpecies& Sp = AllSpecies[K.Species];
+			float RealmW = 0.f;
+			for (int32 r = 0; r < EPlantRealm::Count; ++r)
+			{
+				RealmW += (Sp.Realms & (1 << r)) ? Realms[r] : 0.f;
+			}
+			if (RealmW > 0.01f && Hi > Sp.MinTempC - 3.f && Lo < Sp.MaxTempC + 3.f && !((Sp.Hemi > 0 && bSouth) || (Sp.Hemi < 0 && !bSouth)))
+			{
+				Near.Add(k);
+			}
+		}
+	}
 	for (int32 Gy = 0; Gy < Grid; ++Gy)
 	{
 		for (int32 Gx = 0; Gx < Grid; ++Gx)
@@ -483,8 +537,78 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 			// the patches and the dice: on average).
 			float Per[4] = { 0.f, 0.f, 0.f, 0.f };
 			float SizeSum = 0.f; // (of the ones that keep their leaves: how big they are, on average)
+			float SpeciesW = 0.f, SpeciesStems = 0.f;
+			if (Near.Num() > 0)
+			{
+				// The species that suit the place (as the woods pick them: see ProcForest), and how thick a grown stand of them is.
+				FPlantClimate Cm;
+				Cm.HeightM = Hm;
+				Cm.TempC = Gen.MeanTempC(X, Hm);
+				Cm.Wet = FMath::Clamp(1.f - Smp.Dryness, 0.f, 1.f);
+				Cm.Soil = FMath::Clamp(0.2f + 0.45f * Cm.Wet + 2.f * Smp.WaterBed + 0.5f * Smp.Lake - 0.35f * Smp.Sand, 0.f, 1.f);
+				Cm.bCoast = Smp.Weight(EProcBiome::Beach) > 0.15f || (Hm < 6.f && Smp.Landness < 0.08f);
+				Cm.bSouth = bSouth;
+				for (int32 r = 0; r < EPlantRealm::Count; ++r)
+				{
+					Cm.Realm[r] = Realms[r];
+				}
+				for (int32 k : Near)
+				{
+					const FTreeKind& K = Kinds[k];
+					if (Hm < K.MinH || Hm > K.MaxH)
+					{
+						continue;
+					}
+					const FPlantSpecies& Sp = AllSpecies[K.Species];
+					const float F = ProcPlantSpecies::Fit(Sp, Cm);
+					if (F < 0.05f)
+					{
+						continue;
+					}
+					const float W = F * F * FMath::Max(Sp.Abundance, 0.01f);
+					Per[K.Look] += W;
+					SizeSum += K.Look == 3 ? W * K.Size : 0.f;
+					SpeciesW += W;
+					SpeciesStems += W * Sp.StemsPerHa;
+				}
+			}
+			if (SpeciesW > 0.f)
+			{
+				const float Woods = ProcForest::CanopyPer100m2(SpeciesStems / SpeciesW, Smp, WoodsSpacingM, WoodsFill) * FMath::Min(SpeciesW / 0.12f, 1.f) * 0.01f;
+				const float KeptSize = Per[3] > 0.f ? FMath::Clamp(SizeSum / Per[3], 0.5f, 3.f) : 1.f;
+				const float Expected = float(Woods * SquareM2);
+				const bool bClump = Expected >= 2.5f;
+				if (Rk >= (bClump ? FMath::Min(Expected / 6.f, 1.f) : FMath::Min(Expected, 1.f)))
+				{
+					continue;
+				}
+				const FVector Nrm = FVector(Smp.HeightCm - Gen.GetHeight(X + Step, Y), Smp.HeightCm - Gen.GetHeight(X, Y + Step), Step).GetSafeNormal();
+				if (Nrm.Z < MaxSlopeCos)
+				{
+					continue;
+				}
+				const FProcGroundCover G = Gen.GetGroundCover(Smp, Nrm);
+				if (Rg >= (1.f - G.Rock) * (1.f - G.Snow))
+				{
+					continue;
+				}
+				// Conifers, palms, broadleaf that keeps its leaves or loses them, as the species here are.
+				const float Pick = Rc * SpeciesW;
+				const int32 Look = Pick < Per[1] ? 1 : (Pick < Per[1] + Per[2] ? 2 : (Pick < Per[1] + Per[2] + Per[3] ? 3 : 0));
+				const int32 Kind = Look == 3 ? (bClump ? 5 : 6) : (bClump ? (Look == 1 ? 1 : 0) : (Look == 1 ? 3 : (Look == 2 ? 4 : 2)));
+				const int32 Variant = (FirstVariant + (Rv < 0.5f ? 0 : 1)) % NumVariants;
+				const float Scale = FMath::Lerp(bClump ? 0.85f : 0.8f, bClump ? 1.2f : 1.25f, Rs) * (Look == 3 ? KeptSize : 1.f);
+				R->PerMesh[Kind * NumVariants + Variant].Add(FTransform(FQuat(FVector::UpVector, Ryaw * 2.0 * PI), FVector(X, Y, Smp.HeightCm - 150.0),
+					FVector(Scale, Scale, Scale * FMath::Lerp(0.9f, 1.12f, Rz))));
+				++R->Count;
+				continue;
+			}
 			for (const FTreeKind& K : Kinds)
 			{
+				if (K.Species != INDEX_NONE)
+				{
+					continue;
+				}
 				if (Hm < K.MinH || Hm > K.MaxH || Smp.Dryness < K.DryMin || Smp.Dryness > K.DryMax)
 				{
 					continue;
@@ -510,7 +634,7 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 				}
 				if (K.bClimate)
 				{
-					Mult *= ProcForest::ClimateFit(Gen, K.MinTempC, K.MaxTempC, K.bNorthOnly, X, Hm); // (each in its own climate)
+					Mult *= ProcForest::ClimateFit(Gen, K.MinTempC, K.MaxTempC, X, Hm); // (each in its own climate)
 				}
 				Per[K.Look] += K.PerM2 * Mult;
 				SizeSum += K.Look == 3 ? K.PerM2 * Mult * K.Size : 0.f;
@@ -523,12 +647,11 @@ TSharedPtr<FOceanFarTrees::FCellResult> FOceanFarTrees::BuildCell(const FProcWor
 			{
 				continue;
 			}
-			const float Woods = ProcForest::WoodsPer100m2(TablePer * 100.f, Smp.TreeCover, WoodsSpacingM, WoodsFill) * ProcForest::OpenCountry(Smp) * 0.01f;
+			const float Woods = ProcForest::CanopyPer100m2(TablePer * 1e4f, Smp, WoodsSpacingM, WoodsFill) * 0.01f;
 			const float Leafy = Per[0] + Per[1] + Per[3];
 			const float Broad = Per[0] + Per[3];
-			// (the evergreens only where it is cold enough for them, and only where they grow at all)
-			bool bEvergreen = ProcForest::IsEvergreenSpot(Gen.GetNoise(), X, Y, ProcForest::EvergreenShareAt(Gen, X, Hm), FMath::Frac(Rc * 13.7f + Rv * 3.1f));
-			bEvergreen = (bEvergreen && Per[1] > 0.f) || Broad <= 0.f;
+			// (old tables: the evergreens as often as the table has them)
+			const bool bEvergreen = Broad <= 0.f || (Per[1] > 0.f && FMath::Frac(Rc * 13.7f + Rv * 3.1f) * Leafy < Per[1]);
 			const float KeepShare = Broad > 0.f ? Per[3] / Broad : 0.f; // (of the broad-leaved ones, those that keep their leaves)
 			Per[0] = bEvergreen ? 0.f : Leafy * (1.f - KeepShare);
 			Per[3] = bEvergreen ? 0.f : Leafy * KeepShare;

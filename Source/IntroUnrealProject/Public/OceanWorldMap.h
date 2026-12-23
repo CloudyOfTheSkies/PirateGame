@@ -9,6 +9,7 @@
 class AProceduralOceanWorld;
 class FProcWorldGenerator;
 class SPixelText;
+enum class EOceanMapLayer : uint8;
 class UTexture2D;
 
 /**
@@ -32,6 +33,8 @@ public:
 
 	/** The big map (true) or the corner one. */
 	void SetBig(bool bInBig);
+	/** The big chart's layer (L): 0 the chart, 1 temperature, 2 forests. */
+	void SetLayer(uint8 Layer) { BigLayer = Layer; }
 	bool IsBig() const { return bBig; }
 
 	/** Zooms the big map in (negative steps) or out. */
@@ -73,6 +76,7 @@ private:
 		FVector2D Center = FVector2D::ZeroVector; // cm
 		double CmPerPx = 1.0;
 		TArray<FChartTown> Towns;
+		uint8 Layer = 0; // EOceanMapLayer
 	};
 	struct FChart
 	{
@@ -87,9 +91,21 @@ private:
 		bool bBusy = false;
 		UE::Tasks::TTask<TSharedPtr<FChartPixels>> Task;
 		double BusyCmPerPx = 0.0;
+		uint8 Layer = 0; // of what is shown
 	};
 	static TSharedPtr<FChartPixels> DrawPixels(TSharedPtr<FProcWorldGenerator, ESPMode::ThreadSafe> Gen, FVector2D Center, double CmPerPx, int32 W, int32 H,
-		bool bBigChart);
+		bool bBigChart, uint8 Layer);
+	/** The big chart's layer (EOceanMapLayer: the chart, temperature, forests), and what grows where the mouse points. */
+	uint8 BigLayer = 0;
+	FString HoverText;
+	FVector2D HoverTextAt = FVector2D(1e30, 1e30);
+	UE::Tasks::TTask<FString> HoverTask;
+	bool bHoverBusy = false;
+	void UpdateLayer(AProceduralOceanWorld& World);
+	/** The layer's key, in the chart's corner. */
+	mutable TArray<TSharedPtr<SPixelText>> LegendLabels;
+	mutable uint8 LegendFor = 0;
+	int32 PaintLegend(const FGeometry& Geo, FSlateWindowElementList& Out, int32 Layer, const FPaintArgs& Args, const FSlateRect& Cull) const;
 	/** The settlements' names written on the big chart (one text each, kept while it is shown). */
 	mutable TMap<FString, TSharedPtr<SPixelText>> TownLabels;
 	/** Starts drawing a chart again when the player has moved too near its edge, or it is at another zoom. */

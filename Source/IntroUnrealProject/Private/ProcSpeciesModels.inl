@@ -356,7 +356,8 @@ FProcModel SpBroadleaf(const FPlantSpecies& Sp, int32 Variant, float Density)
 	St.Tufts = FMath::Max(8, int32(0.55f * Area * FMath::Square(70.f / St.TuftR) * FMath::Min(Density, 1.5f)));
 	St.Sprays = 6;
 	St.SprayLeaves = Sp.LeafCm < 6.f ? 24 : 18;
-	St.LeafLen = Sp.LeafCm * (Sp.Leaf == EPlantLeaf::Pinnate ? 0.9f : 1.5f) * LeafScale;
+	// (Very small leaves are drawn a few to a card: one by one they would not show on a tree.)
+	St.LeafLen = FMath::Max(Sp.LeafCm * (Sp.Leaf == EPlantLeaf::Pinnate ? 0.9f : 1.5f), 7.f) * LeafScale;
 	St.LeafAspect = SpLeafAspect(Sp.Leaf);
 	St.Hang = Sp.Leaf == EPlantLeaf::Lanceolate ? 0.25f : 0.12f;
 	if (Sp.Form == EPlantForm::Pine)

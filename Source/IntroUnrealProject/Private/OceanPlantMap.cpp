@@ -10,11 +10,6 @@ namespace
 		{ 10.f, FColor(176, 214, 148) }, { 16.f, FColor(240, 226, 122) }, { 22.f, FColor(240, 154, 60) }, { 27.f, FColor(212, 70, 40) },
 		{ 34.f, FColor(140, 16, 28) } };
 
-	FColor Scale(const FColor& C, float F)
-	{
-		return FColor(uint8(FMath::Clamp(C.R * F, 0.f, 255.f)), uint8(FMath::Clamp(C.G * F, 0.f, 255.f)), uint8(FMath::Clamp(C.B * F, 0.f, 255.f)), 255);
-	}
-
 	FColor MixColor(const FColor& A, const FColor& B, float T)
 	{
 		return FColor(uint8(FMath::Lerp(float(A.R), float(B.R), T)), uint8(FMath::Lerp(float(A.G), float(B.G), T)), uint8(FMath::Lerp(float(A.B), float(B.B), T)), 255);
@@ -120,7 +115,8 @@ FColor OceanPlantMap::PixelColor(EOceanMapLayer Layer, const FProcWorldGenerator
 	if (Layer == EOceanMapLayer::Temperature)
 	{
 		const FColor C = TemperatureColor(Gen.MeanTempC(Xcm, FMath::Max(HeightM, 0.f)));
-		return HeightM < 0.f ? Scale(C, 0.72f) : C; // (the sea darker, so the land stands out)
+		// (The sea mostly deep-water blue with a hint of its warmth: cold land is blue too, and must not look like sea.)
+		return HeightM < 0.f ? MixColor(C, FColor(20, 30, 52), 0.68f) : C;
 	}
 	if (HeightM < 0.f)
 	{

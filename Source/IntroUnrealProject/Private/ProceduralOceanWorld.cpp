@@ -3397,9 +3397,13 @@ void AProceduralOceanWorld::BuildTourStops()
 	{
 		TArray<ProcPlantTour::FSpot> Woods;
 		ProcPlantTour::FindWoods(Gen, Spawn, Woods);
+		const FProcForest Trees(Foliage, FoliageDensityScale, MinTreeSpacingM, ForestFill, World.TreeLineM);
 		for (const ProcPlantTour::FSpot& Spot : Woods)
 		{
-			AddStanding(Spot.Name, Standing(Spot.Ground, Yaw + 30.f, 170.0, -2.f));
+			// (Clear of trees and bushes; in the rainforest from over its big-leaved ground plants too.)
+			const bool bJungle = FString(Spot.Name).Contains(TEXT("Rainforest"));
+			const FVector At = ProcPlantTour::ClearView(Trees, Gen, Spot.Ground, Yaw + 30.f);
+			AddStanding(Spot.Name, Standing(At, Yaw + 30.f, bJungle ? 260.0 : 170.0, bJungle ? -5.f : -2.f));
 			Summer();
 		}
 	}
@@ -5870,7 +5874,10 @@ bool AProceduralOceanWorld::HasRoots(const FProcFoliageType& Type) const
 
 int32 AProceduralOceanWorld::FoliageMotionDistance(const FProcFoliageType& Type) const
 {
-	return FMath::Min(int32(FoliageReachCm(Type)), HasRoots(Type) ? 9000 : 25000);
+	// (The species table's undergrowth is very many small plants: they sway only near by.)
+	const FPlantSpecies* Sp = Type.Species.IsEmpty() ? nullptr : ProcPlantSpecies::Find(Type.Species);
+	const int32 Most = HasRoots(Type) ? 9000 : (!Sp ? 25000 : (Sp->IsBush() ? 7000 : 4000));
+	return FMath::Min(int32(FoliageReachCm(Type)), Most);
 }
 
 namespace OceanTreeLook
@@ -5988,6 +5995,12 @@ UInstancedStaticMeshComponent* AProceduralOceanWorld::AcquireFoliageComponent(in
 	{
 		// A tree's shadow keeps still while its leaves sway: redrawing the shadows of trees this detailed every frame
 		// costs more than the sway is worth.
+		C->ShadowCacheInvalidationBehavior = EShadowCacheInvalidationBehavior::Rigid;
+	}
+	if (!HasRoots(T) && !T.Species.IsEmpty())
+	{
+		// Undergrowth: far too many small plants for the ray tracing scene, and their shadows need not sway with them.
+		C->bVisibleInRayTracing = false;
 		C->ShadowCacheInvalidationBehavior = EShadowCacheInvalidationBehavior::Rigid;
 	}
 	if (HasRoots(T))

@@ -1,5 +1,6 @@
 #include "ProcPlantTour.h"
 
+#include "ProcForest.h"
 #include "ProcPlantSpecies.h"
 #include "ProcWorldGenerator.h"
 
@@ -72,4 +73,45 @@ void ProcPlantTour::FindWoods(const FProcWorldGenerator& Gen, const FVector& Fro
 			}
 		}
 	}
+}
+
+FVector ProcPlantTour::ClearView(const FProcForest& Forest, const FProcWorldGenerator& Gen, const FVector& Around, float YawDeg)
+{
+	constexpr double Reach = 2000.0, Step = 100.0, Margin = 1000.0;
+	TArray<FProcForest::FSite> Sites;
+	Forest.GetSites(Gen, FVector2D(Around) - FVector2D(Reach + Margin), FVector2D(Around) + FVector2D(Reach + Margin), Sites, 7u);
+	const FVector2D Ahead(FMath::Cos(FMath::DegreesToRadians(YawDeg)), FMath::Sin(FMath::DegreesToRadians(YawDeg)));
+	FVector Best = Around;
+	double BestClear = -1.0;
+	for (double Dx = -Reach; Dx <= Reach; Dx += Step)
+	{
+		for (double Dy = -Reach; Dy <= Reach; Dy += Step)
+		{
+			const FVector2D P(Around.X + Dx, Around.Y + Dy);
+			double Clear = Margin;
+			for (const FProcForest::FSite& Site : Sites)
+			{
+				if (Site.TypeIndex == INDEX_NONE)
+				{
+					continue;
+				}
+				const FVector2D To(Site.X - P.X, Site.Y - P.Y);
+				const double D = To.Size();
+				// (What stands in front of the camera counts as nearer than what stands beside or behind it.)
+				Clear = FMath::Min(Clear, FVector2D::DotProduct(To, Ahead) > 0.7 * D ? D * 0.6 : D);
+			}
+			if (Clear <= BestClear)
+			{
+				continue;
+			}
+			// (And on dry ground: there is nothing growing over a river either.)
+			const FProcWorldSample Smp = Gen.Sample(P.X, P.Y);
+			if (Smp.Water <= 0.f && Smp.HeightCm > 100.0)
+			{
+				BestClear = Clear;
+				Best = FVector(P.X, P.Y, Gen.GetHeight(P.X, P.Y));
+			}
+		}
+	}
+	return Best;
 }

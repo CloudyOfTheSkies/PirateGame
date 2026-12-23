@@ -106,7 +106,7 @@ TArray<FPlantSpecies> MakeTable()
 	Add(TEXT("Hawthorn"), TEXT("Hawthorn")).F(EF::Broadleaf, EH::Deciduous).Lay(ELy::Understorey).In(W | S, 1).Clim(5, 16, 0.35f, 0.95f, 0.45f, 0.4f).Grow(10, 15, 250, 8, 300)
 		.Shape(EC::Irregular, 0.9f, 0.2f, 0.035f).B(EK::Furrowed, BGrey).L(EL::Palmate, 4, GDark).Fr(EFr::Cluster, CCherry, 1.f).Fl(PWhite).Ab(1.2f);
 	Add(TEXT("Yew"), TEXT("Yew")).F(EF::Broadleaf, EH::Needles).Lay(ELy::Understorey).In(W, 1).Clim(6, 14, 0.45f, 1, 0.4f, 1.f).Grow(15, 60, 2000, 30, 400)
-		.Shape(EC::Conical, 0.7f, 0.08f, 0.06f).B(EK::Scaly, BRed).L(EL::Needle, 2.5f, NDark).Fr(EFr::Cluster, CRed, 0.9f).Ab(0.5f);
+		.Shape(EC::Conical, 0.7f, 0.08f, 0.06f).B(EK::Scaly, BRed).L(EL::Scale, 5.f, NDark).Fr(EFr::Cluster, CRed, 0.9f).Ab(0.5f);
 	Add(TEXT("Spruce"), TEXT("Norway spruce")).F(EF::Spire, EH::Needles).In(W, 1).Clim(-3, 9, 0.45f, 1, 0.55f, 0.75f).Grow(40, 40, 300, 30, 900)
 		.Shape(EC::Conical, 0.32f, 0.1f, 0.022f).B(EK::Scaly, BRed).L(EL::Needle, 2.3f, NDark).Fr(EFr::Cone, CBrown, 14.f).Ab(1.5f);
 	Add(TEXT("SnowySpruce"), TEXT("Snow-laden spruce")).F(EF::Spire, EH::Needles).In(W | S, 1).Clim(-9, 1, 0.4f, 1, 0.55f, 0.75f).Grow(25, 50, 300, 30, 900)
@@ -558,9 +558,9 @@ TArray<FPlantSpecies> MakeTable()
 	Ground(TEXT("Thyme"), TEXT("Wild thyme"), EF::Herb, EH::Evergreen, W, 9, 20, 0.12f, 0.7f, 0.25f, 0.05f).L(EL::Oval, 0.8f, GGrey).Fl(PMagenta).Small(8, 12, 2, 10, 0.4f);
 	Ground(TEXT("Agave"), TEXT("Agave"), EF::Rosette, EH::Evergreen, A, 14, 28, 0.0f, 0.4f, 0.2f, 0.05f).L(EL::Strap, 120, GBlue).Small(140, 1.f, 0, 25, 0.4f);
 	Ground(TEXT("Aloe"), TEXT("Aloe"), EF::Rosette, EH::Evergreen, Af | W, 16, 28, 0.0f, 0.45f, 0.2f, 0.1f).L(EL::Strap, 50, GOlive).Fl(POrange).Small(70, 2.f, 0, 20, 0.4f);
-	Ground(TEXT("Heliconia"), TEXT("Heliconia"), EF::BigLeaf, EH::Evergreen, A | O, 21, 30, 0.7f, 1, 0.6f, 0.6f).L(EL::Oval, 120, GGlossy).Fl(PRed).Small(250, 4, 0, 18, 0.45f);
-	Ground(TEXT("WildGinger"), TEXT("Wild ginger"), EF::BigLeaf, EH::Evergreen, S | O | Af, 21, 30, 0.7f, 1, 0.6f, 0.75f).L(EL::Lanceolate, 50, GMid).Fl(PRed).Small(180, 5, 0, 15, 0.45f);
-	Ground(TEXT("Philodendron"), TEXT("Arum lilies"), EF::BigLeaf, EH::Evergreen, A | S | Af, 22, 30, 0.75f, 1, 0.6f, 0.95f).L(EL::Deltoid, 60, GGlossy).Small(120, 5, 0, 14, 0.5f);
+	Ground(TEXT("Heliconia"), TEXT("Heliconia"), EF::BigLeaf, EH::Evergreen, A | O, 21, 30, 0.7f, 1, 0.6f, 0.6f).L(EL::Oval, 120, GGlossy).Fl(PRed).Small(250, 2.5f, 0, 18, 0.45f);
+	Ground(TEXT("WildGinger"), TEXT("Wild ginger"), EF::BigLeaf, EH::Evergreen, S | O | Af, 21, 30, 0.7f, 1, 0.6f, 0.75f).L(EL::Lanceolate, 50, GMid).Fl(PRed).Small(180, 3, 0, 15, 0.45f);
+	Ground(TEXT("Philodendron"), TEXT("Arum lilies"), EF::BigLeaf, EH::Evergreen, A | S | Af, 22, 30, 0.75f, 1, 0.6f, 0.95f).L(EL::Deltoid, 60, GGlossy).Small(120, 3.5f, 0, 14, 0.5f);
 	Ground(TEXT("Bromeliad"), TEXT("Bromeliads"), EF::Rosette, EH::Evergreen, A, 20, 30, 0.6f, 1, 0.5f, 0.7f).L(EL::Strap, 40, GRed).Fl(PRed).Small(45, 5, 0, 12, 0.4f);
 	Ground(TEXT("LeafLitter"), TEXT("Fallen leaves"), EF::Litter, EH::Deciduous, ER::All, -6, 30, 0.3f, 1, 0.5f, 1.f).L(EL::Oval, 8, FLinearColor(0.20f, 0.075f, 0.025f)).Small(3, 28, 0, 8, 0.6f);
 	Ground(TEXT("NeedleLitter"), TEXT("Fallen needles"), EF::Litter, EH::Needles, ER::All, -14, 24, 0.2f, 1, 0.5f, 1.f).L(EL::Needle, 4, FLinearColor(0.17f, 0.085f, 0.035f)).Small(2, 28, 0, 8, 0.6f);

@@ -2262,6 +2262,18 @@ UTexture2D* BuildDetailTexture(const FString& Name, const TArray<FColor>& Pixels
 	return Tex;
 }
 
+void BuildBarkTextures(TArray<UTexture2D*>& Detail, TArray<UTexture2D*>& Normal)
+{
+	TArray<FColor> D, N;
+	for (int32 b = 0; b < int32(ProcTextures::EBark::Count); ++b)
+	{
+		ProcTextures::Bark(ProcTextures::EBark(b), 512, D, N);
+		const FString Name = ProcTextures::BarkName(ProcTextures::EBark(b));
+		Detail.Add(BuildDetailTexture(TEXT("T_OW_Bark_") + Name, D, 512, false, false));
+		Normal.Add(BuildDetailTexture(TEXT("T_OW_Bark_") + Name + TEXT("_N"), N, 512, true, false));
+	}
+}
+
 UMaterial* BuildGlowMaterial()
 {
 	UMaterial* M = BeginMaterial(TEXT("M_OW_Glow"));
@@ -3391,6 +3403,8 @@ bool BuildPlants()
 {
 	// Only the plants: their collection and material, the trees' and the plants' instances, and their rows in the level.
 	GWeather = LoadAsset<UMaterialParameterCollection>(*(FString(MaterialDir) / TEXT("MPC_OW_Weather.MPC_OW_Weather")));
+	TArray<UTexture2D*> Bark, BarkNormals;
+	BuildBarkTextures(Bark, BarkNormals);
 	auto Tex = [](const FString& Name) { return LoadAsset<UTexture2D>(*(FString(TextureDir) / Name + TEXT(".") + Name)); };
 	UTexture2D* NeutralDetail = Tex(TEXT("T_OW_DetailNeutral"));
 	UTexture2D* FlatNormal = Tex(TEXT("T_OW_FlatNormal"));
@@ -3510,13 +3524,7 @@ bool BuildAll()
 	UTexture2D* FlatNormal = nullptr;
 	{
 		TArray<FColor> D, N;
-		for (int32 b = 0; b < int32(ProcTextures::EBark::Count); ++b)
-		{
-			ProcTextures::Bark(ProcTextures::EBark(b), 512, D, N);
-			const FString Name = ProcTextures::BarkName(ProcTextures::EBark(b));
-			BarkTex.Add(BuildDetailTexture(TEXT("T_OW_Bark_") + Name, D, 512, false, false));
-			BarkNrm.Add(BuildDetailTexture(TEXT("T_OW_Bark_") + Name + TEXT("_N"), N, 512, true, false));
-		}
+		BuildBarkTextures(BarkTex, BarkNrm);
 		for (int32 v = 0; v < int32(ProcTextures::EVeins::Count); ++v)
 		{
 			ProcTextures::LeafVeins(ProcTextures::EVeins(v), 256, D, N);

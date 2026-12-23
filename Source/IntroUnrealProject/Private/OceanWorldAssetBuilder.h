@@ -79,6 +79,13 @@ namespace OceanWorldAssets
 	 */
 	bool BuildSeaPlants(const FString& OnlyKinds = FString());
 
+	/**
+	 * The ships and the shipwrecks (OceanShipAssets.cpp): every kind of ship's hull, the rig of each mast in three
+	 * settings of sail, the headsails, the flags, the wheel and the tiller (/Game/OceanWorld/Meshes/Ships), and the wrecks
+	 * (/Game/OceanWorld/Meshes/Wrecks), all Nanite, drawn by M_OW_Buildings. Touches nothing else; the game loads them by path.
+	 */
+	bool BuildShips();
+
 	/** Removes the health, fall damage and sprint features (and their bars) from the third person character. */
 	bool RemoveHealthAndSprint();
 

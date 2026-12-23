@@ -98,6 +98,10 @@ void AProceduralOceanWorld::UpdateMooredShips(const FVector& View)
 			return;
 		}
 		const FOceanBerth& B = L.Berths[(*Next)++];
+		if (IsShipSpotTaken(FVector(B.Pos, 0.0)))
+		{
+			return; // (the player's own ship lies there)
+		}
 		bSpawned = true;
 		FActorSpawnParameters Params;
 		Params.ObjectFlags |= RF_Transient;
@@ -155,11 +159,7 @@ void AProceduralOceanWorld::FloatMoored(const FMooredShip& M, bool bWaves) const
 	const double Sway = M.bAnchored ? 5.0 * FMath::Sin(Now * 0.03 + M.Pos.X * 1e-4) : 0.7 * FMath::Sin(Now * 0.23 + M.Pos.Y * 1e-3);
 	FloatShip(Ship, FVector(M.Pos, 0.0), M.Yaw + Sway, 0.0, bWaves);
 	// In the shallows at low water she settles on the bottom (drawn up on the beach, she sits there until the tide comes in).
-	const double Rest = M.FloorCm + Ship->GetSpec().DraftM * 100.0;
-	if (Ship->GetActorLocation().Z < Rest)
-	{
-		Ship->SetActorLocationAndRotation(FVector(M.Pos, Rest), FRotator(0.0, M.Yaw, 0.0));
-	}
+	Ship->SetRestingFloor(M.FloorCm);
 }
 
 void AProceduralOceanWorld::DestroyMooredShips()

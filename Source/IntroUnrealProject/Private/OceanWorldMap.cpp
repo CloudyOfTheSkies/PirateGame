@@ -1,6 +1,7 @@
 #include "OceanWorldMap.h"
 
 #include "OceanPixelUI.h"
+#include "OceanSailing.h"
 #include "OceanTreasure.h"
 #include "OceanSettlements.h"
 #include "OceanWorldDebugOverlay.h"
@@ -815,6 +816,9 @@ int32 UOceanWorldMap::PaintChart(bool bBigChart, const FGeometry& Geo, FSlateWin
 			Label->OnPaint(*Args, Geo.MakeChild(LabelSize, FSlateLayoutTransform(At)), *Cull, Out, Top + 6, FWidgetStyle(), true);
 		}
 	}
+
+	// The player's ship (OceanSailing.cpp).
+	OceanSailing::PaintChartShip(O, Geo, Out, Top + 6, [&](double X, double Y) { return ToLocal(X, Y); }, bBigChart ? 1.3f : 1.f);
 
 	// The player: an arrow in the middle, pointing the way they look (yaw 0 is north, up).
 	{

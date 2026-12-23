@@ -45,9 +45,10 @@ namespace ProcForest
 
 	float OpenCountry(const FProcWorldSample& Smp)
 	{
-		// Open grassland keeps only a fifth of the trees (the odd copse and lone tree), and nothing grows in a river's bed or
-		// a lake.
-		return (1.f - 0.8f * Smp.Weight(EProcBiome::Grassland)) * (1.f - FMath::Clamp(Smp.WaterBed * 2.f, 0.f, 1.f));
+		// Open grassland keeps only a fifth of the trees (the odd copse and lone tree), desert fewer still, and nothing grows
+		// in a river's bed or a lake.
+		return (1.f - 0.8f * Smp.Weight(EProcBiome::Grassland)) * (1.f - 0.85f * Smp.Weight(EProcBiome::Desert))
+			* (1.f - FMath::Clamp(Smp.WaterBed * 2.f, 0.f, 1.f));
 	}
 
 	float Closed(float TreeCover)
@@ -396,6 +397,18 @@ int32 FProcForest::ChooseRow(const FProcWorldGenerator& Gen, int32 Layer, FSite&
 		W[k] = w;
 		Sum += w;
 		StemSum += w * R.Species->StemsPerHa;
+	}
+	// (Only a few of a wood's trees are dead ones, however few living kinds suit the place.)
+	for (int32 k = 0; k < L.Rows.Num(); ++k)
+	{
+		const FRow& R = Rows[L.Rows[k]];
+		if (W[k] > 0.f && R.Species->Form == EPlantForm::Dead)
+		{
+			const float Less = W[k] - FMath::Min(W[k], 0.04f * (Sum - W[k]));
+			W[k] -= Less;
+			Sum -= Less;
+			StemSum -= Less * R.Species->StemsPerHa;
+		}
 	}
 	// The understorey has the canopy's young too: those that stand the shade there.
 	TArray<float, TInlineAllocator<64>> Young;

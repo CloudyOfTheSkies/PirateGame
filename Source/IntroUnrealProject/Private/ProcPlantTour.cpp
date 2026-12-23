@@ -25,38 +25,51 @@ void ProcPlantTour::FindWoods(const FProcWorldGenerator& Gen, const FVector& Fro
 		Min = FVector2D(From) - FVector2D(5e8, 5e8);
 		Max = FVector2D(From) + FVector2D(5e8, 5e8);
 	}
-	const double Step = 4000000.0; // 40 km
+	// The land on a 40 km grid (told from the sea by the continents' outlines, which costs next to nothing), nearest first.
+	const double Step = 4000000.0;
+	TArray<FVector2D> Land;
+	for (double X = Min.X + Step * 0.5; X < Max.X; X += Step)
+	{
+		for (double Y = Min.Y + Step * 0.5; Y < Max.Y; Y += Step)
+		{
+			if (Gen.MapHeightM(X, Y) > 0.f)
+			{
+				Land.Emplace(X, Y);
+			}
+		}
+	}
+	const FVector2D Here(From);
+	Land.Sort([&Here](const FVector2D& A, const FVector2D& B) { return FVector2D::DistSquared(A, Here) < FVector2D::DistSquared(B, Here); });
 	for (const FWanted& Want : Wanted)
 	{
-		double Best = TNumericLimits<double>::Max();
-		FVector Found = FVector::ZeroVector;
-		for (double X = Min.X + Step * 0.5; X < Max.X; X += Step)
+		auto Fits = [&](double Px, double Py)
 		{
-			for (double Y = Min.Y + Step * 0.5; Y < Max.Y; Y += Step)
+			const FProcWorldSample Smp = Gen.Sample(Px, Py);
+			return Smp.HeightCm > 500.0 && Smp.HeightCm < 60000.0 && Smp.TreeCover >= Want.Cover && Smp.Water <= 0.f &&
+				ProcPlantSpecies::ZoneOf(ProcPlantSpecies::ClimateAt(Gen, Smp)) == Want.Zone;
+		};
+		// The land without its tiles first (a tile takes a second or two to work out), then the few that pass in full.
+		int32 Tries = 0;
+		for (const FVector2D& P : Land)
+		{
 			{
-				const double D = FVector2D::DistSquared(FVector2D(X, Y), FVector2D(From));
-				if (D >= Best)
+				const FProcBroadScope Broad;
+				if (!Fits(P.X, P.Y))
 				{
 					continue;
 				}
-				auto Fits = [&](double Px, double Py)
-				{
-					const FProcWorldSample Smp = Gen.Sample(Px, Py);
-					return Smp.HeightCm > 500.0 && Smp.HeightCm < 60000.0 && Smp.TreeCover >= Want.Cover && Smp.Water <= 0.f &&
-						ProcPlantSpecies::ZoneOf(ProcPlantSpecies::ClimateAt(Gen, Smp)) == Want.Zone;
-				};
-				// (The same country 300 m to every side, so the view is all of it.)
-				if (Fits(X, Y) && Fits(X + 30000.0, Y) && Fits(X - 30000.0, Y) && Fits(X, Y + 30000.0) && Fits(X, Y - 30000.0) &&
-					Gen.GetNormal(X, Y, 300.0).Z > 0.93)
-				{
-					Best = D;
-					Found = FVector(X, Y, Gen.GetHeight(X, Y));
-				}
 			}
-		}
-		if (Best < TNumericLimits<double>::Max())
-		{
-			Out.Add({ Want.Name, Found });
+			// (The same country 300 m to every side, so the view is all of it.)
+			if (Fits(P.X, P.Y) && Fits(P.X + 30000.0, P.Y) && Fits(P.X - 30000.0, P.Y) && Fits(P.X, P.Y + 30000.0) && Fits(P.X, P.Y - 30000.0) &&
+				Gen.GetNormal(P.X, P.Y, 300.0).Z > 0.93)
+			{
+				Out.Add({ Want.Name, FVector(P.X, P.Y, Gen.GetHeight(P.X, P.Y)) });
+				break;
+			}
+			if (++Tries >= 60)
+			{
+				break;
+			}
 		}
 	}
 }

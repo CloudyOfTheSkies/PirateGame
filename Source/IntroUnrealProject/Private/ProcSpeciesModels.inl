@@ -287,7 +287,7 @@ FProcModel SpBroadleaf(const FPlantSpecies& Sp, int32 Variant, float Density)
 	St.BarkPattern = Sp.Bark == EPlantBark::Birch ? 1 : (Sp.Form == EPlantForm::Pine && Sp.Bark == EPlantBark::Plated ? 2 : 0);
 	St.Buttress = bYoung ? 0.f : Sp.Buttress;
 	const float Stout = bOpen ? 1.2f : (bYoung ? 0.7f : 1.f);
-	St.TrunkRadius = Sp.TrunkRatio * (Hm > 20.f ? 0.8f : 0.9f) * Stout;
+	St.TrunkRadius = Sp.TrunkRatio * (Hm > 20.f ? 0.5f : 0.56f) * Stout; // (the ratio is thickness, this a radius)
 	St.Lean = 0.05f;
 	St.Wander = 0.02f;
 	St.Fork = bOpen ? 0.35f : 0.12f;
@@ -410,7 +410,7 @@ FProcModel SpConifer(const FPlantSpecies& Sp, int32 Variant, float Density)
 	const bool bOpen = Variant == 2, bYoung = Variant == 3;
 	FConiferStyle Con;
 	Con.Hmin = Con.Hmax = H;
-	Con.TrunkRadius = Sp.TrunkRatio * 0.85f * (bOpen ? 1.15f : (bYoung ? 0.75f : 1.f));
+	Con.TrunkRadius = Sp.TrunkRatio * 0.52f * (bOpen ? 1.15f : (bYoung ? 0.8f : 1.f));
 	Con.CrownBase = bOpen ? Sp.CrownBase * 0.3f : (bYoung ? 0.06f : Sp.CrownBase * (Variant == 1 ? 1.15f : 1.f));
 	Con.CrownRadius = 0.5f * Sp.CrownWidth * (bOpen ? 1.1f : (bYoung ? 0.9f : 0.85f));
 	Con.bFlatTop = Sp.Form == EPlantForm::FlatConifer || Sp.Crown == EPlantCrown::Umbrella || Sp.Crown == EPlantCrown::Broad;

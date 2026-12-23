@@ -63,8 +63,11 @@ namespace ProcPlantPlacement
 				const FQuat Tilt = FQuat(FVector(FMath::Cos(Rt1 * 2 * PI), FMath::Sin(Rt1 * 2 * PI), 0), FMath::DegreesToRadians(TiltDeg));
 				const FQuat Yaw(FVector::UpVector, Ryaw * 2.0 * PI);
 				const float Scale = Gw.Scale;
-				const float Wide = Scale * (1.f + (Rw * 2.f - 1.f) * Type.WidthVariation);
-				const float Broad = Scale * (1.f + (FMath::Frac(Rw * 17.31f) * 2.f - 1.f) * Type.WidthVariation);
+				// (A trunk thickens all its life: a tree grown tall but not yet old is slimmer than an ancient one.)
+				const bool bThickens = Sp.IsTree() && Sp.Form != EPlantForm::Palm && Sp.Form != EPlantForm::Banana && Sp.Form != EPlantForm::Bamboo;
+				const float Girth = bThickens ? FMath::Lerp(0.55f, 1.05f, FMath::Clamp(float(Gw.AgeYears) / (0.5f * FMath::Max(Sp.LifeYears, 1.f)), 0.f, 1.f)) : 1.f;
+				const float Wide = Scale * Girth * (1.f + (Rw * 2.f - 1.f) * Type.WidthVariation);
+				const float Broad = Scale * Girth * (1.f + (FMath::Frac(Rw * 17.31f) * 2.f - 1.f) * Type.WidthVariation);
 				const int32 Variant = FMath::Clamp(Gw.Variant, 0, NumVariants - 1);
 				Out[Variant].Add(FTransform(Align * Tilt * Yaw, FVector(S.X, S.Y, S.Z - Type.SinkM * 100.0 * Scale), FVector(Wide, Broad, Scale)));
 				if (OutCell.bWantSlopes)
@@ -272,7 +275,7 @@ namespace ProcPlantPlacement
 			// The tree on the spot when the world began is anything from young to old (most of them grown); it dies at the
 			// end of its own lifespan, and after a gap of a few years a new one comes up from seed and grows.
 			float Life = FMath::Max(Sp.LifeYears * FMath::Lerp(0.75f, 1.2f, HashUnit(H, 20u)), 2.f);
-			float T = Life * (0.06f + 0.9f * FMath::Pow(HashUnit(H, 21u), 0.85f)) + float(Years);
+			float T = Life * (0.03f + 0.92f * FMath::Pow(HashUnit(H, 21u), 1.7f)) + float(Years); // (more young than old)
 			for (uint32 g = 0; T > Life && g < 64; ++g)
 			{
 				T -= Life + 1.f + 6.f * HashUnit(H, 50u + g);

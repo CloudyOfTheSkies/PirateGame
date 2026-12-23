@@ -392,6 +392,53 @@ TArray<FPlantSpecies> MakeTable()
 	Add(TEXT("SilverTree"), TEXT("Silver tree")).F(EF::Broadleaf, EH::Evergreen).Lay(ELy::Understorey).In(Af, -1).Clim(13, 19, 0.35f, 0.8f, 0.35f, 0.2f).Grow(10, 12, 80, 6, 300)
 		.Shape(EC::Conical, 0.5f, 0.2f, 0.03f).B(EK::Smooth, BGrey).L(EL::Lanceolate, 12, GSilver);
 
+	Add(TEXT("Coihue"), TEXT("Coigue beech")).F(EF::Broadleaf, EH::Evergreen).In(A, -1).Clim(5, 12, 0.55f, 1, 0.55f, 0.6f).Grow(38, 35, 500, 20, 400)
+		.Shape(EC::Oval, 0.6f, 0.4f, 0.032f).B(EK::Furrowed, BDarkGrey).L(EL::Serrated, 3, GDark).Ab(1.3f);
+	Add(TEXT("Rauli"), TEXT("Rauli beech")).F(EF::Broadleaf, EH::Deciduous).In(A, -1).Clim(7, 13, 0.6f, 1, 0.5f, 0.55f).Grow(35, 30, 400, 20, 350)
+		.Shape(EC::Oval, 0.55f, 0.4f, 0.03f).B(EK::Furrowed, BBrown).L(EL::Oval, 7, GMid);
+	Add(TEXT("Alerce"), TEXT("Alerce")).F(EF::Spire, EH::Needles).In(A, -1).Clim(6, 11, 0.7f, 1, 0.7f, 0.4f).Grow(45, 120, 3000, 40, 250)
+		.Shape(EC::Conical, 0.3f, 0.35f, 0.045f).B(EK::Fibrous, BRed).L(EL::Scale, 0.5f, NMid).Fr(EFr::Cone, CBrown, 1.f);
+	Add(TEXT("CordilleranCypress"), TEXT("Cordilleran cypress")).F(EF::Spire, EH::Needles).In(A, -1).Clim(5, 13, 0.25f, 0.7f, 0.3f, 0.15f).Grow(20, 45, 600, 20, 300)
+		.Shape(EC::Conical, 0.35f, 0.15f, 0.032f).B(EK::Fibrous, BBrown).L(EL::Scale, 0.6f, NYellow).Fr(EFr::Cone, CBrown, 1.f);
+	Add(TEXT("Nire"), TEXT("Antarctic beech")).F(EF::Broadleaf, EH::Deciduous).In(A, -1).Clim(-3, 8, 0.25f, 1, 0.6f, 0.2f).Grow(12, 30, 200, 15, 500)
+		.Shape(EC::Irregular, 0.6f, 0.3f, 0.03f).B(EK::Furrowed, BDarkGrey).L(EL::Serrated, 2.5f, GMid).Ab(0.9f);
+	Add(TEXT("ParanaPine"), TEXT("Parana pine")).F(EF::Pine, EH::Needles).In(A, -1).Clim(13, 20, 0.55f, 1, 0.45f, 0.25f).Grow(35, 40, 400, 20, 200)
+		.Shape(EC::Umbrella, 0.55f, 0.65f, 0.028f).B(EK::Plated, BBrown).L(EL::Needle, 5.f, NDark).Fr(EFr::Cone, CBrown, 18.f).Ab(1.3f);
+	Add(TEXT("Espino"), TEXT("Espino")).F(EF::Broadleaf, EH::Deciduous).In(A, -1).Clim(10, 22, 0.1f, 0.45f, 0.35f, 0.05f).Grow(6, 15, 100, 6, 150)
+		.Shape(EC::Umbrella, 1.1f, 0.35f, 0.045f).B(EK::Furrowed, BDarkBrown).L(EL::Pinnate, 5, GGrey).Fr(EFr::Long, CBrown, 7.f).Fl(PYellow);
+	Add(TEXT("Algarrobo"), TEXT("Algarrobo")).F(EF::Broadleaf, EH::Deciduous).In(A, 0).Clim(13, 25, 0.04f, 0.35f, 0.3f, 0.05f).Grow(10, 20, 300, 8, 90)
+		.Shape(EC::Broad, 1.1f, 0.3f, 0.05f).B(EK::Furrowed, BDarkBrown).L(EL::Pinnate, 8, GOlive).Fr(EFr::Long, CBrown, 16.f);
+	Add(TEXT("Ombu"), TEXT("Ombu")).F(EF::Broadleaf, EH::Evergreen).In(A, -1).Clim(13, 20, 0.3f, 0.7f, 0.5f, 0.1f).Grow(14, 15, 300, 10, 20)
+		.Shape(EC::Broad, 1.3f, 0.25f, 0.09f).B(EK::Smooth, BPale).L(EL::Oval, 12, GGlossy).But(0.6f).Ab(0.4f);
+	Add(TEXT("Quebracho"), TEXT("Red quebracho")).F(EF::Broadleaf, EH::Evergreen).In(A, -1).Clim(18, 27, 0.22f, 0.6f, 0.45f, 0.2f).Grow(20, 40, 300, 20, 200)
+		.Shape(EC::Irregular, 0.6f, 0.45f, 0.03f).B(EK::Plated, BDarkBrown).L(EL::Lanceolate, 5, GDark).Ab(1.3f);
+	Add(TEXT("CamelThorn"), TEXT("Camel thorn")).F(EF::Broadleaf, EH::Evergreen).In(Af, -1).Clim(14, 24, 0.04f, 0.4f, 0.25f, 0.05f).Grow(12, 25, 250, 10, 60)
+		.Shape(EC::Umbrella, 1.2f, 0.45f, 0.045f).B(EK::Furrowed, BDarkBrown).L(EL::Pinnate, 5, GGrey).Fr(EFr::Long, CGreyFruit, 9.f).Fl(PYellow);
+	Add(TEXT("SweetThorn"), TEXT("Sweet thorn")).F(EF::Broadleaf, EH::Deciduous).In(Af, -1).Clim(10, 24, 0.15f, 0.6f, 0.45f, 0.1f).Grow(10, 10, 80, 5, 250)
+		.Shape(EC::Round, 0.9f, 0.3f, 0.035f).B(EK::Furrowed, BDarkBrown).L(EL::Pinnate, 6, GMid).Fr(EFr::Long, CBrown, 10.f).Fl(PYellow);
+	Add(TEXT("Marula"), TEXT("Marula")).F(EF::Broadleaf, EH::Deciduous).In(Af, 0).Clim(18, 27, 0.25f, 0.65f, 0.35f, 0.1f).Grow(15, 15, 200, 8, 60)
+		.Shape(EC::Round, 0.9f, 0.3f, 0.045f).B(EK::Plated, BGrey).L(EL::Pinnate, 20, GFresh).Fr(EFr::Round, CYellow, 4.f);
+	Add(TEXT("MountainCedar"), TEXT("Mountain cedar")).F(EF::Spire, EH::Needles).In(Af, -1).Clim(6, 16, 0.35f, 0.8f, 0.35f, 0.15f).Grow(20, 40, 500, 20, 300)
+		.Shape(EC::Conical, 0.45f, 0.2f, 0.035f).B(EK::Fibrous, BGrey).L(EL::Scale, 0.8f, NBlue).Fr(EFr::Cone, CBrown, 2.f);
+	Add(TEXT("AfricanJuniper"), TEXT("African juniper")).F(EF::Spire, EH::Needles).In(Af, 0).Clim(8, 18, 0.3f, 0.75f, 0.45f, 0.3f).Grow(30, 45, 500, 20, 350)
+		.Shape(EC::Conical, 0.4f, 0.3f, 0.032f).B(EK::Fibrous, BRed).L(EL::Scale, 0.8f, NMid).Fr(EFr::Cluster, CBlue, 0.6f);
+	Add(TEXT("SnowGum"), TEXT("Snow gum")).F(EF::Broadleaf, EH::Evergreen).In(O, -1).Clim(1, 10, 0.35f, 1, 0.45f, 0.15f).Grow(12, 25, 400, 10, 400)
+		.Shape(EC::Irregular, 0.75f, 0.35f, 0.035f).B(EK::Smooth, BPale).L(EL::Lanceolate, 9, GBlue).Fl(PWhite).Ab(1.2f);
+	Add(TEXT("MountainAsh"), TEXT("Mountain ash")).F(EF::Broadleaf, EH::Evergreen).In(O, -1).Clim(8, 15, 0.6f, 1, 0.55f, 0.1f).Grow(75, 20, 450, 15, 200)
+		.Shape(EC::Irregular, 0.3f, 0.65f, 0.025f).B(EK::Smooth, BPale).L(EL::Lanceolate, 14, GBlue).Fl(PCream).Ab(1.4f);
+	Add(TEXT("Coolabah"), TEXT("Coolabah")).F(EF::Broadleaf, EH::Evergreen).In(O, -1).Clim(18, 28, 0.04f, 0.4f, 0.6f, 0.05f).Grow(14, 25, 400, 10, 60)
+		.Shape(EC::Broad, 1.f, 0.3f, 0.045f).B(EK::Furrowed, BGrey).L(EL::Lanceolate, 12, GGrey).Fl(PCream);
+	Add(TEXT("Jarrah"), TEXT("Jarrah")).F(EF::Broadleaf, EH::Evergreen).In(O, -1).Clim(14, 21, 0.35f, 0.7f, 0.3f, 0.2f).Grow(35, 40, 800, 15, 300)
+		.Shape(EC::Irregular, 0.5f, 0.45f, 0.032f).B(EK::Fibrous, BRed).L(EL::Lanceolate, 10, GDark).Fl(PWhite).Ab(1.2f);
+	Add(TEXT("Karri"), TEXT("Karri")).F(EF::Broadleaf, EH::Evergreen).In(O, -1).Clim(13, 19, 0.6f, 0.95f, 0.5f, 0.2f).Grow(60, 25, 400, 15, 200)
+		.Shape(EC::Irregular, 0.35f, 0.6f, 0.028f).B(EK::Smooth, BOrange).L(EL::Lanceolate, 11, GDark).Fl(PCream);
+	Add(TEXT("Rimu"), TEXT("Rimu")).F(EF::Spire, EH::Needles).In(O, -1).Clim(7, 14, 0.7f, 1, 0.55f, 0.7f).Grow(40, 80, 900, 30, 300)
+		.Shape(EC::Irregular, 0.4f, 0.4f, 0.032f).B(EK::Scaly, BDarkBrown).L(EL::Scale, 0.4f, NYellow).Ab(1.3f);
+	Add(TEXT("Totara"), TEXT("Totara")).F(EF::Broadleaf, EH::Needles).In(O, -1).Clim(8, 15, 0.5f, 0.9f, 0.45f, 0.4f).Grow(28, 60, 900, 25, 300)
+		.Shape(EC::Oval, 0.6f, 0.3f, 0.045f).B(EK::Fibrous, BBrown).L(EL::Lanceolate, 2.5f, NYellow).Fr(EFr::Round, CRed, 1.f);
+	Add(TEXT("CypressPine"), TEXT("Cypress pine")).F(EF::Spire, EH::Needles).In(O, 0).Clim(14, 24, 0.12f, 0.5f, 0.2f, 0.15f).Grow(16, 30, 200, 10, 500)
+		.Shape(EC::Conical, 0.35f, 0.2f, 0.03f).B(EK::Furrowed, BDarkGrey).L(EL::Scale, 0.4f, NBlue).Fr(EFr::Cone, CBrown, 2.f);
+
 	// A dead tree (not a species: a few stand in every wood).
 	Add(TEXT("DeadTree"), TEXT("Dead tree")).F(EF::Dead, EH::Deciduous).In(ER::All, 0).Clim(-10, 30, 0.f, 1, 0.5f, 0.5f).Grow(14, 30, 30, 999, 5)
 		.Shape(EC::Round, 0.6f, 0.3f, 0.037f).B(EK::Fibrous, BSilver).Ab(0.05f).bHidden = true;
@@ -576,12 +623,13 @@ float ProcPlantSpecies::AgeAtHeight(const FPlantSpecies& S, float HeightM)
 void ProcPlantSpecies::RealmsAt(const FProcWorldGenerator& Gen, double Xcm, double Ycm, float Out[EPlantRealm::Count])
 {
 	// Which regions are there at all: the north has Europe's, America's and Asia's floras, the tropics America's, Africa's,
-	// Asia's and the Pacific's, the south America's, Africa's and Australasia's (blended over five degrees).
+	// Asia's and the Pacific's, the south America's, Africa's and Australasia's (blended over five degrees). Europe's
+	// stops short of the tropics' warmth, and Africa's short of the far south's cold: they have no trees for them.
 	const float Lat = float(Gen.GetLatitudeDeg(Xcm));
 	const float North = FMath::SmoothStep(20.f, 26.f, Lat);
 	const float South = FMath::SmoothStep(20.f, 26.f, -Lat);
 	const float Tropic = 1.f - North - South;
-	const float Allowed[EPlantRealm::Count] = { North, North + Tropic + South, North + Tropic, Tropic + South, Tropic + South };
+	const float Allowed[EPlantRealm::Count] = { North * FMath::SmoothStep(27.f, 33.f, Lat), North + Tropic + South, North + Tropic, (Tropic + South) * (1.f - FMath::SmoothStep(36.f, 46.f, -Lat)), Tropic + South };
 	// Each region's flora over a great stretch of the world (a slow noise, some 2000 km across), the start's in Europe's.
 	const FProcNoise& N = Gen.GetNoise();
 	const double S = 1.0 / 200000000.0;
@@ -681,7 +729,7 @@ EPlantZone ProcPlantSpecies::ZoneOf(const FPlantClimate& C)
 	{
 		return C.Wet > 0.8f ? EPlantZone::TemperateRain : EPlantZone::Temperate;
 	}
-	if (C.TempC < 21.f)
+	if (C.TempC < 22.f)
 	{
 		if (C.Wet < 0.55f)
 		{

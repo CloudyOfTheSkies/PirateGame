@@ -3,6 +3,8 @@
 #if WITH_EDITOR
 #include "ProcWorldGenerator.h"
 #include "ProcForest.h"
+#include "OceanPlantMap.h"
+#include "ProcPlantSpecies.h"
 #include "ProceduralOceanWorld.h"
 #include "Engine/World.h"
 #include "Engine/Level.h"
@@ -549,11 +551,11 @@ namespace ProcTerrainStats
 			const double Half = Gen.GetHalfSizeCm();
 			const double Grid = 250000.0, Sq = 10000.0;
 			const int32 NG = FMath::FloorToInt32(2.0 * Half / Grid);
-			double Trees[ProcBiomeCount] = {}, Area[ProcBiomeCount] = {};
+			double Trees[ProcBiomeCount] = {}, Under[ProcBiomeCount] = {}, Shrubs[ProcBiomeCount] = {}, Area[ProcBiomeCount] = {};
 			FCriticalSection Lock;
 			ParallelFor(NG, [&](int32 Gy)
 			{
-				double LocalTrees[ProcBiomeCount] = {}, LocalArea[ProcBiomeCount] = {};
+				double LocalTrees[ProcBiomeCount] = {}, LocalUnder[ProcBiomeCount] = {}, LocalShrubs[ProcBiomeCount] = {}, LocalArea[ProcBiomeCount] = {};
 				for (int32 Gx = 0; Gx < NG; ++Gx)
 				{
 					const FVector2D Min(-Half + Gx * Grid, -Half + Gy * Grid);
@@ -576,14 +578,19 @@ namespace ProcTerrainStats
 						continue; // a mixed square: left out
 					}
 					TArray<FProcForest::FSite> Sites;
-					Forest.GetSites(Gen, Min, Min + FVector2D(Sq, Sq), Sites);
-					LocalTrees[Best] += Sites.Num();
+					Forest.GetSites(Gen, Min, Min + FVector2D(Sq, Sq), Sites, 7u); // canopy, understorey, shrubs
+					for (const FProcForest::FSite& S : Sites)
+					{
+						(S.Layer == 0 ? LocalTrees : S.Layer == 1 ? LocalUnder : LocalShrubs)[Best] += 1.0;
+					}
 					LocalArea[Best] += 1.0; // hectares
 				}
 				FScopeLock L(&Lock);
 				for (int32 b = 0; b < ProcBiomeCount; ++b)
 				{
 					Trees[b] += LocalTrees[b];
+					Under[b] += LocalUnder[b];
+					Shrubs[b] += LocalShrubs[b];
 					Area[b] += LocalArea[b];
 				}
 			});
@@ -592,10 +599,35 @@ namespace ProcTerrainStats
 			{
 				if (Area[b] > 0.0)
 				{
-					Line += FString::Printf(TEXT("  %s %.0f/ha (%.0f ha)"), FProcWorldGenerator::BiomeName(EProcBiome(b)), Trees[b] / Area[b], Area[b]);
+					Line += FString::Printf(TEXT("  %s %.0f+%.0f+%.0f/ha (%.0f ha)"), FProcWorldGenerator::BiomeName(EProcBiome(b)),
+						Trees[b] / Area[b], Under[b] / Area[b], Shrubs[b] / Area[b], Area[b]);
 				}
 			}
-			UE_LOG(LogTerrainStats, Display, TEXT("Trees per hectare (spacing %.1f m, fill %.2f):%s"), Actor->MinTreeSpacingM, Actor->ForestFill, *Line);
+			UE_LOG(LogTerrainStats, Display, TEXT("Canopy trees + small trees and saplings + bushes per hectare (spacing %.1f m, fill %.2f):%s"), Actor->MinTreeSpacingM, Actor->ForestFill, *Line);
+
+			// -StatsWoods=X,Y (km): the climate at a place, and what stands in the 100 m square there.
+			FString At;
+			TArray<FString> Parts;
+			if (FParse::Value(*Params, TEXT("StatsWoods="), At, false) && At.ParseIntoArray(Parts, TEXT(",")) == 2)
+			{
+				const FVector2D P(FCString::Atod(*Parts[0]) * 100000.0, FCString::Atod(*Parts[1]) * 100000.0);
+				const FProcWorldSample Smp = Gen.Sample(P.X, P.Y);
+				TArray<FProcForest::FSite> Sites;
+				Forest.GetSites(Gen, P - FVector2D(5000.0, 5000.0), P + FVector2D(5000.0, 5000.0), Sites, 7u);
+				TMap<FString, int32> Count;
+				for (const FProcForest::FSite& S : Sites)
+				{
+					const FPlantSpecies* Sp = Forest.SpeciesOfRow(S.TypeIndex);
+					Count.FindOrAdd(Sp ? Sp->Name : FString(TEXT("?")))++;
+				}
+				FString List;
+				for (const TPair<FString, int32>& C : Count)
+				{
+					List += FString::Printf(TEXT("  %s %d"), *C.Key, C.Value);
+				}
+				UE_LOG(LogTerrainStats, Display, TEXT("Woods at %s: %s | biome %s, tree cover %.2f, dryness %.2f, %d spots filled:%s"), *At,
+					*OceanPlantMap::Describe(Gen, P.X, P.Y).Replace(TEXT("\n"), TEXT(" / ")), FProcWorldGenerator::BiomeName(Smp.Biome), Smp.TreeCover, Smp.Dryness, Sites.Num(), *List);
+			}
 		}
 		else
 		{

@@ -378,7 +378,7 @@ TSharedPtr<UOceanWorldMap::FChartPixels> UOceanWorldMap::DrawPixels(TSharedPtr<F
 			const EOceanMapLayer Shown = EOceanMapLayer(Layer);
 			if (Shown != EOceanMapLayer::Chart && (!bBounded || (Wx >= Min.X && Wx <= Max.X && Wy >= Min.Y && Wy <= Max.Y)))
 			{
-				C = OceanPlantMap::PixelColor(Shown, Gen, Wx, Wy, Hm);
+				C = OceanPlantMap::PixelColor(Shown, Gen, Wx, Wy, Hm, bDetailed, CmPerPx);
 			}
 			// The polar snows and the pack ice.
 			if (Shown == EOceanMapLayer::Chart && (!bBounded || (Wx >= Min.X && Wx <= Max.X && Wy >= Min.Y && Wy <= Max.Y)))

@@ -567,33 +567,34 @@ void ProcTextures::Bark(EBark Type, int32 Size, TArray<FColor>& OutDetail, TArra
 		}, OutDetail, OutNormal);
 		break;
 	case EBark::Plated:
-		BakeDetailMaps(Size, true, 14.f, [&](float U, float V, float& H, float& D)
+		BakeDetailMaps(Size, true, 9.f, [&](float U, float V, float& H, float& D)
 		{
 			// Flat plates, longer than they are wide, between deep dark fissures.
 			float F1, F2;
 			uint32 Id;
 			const float Wu = U + TileFbm(U, V, 4, 2, Seed + 3u) * 0.03f;
-			TileVoronoi(Wu, V, 5, 3, Seed, F1, F2, Id);
+			TileVoronoi(Wu, V, 8, 3, Seed, F1, F2, Id);
 			const float Edge = F2 - F1;
 			const float Fissure = SmoothStepF(0.12f, 0.f, Edge);
 			const float Tone = FProcNoise::HashToUnit(Id);
 			const float Flake = TileFbm(U, V, 40, 2, Seed + 9u);
 			H = SmoothStepF(0.f, 0.25f, Edge) + Flake * 0.06f;
-			D = (0.45f + 0.14f * Tone + Flake * 0.04f) * (1.f - 0.75f * Fissure);
+			D = (0.45f + 0.09f * Tone + Flake * 0.06f) * (1.f - 0.5f * Fissure);
 		}, OutDetail, OutNormal);
 		break;
 	case EBark::Scaly:
-		BakeDetailMaps(Size, true, 10.f, [&](float U, float V, float& H, float& D)
+		BakeDetailMaps(Size, true, 5.f, [&](float U, float V, float& H, float& D)
 		{
 			// Small overlapping scales, each lighter at its lower edge.
 			float F1, F2;
 			uint32 Id;
-			TileVoronoi(U, V, 14, 16, Seed, F1, F2, Id);
+			const float Wu = U + TileFbm(U, V, 6, 3, Seed + 3u) * 0.04f;
+			TileVoronoi(Wu, V, 20, 12, Seed, F1, F2, Id);
 			const float Edge = F2 - F1;
 			const float Tone = FProcNoise::HashToUnit(Id);
 			const float Lip = SmoothStepF(0.05f, 0.25f, Edge);
 			H = Lip * (0.7f + 0.3f * Tone);
-			D = (0.4f + 0.16f * Tone) * (0.55f + 0.45f * Lip);
+			D = (0.43f + 0.09f * Tone + TileFbm(U, V, 40, 2, Seed + 9u) * 0.05f) * (0.75f + 0.25f * Lip);
 		}, OutDetail, OutNormal);
 		break;
 	case EBark::Palm:

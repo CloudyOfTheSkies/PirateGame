@@ -405,7 +405,7 @@ void FOceanNearTrunks::AddTrunk(const FProcWorldGenerator& InGen, const FTree& T
 	const FVector Sweep = Horizontal() * (FMath::Square(Rs.FRand()) * (0.06f * H + 0.45f * Rc));
 	const FVector Snake = Horizontal() * (Rs.FRand() * 0.035f * H);
 	const float Twist = Rs.FRandRange(-1.4f, 1.4f) * (Rs.FRand() < 0.12f ? 2.5f : 1.f);
-	const float Rb = Rc * Rs.FRandRange(1.12f, 1.34f);
+	const float Rb = Rc * Rs.FRandRange(1.05f, 1.18f);
 	const float Oval = Rs.FRandRange(0.f, 0.13f), OvalAt = Rs.FRandRange(0.f, 2.f * PI);
 	const float Three = Rs.FRandRange(0.f, 0.08f), ThreeAt = Rs.FRandRange(0.f, 2.f * PI);
 	const bool bFluted = Rs.FRand() < 0.22f;
@@ -440,7 +440,7 @@ void FOceanNearTrunks::AddTrunk(const FProcWorldGenerator& InGen, const FTree& T
 		FLobe L;
 		L.Yaw = Yaw0 + 2.f * PI * (i + Rs.FRandRange(-0.3f, 0.3f)) / NumLobes;
 		L.Size = i == 0 ? 1.1f : Rs.FRandRange(0.55f, 1.1f);
-		L.Reach = Rb * Rs.FRandRange(0.5f, 0.95f) * L.Size * (1.f + 1.5f * B);
+		L.Reach = Rb * Rs.FRandRange(0.25f, 0.6f) * L.Size * (1.f + 1.5f * B);
 		L.Height = FMath::Min((Rb * Rs.FRandRange(1.5f, 2.6f) + 14.f) * L.Size * (1.f + 1.4f * B), H * 0.7f);
 		L.Width = Rs.FRandRange(0.25f, 0.4f) * (1.f - 0.4f * FMath::Min(B, 1.f));
 		Collar = FMath::Max(Collar, L.Height);
@@ -728,7 +728,7 @@ void FOceanNearTrunks::AddTrunk(const FProcWorldGenerator& InGen, const FTree& T
 				continue;
 			}
 			++Grown;
-			const float R0 = FMath::Max(Rb * 0.55f, 7.f) * FMath::Lerp(0.55f, 1.f, L.Size);
+			const float R0 = FMath::Max(Rb * 0.4f, 6.f) * FMath::Lerp(0.55f, 1.f, L.Size);
 			const float Length = FMath::Clamp(Rc * Rs.FRandRange(4.5f, 7.f), 80.f, 300.f) * L.Size;
 			const float Bend = Rs.FRandRange(-0.8f, 0.8f), Wander = Rs.FRandRange(0.1f, 0.32f), Ph = Rs.FRandRange(0.f, 2.f * PI);
 			TArray<FVector, TInlineAllocator<12>> P;

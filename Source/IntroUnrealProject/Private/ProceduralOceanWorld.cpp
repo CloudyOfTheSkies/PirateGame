@@ -3392,7 +3392,8 @@ void AProceduralOceanWorld::BuildTourStops()
 		Add(Name, FVector::ZeroVector, FRotator::ZeroRotator);
 		Summer();
 	}
-	// Woods in climates far from the start (-OceanWorldTourOnly=V).
+	// Woods in climates far from the start (-OceanWorldTourOnly=V). Only searched for when those stops are wanted.
+	if (FString Only; !FParse::Value(FCommandLine::Get(), TEXT("OceanWorldTourOnly="), Only) || Only.StartsWith(TEXT("V")) || Only.Contains(TEXT("+V")))
 	{
 		TArray<ProcPlantTour::FSpot> Woods;
 		ProcPlantTour::FindWoods(Gen, Spawn, Woods);

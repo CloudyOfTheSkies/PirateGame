@@ -78,8 +78,45 @@ FColor OceanPlantMap::TemperatureColor(float TempC)
 	return TempStops[Last].Value;
 }
 
-FColor OceanPlantMap::PixelColor(EOceanMapLayer Layer, const FProcWorldGenerator& Gen, double Xcm, double Ycm, float HeightM)
+FColor OceanPlantMap::PixelColor(EOceanMapLayer Layer, const FProcWorldGenerator& Gen, double Xcm, double Ycm, float HeightM, bool bDetailed, double CmPerPx)
 {
+	// The land without its tiles: climates are hundreds of km across, and a chart of the planet must not work out every tile.
+	const FProcBroadScope Broad;
+	FProcWorldSample Smp;
+	if (HeightM >= 0.f)
+	{
+		Smp = Gen.Sample(Xcm, Ycm);
+		if (!bDetailed)
+		{
+			// Far out one pixel covers many patches of wet and dry, hill and plain, so a single look would be noise: the
+			// land's height and wetness averaged over the pixel. (The chart's own heights there are only the coasts' outlines.)
+			constexpr int32 Looks = 4;
+			double Height = 0.0, Dryness = 0.0, Sand = 0.0;
+			int32 Land = 0;
+			for (int32 j = 0; j < Looks; ++j)
+			{
+				for (int32 i = 0; i < Looks; ++i)
+				{
+					const FProcWorldSample At = Gen.Sample(Xcm + ((i + 0.5) / Looks - 0.5) * CmPerPx, Ycm + ((j + 0.5) / Looks - 0.5) * CmPerPx);
+					if (At.HeightCm >= 0.0)
+					{
+						Height += At.HeightCm;
+						Dryness += At.Dryness;
+						Sand += At.Sand;
+						++Land;
+					}
+				}
+			}
+			if (Land > 0)
+			{
+				Smp.HeightCm = Height / Land;
+				Smp.Dryness = float(Dryness / Land);
+				Smp.Sand = float(Sand / Land);
+			}
+			HeightM = FMath::Max(float(Smp.HeightCm * 0.01), 0.f);
+		}
+		Smp.HeightCm = HeightM * 100.0;
+	}
 	if (Layer == EOceanMapLayer::Temperature)
 	{
 		const FColor C = TemperatureColor(Gen.MeanTempC(Xcm, FMath::Max(HeightM, 0.f)));
@@ -87,9 +124,8 @@ FColor OceanPlantMap::PixelColor(EOceanMapLayer Layer, const FProcWorldGenerator
 	}
 	if (HeightM < 0.f)
 	{
-		return HeightM < -200.f ? FColor(34, 54, 84) : FColor(56, 82, 114);
+		return MixColor(FColor(56, 82, 114), FColor(34, 54, 84), FMath::Clamp(-HeightM / 600.f, 0.f, 1.f));
 	}
-	const FProcWorldSample Smp = Gen.Sample(Xcm, Ycm);
 	return ProcPlantSpecies::ZoneColor(ProcPlantSpecies::ZoneOf(ProcPlantSpecies::ClimateAt(Gen, Smp)));
 }
 

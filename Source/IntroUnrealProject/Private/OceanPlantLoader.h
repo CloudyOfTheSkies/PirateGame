@@ -43,6 +43,7 @@ private:
 	TArray<uint8> Wanted;
 	TArray<double> UnwantedSince;
 	TMap<int32, TSharedPtr<FStreamableHandle>> Loading;
+	TSet<int32> Failed; // rows none of whose models could be loaded: not asked for again
 	FVector LastView = FVector(1e30);
 	const FProcWorldGenerator* LastGen = nullptr;
 	int32 LastRows = -1;

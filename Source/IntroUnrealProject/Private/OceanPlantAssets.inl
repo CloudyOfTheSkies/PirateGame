@@ -165,6 +165,22 @@ int32 BuildSpeciesModels(const FString& Only, bool bBareOnly, bool bMissingOnly,
 			}
 			const double T1 = FPlatformTime::Seconds();
 			FProcModel Model = ProcPlants::SpeciesModel(Sp, v);
+			// A broken vertex would be drawn at the plant's foot: say which, so it gets fixed.
+			for (int32 Sec = 0; Sec < Model.Sections.Num(); ++Sec)
+			{
+				const FProcModelSection& Part = Model.Sections[Sec];
+				const int32 Bad = Part.Positions.IndexOfByPredicate([](const FVector3f& P) { return P.ContainsNaN(); });
+				if (Bad != INDEX_NONE)
+				{
+					int32 Count = 0;
+					for (const FVector3f& P : Part.Positions)
+					{
+						Count += P.ContainsNaN() ? 1 : 0;
+					}
+					UE_LOG(LogOceanWorldBuild, Warning, TEXT("Species model %s: %d of %d vertices are not numbers, the first is %d (section %d)"),
+						*Name, Count, Part.Positions.Num(), Bad, Sec);
+				}
+			}
 			Triangles += Model.NumTriangles();
 			if (!bBareOnly)
 			{

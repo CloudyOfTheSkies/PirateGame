@@ -112,6 +112,7 @@ bool FOceanPlantLoader::Update(TArray<FProcFoliageType>& Foliage, const FProcWor
 				if (!bAny)
 				{
 					T.Meshes.Reset(); // (none built yet: the row stays empty)
+					Failed.Add(It->Key);
 				}
 				bChanged = true;
 			}
@@ -151,7 +152,7 @@ bool FOceanPlantLoader::Update(TArray<FProcFoliageType>& Foliage, const FProcWor
 	for (int32 i = 0; i < Foliage.Num() && i < Wanted.Num(); ++i)
 	{
 		FProcFoliageType& T = Foliage[i];
-		if (!Wanted[i] || T.SoftMeshes.Num() == 0 || T.Meshes.Num() > 0 || Loading.Contains(i))
+		if (!Wanted[i] || T.SoftMeshes.Num() == 0 || T.Meshes.Num() > 0 || Loading.Contains(i) || Failed.Contains(i))
 		{
 			continue;
 		}
@@ -209,6 +210,7 @@ void FOceanPlantLoader::Reset()
 		}
 	}
 	Loading.Reset();
+	Failed.Reset();
 	Wanted.Reset();
 	UnwantedSince.Reset();
 	LastView = FVector(1e30);

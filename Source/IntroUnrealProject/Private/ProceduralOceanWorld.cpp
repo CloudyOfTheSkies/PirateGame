@@ -12,6 +12,7 @@
 #include "ProcPlantPlacement.h"
 #include "OceanPlantLoader.h"
 #include "OceanNearTrunks.h"
+#include "ProcPlantTour.h"
 #include "ProcRiverWater.h"
 #include "ProcTerrainTour.h"
 #include "OceanBuildingKit.h"
@@ -3385,6 +3386,22 @@ void AProceduralOceanWorld::BuildTourStops()
 		Add(Name, FVector::ZeroVector, FRotator::ZeroRotator);
 		Summer();
 	}
+	// The chart's temperature and forest layers (L).
+	for (const TCHAR* Name : { TEXT("X2b_ChartTemperature"), TEXT("X3b_ChartForests") })
+	{
+		Add(Name, FVector::ZeroVector, FRotator::ZeroRotator);
+		Summer();
+	}
+	// Woods in climates far from the start (-OceanWorldTourOnly=V).
+	{
+		TArray<ProcPlantTour::FSpot> Woods;
+		ProcPlantTour::FindWoods(Gen, Spawn, Woods);
+		for (const ProcPlantTour::FSpot& Spot : Woods)
+		{
+			AddStanding(Spot.Name, Standing(Spot.Ground, Yaw + 30.f, 170.0, -2.f));
+			Summer();
+		}
+	}
 	{
 		// The five ships, side on, in a row on open water off the start (only for this shot: they are not in the game).
 		for (double Away = 300000.0; Away < 2000000.0; Away += 50000.0)
@@ -4240,8 +4257,10 @@ void AProceduralOceanWorld::UpdateTour()
 		EnsureMap();
 		if (WorldMap)
 		{
-			WorldMap->SetBig(StopName == TEXT("X2_BigMap") || StopName == TEXT("X3_BigMapWorld") || StopName == TEXT("X6_TreasureMap"));
-			WorldMap->SetZoomLevel(StopName == TEXT("X3_BigMapWorld") ? UOceanWorldMap::NumZoomLevels() - 1 : (StopName == TEXT("X6_TreasureMap") ? 9 : 3));
+			const bool bWholeWorld = StopName == TEXT("X3_BigMapWorld") || StopName == TEXT("X3b_ChartForests");
+			WorldMap->SetBig(StopName.StartsWith(TEXT("X2")) || bWholeWorld || StopName == TEXT("X6_TreasureMap"));
+			WorldMap->SetZoomLevel(bWholeWorld ? UOceanWorldMap::NumZoomLevels() - 1 : (StopName == TEXT("X6_TreasureMap") ? 9 : (StopName == TEXT("X2b_ChartTemperature") ? 10 : 3)));
+			WorldMap->SetLayer(StopName == TEXT("X2b_ChartTemperature") ? 1 : (StopName == TEXT("X3b_ChartForests") ? 2 : 0));
 		}
 		if (StopName.StartsWith(TEXT("X4")) || StopName.StartsWith(TEXT("X5")) || StopName.StartsWith(TEXT("X6")))
 		{

@@ -33,6 +33,8 @@ public:
 
 	/** The big map (true) or the corner one. */
 	void SetBig(bool bInBig);
+	/** The big chart's layer (L): 0 the chart, 1 temperature, 2 forests. */
+	void SetLayer(uint8 Layer) { BigLayer = Layer; }
 	bool IsBig() const { return bBig; }
 
 	/** Zooms the big map in (negative steps) or out. */

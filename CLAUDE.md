@@ -11,15 +11,18 @@ The world:
   brings bigger waves and tides at full moon, pack ice in the far north and south.
 - **Land:** Earth-like continents and island chains with mountains grown by uplift and erosion, hills, rivers, lakes,
   beaches, deserts and snow. Climates run by latitude and height from the tropics to the polar ice.
-- **Plants:** forests and grassland that follow the climate, seasons (12 of them; trees leaf, blossom, fruit and go bare),
-  trees that age and seed, fruit trees, palms, rainforest giants.
+- **Plants:** 186 kinds of trees, 55 bushes (many with berries) and 40 small plants and ferns, each where it really grows;
+  layered woods with saplings, fallen logs and litter; seasons (12 of them; trees leaf, blossom, fruit and go bare); trees that
+  age and seed, each near one with a trunk of its own.
+- **Under the sea:** seagrass, kelp, wracks, mangroves, sargassum and coral reefs, by depth and warmth (no sea animals).
 - **Weather:** clouds, rain only under the rain clouds, snow, wind; the player's clothes get wet.
 - **Settlements:** hamlets, villages, towns and cities with forts, all buildings open to walk into, townsfolk, piers and
   quays with boats and ships moored at them. Their look follows the climate and the owners' wealth.
-- **Ships:** sloops, schooners, brigantines, frigates, galleons and their boats, at anchor and under sail; shipwrecks on the
-  sea floor; buried treasure on islands near the equator.
+- **Ships:** sloops, schooners, brigantines, frigates, galleons and their boats, at anchor and under sail, riding the waves;
+  the player can take the wheel of any of them (E) and sail with the wind; shipwrecks on beaches, reefs and the sea floor;
+  buried treasure on islands near the equator.
 - **Menus:** a main menu level, New Voyage (seed, world name, size, season, admin rights), game and player settings, a
-  minimap and a big chart (M; admins can teleport from it), autosave on leaving.
+  minimap and a big chart (M; L switches it to temperature or forest zones; admins can teleport from it), autosave on leaving.
 
 **Period rule:** nothing past the 1700s: no later technology, buildings, ships or clothes. Buildings are made of what the
 people there could get (local timber, stone, clay, reed, turf; bought-in brick, cut stone and glass only for the rich).
@@ -34,13 +37,17 @@ people there could get (local timber, stone, clay, reed, turf; bought-in brick, 
 
 Main code:
 - World and terrain: `ProcWorldGenerator` (climate, continents `EarthMap`, heights, sea floor), `ProcLandTiles` (20 km
-  tiles: mountains, erosion, rivers, lakes), `ProcNaniteTerrain`, `ProcRiverWater`.
+  tiles: mountains, erosion, rivers that wind along the lowest ground, lakes), `ProcNaniteTerrain`, `ProcRiverWater`.
 - The world actor: `ProceduralOceanWorld` (streaming, foliage, ships, wrecks, the player, the tour and perf tests).
 - Sea and sky: `OceanWaves`, `OceanWeather`, `OceanSkyCycle`, `OceanCalendar` (seasons, moon, tides), `OceanRainField`.
-- Plants: `ProcPlantMeshes` (tree, bush and plant models), `ProcForest` (where trees stand), `ProcWorldBuilders`, `ProcFarTrees`.
+- Plants: `ProcPlantSpecies` (the table of species: climate, size, growth), `ProcPlantMeshes` and `ProcSpeciesModels.inl` (the
+  models), `ProcForest` (where trees stand), `ProcPlantPlacement` (the layers under them), `OceanNearTrunks` (one-off trunks near
+  the player), `OceanPlantLoader` (loads what grows near), `OceanPlantMap` (chart layers), `ProcWorldBuilders`, `ProcFarTrees`.
+- Sea plants and corals: `OceanSeaPlants` (kinds, placing, streaming), `OceanSeaPlantModels`.
 - Settlements: `OceanSettlements` (sites and layouts), `OceanBuilding*` (the building kit and its textures),
   `OceanSettlementStream`, `OceanWorldTowns`, `OceanTownsfolk`.
-- Ships: `OceanShips`. Treasure: `OceanTreasure`. Player: `ProcPirate`, `PirateLook`, `PirateWetComponent`.
+- Ships: `OceanShips` (specs, the actor), `OceanShipModels`, `OceanSailing` (floating, sailing, the helm), `OceanWrecks`.
+- Treasure: `OceanTreasure`. Player: `ProcPirate`, `PirateLook`, `PirateWetComponent`.
 - UI: `OceanMainMenu`, `OceanWorldMenu`, `OceanWorldHud`, `OceanWorldMap`, `OceanPixelUI`, `OceanCommandBox` (/ commands).
 - Assets and checks: `OceanWorldAssetBuilder` (every generated asset and material), `OceanWorldCommandlet` (the steps and
   stats), `ProcTerrainStats`, `ProcTerrainTour`.
@@ -67,13 +74,21 @@ Main code:
   named like these; seconds).
 - `-Seasons` (plant materials, props, bushes, the level's foliage rows; about 1 min), `-TreeModels [-OnlyTrees=Oak+Birch]
   [-BareOnly]` (tree models, minutes per species), `-FarTrees`.
+- `-Plants` (the level's plant rows and the bark textures; run it after `-Seasons`), `-TreeModels -Missing` (only models not there
+  yet), `-SeaPlants [-OnlyKinds=Eelgrass+Wrack]` (30 s; needs `-Sea`), `-Ships` (ships and wrecks; under a minute; needs
+  `-Settlements`).
 - `-Build` rebuilds everything (slow). `-Weather` rebuilds the weather collection and the terrain material.
 
 ## Checks
 - `-run=OceanWorld -TerrainStats` (rivers, erosion, tile cost, seams; `-StatsMaps=X,Y,S`, `-StatsViews=X,Y,D,A,U`,
-  `-StatsProbe=X,Y`), `-TownStats [-Seed=N]`, `-SeaStats`.
+  `-StatsProbe=X,Y`, `-StatsWoods=X,Y`), `-TownStats [-Seed=N]`, `-SeaStats`, `-SeaPlantStats [-Seed=N]`.
 - The game with `/Game/Levels/OceanWorld -game -OceanWorldTour [-OceanWorldTourOnly=T1+M1+O2...]` takes screenshots of tour
-  stops (`T` settlements, `M` mountains, `R` rivers, `O` sea, `S` seasons, `X` forests, maps, treasure and ships) into
+  stops (`T` settlements, `M` mountains, `R` rivers, `O` sea, `A` sea plants, `N` ships and wrecks, `S` seasons, `V` far
+  climates' woods, `X` forests, maps and treasure) into
   `Saved_<name>/Screenshots/OceanTour`.
+- `-OceanWorldSailTest=Pier|Sea|Gale` boards and sails with the real keys and logs PASS or FAIL.
 - `-OceanWorldGamePerf` flies four legs and prints frame times. Baseline (2026-12-20, 1600x900 off-screen): high 6.26 ms,
-  zooming 14.54, close 9.41, gliding 10.07.
+  zooming 14.54, close 9.41, gliding 10.07. Fly it with nothing else
+  running, and never run two games at once: the graphics card runs out of memory.
+- Packaging (not set up yet): buildings, sea plants, ships and wrecks are loaded by path only, so a packaged build needs
+  `/Game/OceanWorld/Meshes` and `/Game/OceanWorld/Materials` in "Additional Asset Directories to Cook".

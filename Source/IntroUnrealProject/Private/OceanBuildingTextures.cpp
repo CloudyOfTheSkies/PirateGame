@@ -150,25 +150,50 @@ namespace
 
 	FPoint AshlarAt(float U, float V)
 	{
-		// Dressed blocks in six courses of 40 cm, the joints a finger wide.
+		// Dressed blocks in eight courses of 24-36 cm (each course its own height), blocks of uneven lengths, the joints a
+		// finger wide; the arrises chipped here and there, rain streaks down the face, lichen in patches.
 		FPoint P;
-		const float Rows = V * 6.f;
-		const int32 Row = FMath::FloorToInt32(Rows);
-		const float Fy = Rows - Row;
+		constexpr int32 NumRows = 8;
+		constexpr float RowM = 2.4f / NumRows;
+		const float Rows = V * NumRows;
+		auto Bed = [](int32 k) { return k + (Rand(Wrap(k, NumRows), 7, 20u) - 0.5f) * 0.4f; };
+		int32 Row = FMath::FloorToInt32(Rows);
+		if (Rows < Bed(Row))
+		{
+			--Row;
+		}
+		else if (Rows >= Bed(Row + 1))
+		{
+			++Row;
+		}
+		const float Fy = Rows - Bed(Row), Hc = Bed(Row + 1) - Bed(Row);
+		const int32 RowW = Wrap(Row, NumRows);
 		int32 Block;
 		float End, Along;
-		Pieces(U, Row, 4, 0.5f, 21u, Block, End, Along);
+		Pieces(U, RowW, 5, 0.75f, 21u, Block, End, Along);
 		const float Wob = Noise(U, V, 40, 40, 22u) * 0.0025f;
-		const float Edge = FMath::Min(End * 2.4f, FMath::Min(Fy, 1.f - Fy) * 0.4f) + Wob;
+		const float Edge = FMath::Min(End * 2.4f, FMath::Min(Fy, Hc - Fy) * RowM) + Wob;
 		const float Face = Smooth(0.004f, 0.012f, Edge), Round = Smooth(0.004f, 0.03f, Edge);
-		const float Tone = Rand(Block, Row, 23u), Warm = Rand(Block, Row, 24u) - 0.5f;
+		// Chips out of the arrises: broken back a little, paler where fresh.
+		const float Chip = Smooth(0.3f, 0.65f, Noise(U, V, 55, 55, 28u)) * (1.f - Smooth(0.008f, 0.035f, Edge)) * Face;
+		const float Tone = Rand(Block, RowW, 23u), Warm = Rand(Block, RowW, 24u) - 0.5f;
 		const float Broad = Fbm(U, V, 8, 8, 4, 25u);
 		// The mason's tooling: fine strokes slanting across each block.
-		const float Tool = Noise(U + V * ((Block + Row) % 2 ? 1.f : -1.f), V, 90, 6, 26u);
+		const float Tool = Noise(U + V * ((Block + RowW) % 2 ? 1.f : -1.f), V, 90, 6, 26u);
 		const float Pit = Smooth(0.45f, 0.8f, Noise(U, V, 70, 70, 27u));
-		P.H = Face * 0.008f + Round * 0.004f + (Broad * 0.0025f + Tool * 0.0009f - Pit * 0.0025f) * Face;
-		const float Light = FMath::Lerp(0.6f + 0.06f * Broad, (0.86f + 0.26f * Tone) * (1.f + Broad * 0.12f + Tool * 0.05f - Pit * 0.2f), Face) * FMath::Lerp(0.86f, 1.f, Round);
-		P.M = Tint(Warm * 0.07f * Face, Light);
+		P.H = Face * 0.008f + Round * 0.004f + (Broad * 0.0025f + Tool * 0.0009f - Pit * 0.0025f) * Face - Chip * 0.006f;
+		float Light = FMath::Lerp(0.6f + 0.06f * Broad, (0.8f + 0.34f * Tone) * (1.f + Broad * 0.12f + Tool * 0.05f - Pit * 0.2f), Face) * FMath::Lerp(0.86f, 1.f, Round);
+		Light *= 1.f + 0.12f * Chip;
+		// Rain streaks running down from the joints and sills.
+		const float Streak = Smooth(0.15f, 0.65f, Noise(U, V, 36, 2, 61u)) * Smooth(-0.1f, 0.5f, Noise(U, V, 6, 3, 62u));
+		Light *= 1.f - 0.16f * Streak;
+		// Lichen, grey-green and yellow, in blotches on some blocks.
+		const FCell Lc = Cells(U, V, 16, 16, 0.9f, 63u);
+		const float Lichen = (Lc.Id > 0.62f ? 1.f : 0.f) * (1.f - Smooth(0.12f, 0.3f + 0.15f * Lc.Id2, Lc.Near + Noise(U, V, 90, 90, 64u) * 0.05f)) * Face;
+		P.H += Lichen * 0.0006f;
+		const FVector3f Stone = Tint(Warm * 0.07f * Face - 0.02f * Streak, Light);
+		const FVector3f Moss = Lc.Id2 > 0.5f ? FVector3f(0.97f, 0.96f, 0.82f) : FVector3f(0.86f, 0.92f, 0.8f);
+		P.M = Stone * FMath::Lerp(FVector3f(1.f, 1.f, 1.f), Moss, Lichen * 0.55f);
 		return P;
 	}
 
@@ -270,18 +295,19 @@ namespace
 	{
 		// Bundles of reed laid in courses up the slope, their cut ends ragged at each course's foot.
 		FPoint P;
-		const float Rag = Noise(U, V, 70, 5, 71u) * 0.1f + Noise(U, V, 200, 5, 72u) * 0.08f + Noise(U, V, 12, 5, 73u) * 0.1f;
+		// (Combed down smooth: the courses only just show, each at its own height from place to place.)
+		const float Rag = Noise(U, V, 70, 5, 71u) * 0.16f + Noise(U, V, 200, 5, 72u) * 0.12f + Noise(U, V, 9, 5, 73u) * 0.34f;
 		const float Rows = V * 5.f + Rag;
 		const int32 Row = FMath::FloorToInt32(Rows);
 		const float Fy = Rows - Row;
 		const int32 R = Wrap(Row, 5);
-		const float Lean = Noise(U, V, 10, 10, 74u + uint32(R)) * 0.02f;
+		const float Lean = Noise(U, V, 10, 10, 74u + uint32(R)) * 0.009f;
 		const float Us = U + Lean + Noise(U, V, 40, 20, 75u) * 0.002f;
 		const float Straw = Noise(Us, V, 230, 8, 76u + uint32(R) * 5u) * 0.55f + Noise(Us, V, 448, 14, 77u + uint32(R) * 5u) * 0.45f;
 		const float Bundle = Noise(Us, V, 22, 5, 78u + uint32(R));
 		const float Foot = Smooth(0.12f, 0.f, Fy);
-		P.H = (1.f - Fy) * 0.035f + Straw * 0.006f + Bundle * 0.008f;
-		float Light = (0.97f + Straw * 0.42f + Bundle * 0.12f + (Rand(R, 3, 79u) - 0.5f) * 0.08f) * FMath::Lerp(1.f, 0.66f, Smooth(0.72f, 1.f, Fy));
+		P.H = (1.f - Fy) * 0.012f + Straw * 0.006f + Bundle * 0.009f;
+		float Light = (0.97f + Straw * 0.42f + Bundle * 0.12f + (Rand(R, 3, 79u) - 0.5f) * 0.05f) * FMath::Lerp(1.f, 0.87f, Smooth(0.6f, 1.f, Fy));
 		Light *= 1.f - 0.16f * Foot * (0.5f + 0.5f * Straw);
 		const float Moss = Smooth(0.2f, 0.65f, Fbm(U, V, 3, 3, 4, 80u));
 		P.M = Tint(0.03f * Straw, Light) * FMath::Lerp(FVector3f(1.f, 1.f, 1.f), FVector3f(0.8f, 0.9f, 0.76f), Moss * 0.7f);

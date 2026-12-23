@@ -2087,7 +2087,9 @@ void AProceduralOceanWorld::Tick(float DeltaSeconds)
 	}
 	if (RiverWater.IsValid())
 	{
-		RiverWater->Update(View, RenderDistanceCm());
+		// (Never more than the furthest a player may set: in the editor RenderDistanceCm is endless, and the water
+		// squares wanted out to there ran the editor out of memory.)
+		RiverWater->Update(View, FMath::Min(RenderDistanceCm(), double(MaxRenderDistanceM) * 100.0));
 	}
 	UpdateSettlements(View);
 	if (W->IsGameWorld())
@@ -3426,6 +3428,43 @@ void AProceduralOceanWorld::BuildTourStops()
 			if (Home.bCoastal)
 			{
 				Harbour(TEXT("T2_VillageHarbour"), Home);
+			}
+			if (L.IsValid())
+			{
+				// The village from just above its roofs, and the land end of its pier.
+				const FVector Mid = L->Middle;
+				const FVector2D Back = FVector2D(FMath::Cos(FMath::DegreesToRadians(L->ArrivalYaw + 35.0)), FMath::Sin(FMath::DegreesToRadians(L->ArrivalYaw + 35.0)));
+				const FVector Over(Mid.X - Back.X * 7500.0, Mid.Y - Back.Y * 7500.0, Ground(Mid.X, Mid.Y) + 2400.0);
+				Add(TEXT("T9_VillageAbove"), Over, LookAt(Over, FVector(Mid.X, Mid.Y, Ground(Mid.X, Mid.Y) + 100.0)));
+				Summer();
+				// A cottage's vegetables from the end of its yard, the pump from across the lane, and a cart.
+				for (const OceanBuildings::EKind Look : { OceanBuildings::EKind::VegBed, OceanBuildings::EKind::Pump, OceanBuildings::EKind::Cart })
+				{
+					for (const FOceanPlaced& It : L->Placed)
+					{
+						if (OceanBuildings::Catalogue()[It.Mesh].Kind == Look)
+						{
+							const bool bBed = Look == OceanBuildings::EKind::VegBed;
+							const FVector E = It.Transform.TransformPosition(bBed ? FVector(-620.0, 330.0, 0.0) : FVector(420.0, 260.0, 0.0));
+							const FVector Eye(E.X, E.Y, Ground(E.X, E.Y) + (bBed ? 210.0 : 165.0));
+							Add(bBed ? TEXT("T11_Yard") : Look == OceanBuildings::EKind::Pump ? TEXT("T12_Pump") : TEXT("T13_Cart"), Eye, LookAt(Eye, It.Transform.TransformPosition(FVector(bBed ? 120.0 : 30.0, 0.0, 60.0))));
+							Summer();
+							break;
+						}
+					}
+				}
+				for (const FOceanPlaced& It : L->Placed)
+				{
+					if (OceanBuildings::Catalogue()[It.Mesh].Kind == OceanBuildings::EKind::PierRamp)
+					{
+						const FTransform At2(It.Transform.GetRotation(), It.Transform.GetLocation());
+						const FVector E = At2.TransformPosition(FVector(1500.0, 900.0, 0.0));
+						const FVector Eye(E.X, E.Y, FMath::Max(Ground(E.X, E.Y), 0.0) + 175.0);
+						Add(TEXT("T10_PierRamp"), Eye, LookAt(Eye, At2.TransformPosition(FVector(-200.0, 0.0, -60.0))));
+						Summer();
+						break;
+					}
+				}
 			}
 		}
 		FOceanSettlement Town, City;

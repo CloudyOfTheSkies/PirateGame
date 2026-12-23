@@ -227,7 +227,7 @@ void FOceanSettlementLayout::IndexClearings()
 	}
 }
 
-bool FOceanSettlementLayout::InClearing(const FVector2D& P, bool bAny, double Pad) const
+bool FOceanSettlementLayout::InClearing(const FVector2D& P, bool bTree, double Pad) const
 {
 	const TArray<int32>* List = Grid.Find(FIntPoint(FMath::FloorToInt32(P.X / GridCm), FMath::FloorToInt32(P.Y / GridCm)));
 	if (!List)
@@ -237,7 +237,7 @@ bool FOceanSettlementLayout::InClearing(const FVector2D& P, bool bAny, double Pa
 	for (int32 i : *List)
 	{
 		const FOceanClearing& C = Clearings[i];
-		if ((bAny || C.Kind == 1) && C.Contains(P, Pad))
+		if ((bTree || C.Kind != 2) && C.Contains(P, Pad))
 		{
 			return true;
 		}
@@ -251,6 +251,72 @@ bool FOceanSettlementLayout::InClearing(const FVector2D& P, bool bAny, double Pa
 
 FOceanSettlementMap::FOceanSettlementMap(const FProcWorldGenerator& InGen) : Gen(InGen)
 {
+	static std::atomic<uint32> NextId{ 1 };
+	MapId = NextId++;
+}
+
+namespace
+{
+	/** TownGround is off on this thread (while sites are being looked for, or the start's village chosen). */
+	thread_local bool GTownGroundOff = false;
+}
+
+double FOceanSettlementMap::TownGround(double Xcm, double Ycm) const
+{
+	struct FCache
+	{
+		uint32 Map = 0;
+		FIntPoint Cell = FIntPoint(MAX_int32, MAX_int32);
+		TArray<FVector4d, TInlineAllocator<6>> Near; // middle (cm), radius, and how far its people have made the ground their own
+	};
+	static thread_local FCache Cache;
+	bool& bBusy = GTownGroundOff;
+	if (bBusy || FProcBroadScope::IsActive())
+	{
+		return 0.0;
+	}
+	constexpr double CellM = 40000.0;
+	const FIntPoint Cell(FMath::FloorToInt32(Xcm / CellM), FMath::FloorToInt32(Ycm / CellM));
+	if (Cache.Map != MapId || Cache.Cell != Cell)
+	{
+		TGuardValue<bool> Guard(bBusy, true);
+		TArray<FOceanSettlement> Found;
+		SitesTouching(FBox2D(FVector2D(Cell) * CellM, FVector2D(Cell + FIntPoint(1, 1)) * CellM), Found);
+		Cache.Near.Reset();
+		for (const FOceanSettlement& S : Found)
+		{
+			// (In dry lands there is no water to spare for grass: the sand stays, but for a little scrub round the wells.)
+			Cache.Near.Add(FVector4d(S.Center.X, S.Center.Y, S.RadiusCm, 1.0 - 0.75 * FMath::SmoothStep(0.4, 0.9, double(S.Dry))));
+		}
+		Cache.Map = MapId;
+		Cache.Cell = Cell;
+	}
+	if (Cache.Near.Num() == 0)
+	{
+		return 0.0;
+	}
+	double G = 0.0;
+	double Wander = 0.0;
+	bool bWander = false;
+	for (const FVector4d& N : Cache.Near)
+	{
+		const double D = FVector2D::Distance(FVector2D(Xcm, Ycm), FVector2D(N.X, N.Y));
+		// (Out past the houses, and as far again as a layout may have moved off its site; its edge ragged, in patches.)
+		const double In = N.Z * 0.85, Out = N.Z * 1.25 + MaxShiftCm, Swing = (Out - In) * 0.9;
+		if (D > Out + Swing)
+		{
+			continue;
+		}
+		if (!bWander)
+		{
+			static const FProcNoise Patches(90317);
+			Wander = Patches.Fbm2(Xcm / 14000.0, Ycm / 14000.0, 6, 2.1f, 0.58f);
+			bWander = true;
+		}
+		// (Not in among the houses: only from their edge outwards.)
+		G = FMath::Max(G, N.W * (1.0 - FMath::SmoothStep(In, Out, D + Wander * Swing * FMath::SmoothStep(N.Z * 0.6, N.Z, D))));
+	}
+	return G;
 }
 
 double FOceanSettlementMap::CellCm(EOceanSettlementTier T)
@@ -451,10 +517,46 @@ void FOceanSettlementMap::Finish(EOceanSettlementTier T, const FIntPoint& Cell, 
 	S.TempC = Gen.MeanTempC(S.Center.X, S.Center.Z * 0.01);
 	S.Style = uint8(S.TempC >= FProcWorldGenerator::WarmMinC ? EStyle::Colonial : (S.TempC >= FProcWorldGenerator::TemperateMinC ? EStyle::Timber : EStyle::Northern));
 	S.Name = OceanSettlements::MakeName(Seed, S.Style, T);
+	// What it has at hand to build with, from the land round it: woods for timber, hills and mountains for stone, flat
+	// lowland for clay (cob, wattle and daub, bricks), dry land for adobe.
+	{
+		// (The land without its tiles, as the site search sees it: working tiles out here, inside a square's lock, can deadlock.)
+		const FProcBroadScope Broad;
+		const TGuardValue<bool> Off(GTownGroundOff, true);
+		double Trees = 0.0, Hill = 0.0, Dryness = 0.0, Sand = 0.0, Lo = 1e30, Hi = -1e30;
+		int32 N = 0;
+		for (int32 k = 0; k < 13; ++k)
+		{
+			const double A = k * 2.39996, Rr = k == 0 ? 0.0 : 80000.0 + 85000.0 * (k % 3);
+			const FVector2D P = FVector2D(S.Center) + FVector2D(FMath::Cos(A), FMath::Sin(A)) * Rr;
+			const FProcWorldSample Smp = Gen.Sample(P.X, P.Y);
+			if (Smp.HeightCm <= 0.0)
+			{
+				continue;
+			}
+			Trees += Smp.TreeCover;
+			Hill += FMath::Max(Smp.HillCountry, Smp.Alpine);
+			Dryness += Smp.Dryness;
+			Sand += Smp.Sand;
+			Lo = FMath::Min(Lo, Smp.HeightCm);
+			Hi = FMath::Max(Hi, Smp.HeightCm);
+			++N;
+		}
+		if (N > 0)
+		{
+			const double RangeM = (Hi - Lo) * 0.01;
+			S.Woods = float(FMath::Clamp(Trees / N * 1.6, 0.0, 1.0));
+			S.Stone = float(FMath::Clamp(FMath::Max(Hill / N, FMath::SmoothStep(25.0, 160.0, RangeM)), 0.0, 1.0));
+			S.Clay = float(FMath::Clamp((1.0 - FMath::SmoothStep(8.0, 60.0, RangeM)) * (1.0 - 0.6 * Sand / N) * (1.0 - 0.5 * S.Stone), 0.0, 1.0));
+			S.Dry = float(FMath::SmoothStep(0.55, 0.85, Dryness / N));
+		}
+	}
 }
 
 bool FOceanSettlementMap::HomeSpot(uint32 Seed, FOceanSettlement& Out) const
 {
+	// (Its trial layouts see the land as it is: the start's village is not known yet.)
+	const TGuardValue<bool> Off(GTownGroundOff, true);
 	// (On the true ground, its valleys and streams and all: it is close to the start, where that is worked out anyway. Of
 	// the places it could be, the first where the whole village fits, or else the one where the most of it does.)
 	double BestFit = -1.0;
@@ -912,6 +1014,16 @@ void FOceanSettlementMap::SitesIn(const FBox2D& Box, uint32 TierMask, TArray<FOc
 				Out.Add(MoveTemp(F.GetValue()));
 			}
 		}
+		// (The start's village, if it stands over the edge of its square: see SitesTouching.)
+		const FIntPoint Home = CellAt(T, 0.0, 0.0);
+		if (T == EOceanSettlementTier::Village && (Home.X < C0.X || Home.X > C1.X || Home.Y < C0.Y || Home.Y > C1.Y))
+		{
+			FOceanSettlement S;
+			if (SiteInCell(T, Home, S) && S.bHome && Box.IsInside(FVector2D(S.Center)))
+			{
+				Out.Add(MoveTemp(S));
+			}
+		}
 	}
 }
 
@@ -932,6 +1044,16 @@ void FOceanSettlementMap::SitesTouching(const FBox2D& Box, TArray<FOceanSettleme
 				{
 					Out.Add(MoveTemp(S));
 				}
+			}
+		}
+		// The start's village belongs to the start's square, but may stand over its edge in the next one.
+		const FIntPoint Home = CellAt(T, 0.0, 0.0);
+		if (T == EOceanSettlementTier::Village && (Home.X < C0.X || Home.X > C1.X || Home.Y < C0.Y || Home.Y > C1.Y))
+		{
+			FOceanSettlement S;
+			if (SiteInCell(T, Home, S) && S.bHome && Box.ComputeSquaredDistanceToPoint(FVector2D(S.Center)) <= Reach * Reach)
+			{
+				Out.Add(MoveTemp(S));
 			}
 		}
 	}
@@ -1001,6 +1123,7 @@ namespace
 		FVector2D A, B;
 		double Width = 500.0;
 		bool bCobble = false;
+		bool bJoin = false; // a winding lane's piece that bends into the next at B
 	};
 	struct FLot
 	{
@@ -1158,9 +1281,60 @@ namespace
 
 		void AddLane(double f0, double r0, double f1, double r1, double Width, bool bCobble)
 		{
+			AddLaneW(W(f0, r0), W(f1, r1), Width, bCobble);
+		}
+		/**
+		 * A lane that winds, as a village's lanes do: from plan (f0, r0) to (f1, r1) in pieces of about PieceCm, each bend
+		 * swinging across by up to Swing, of a few ways the one that climbs least and keeps out of the streams (lanes follow
+		 * the lie of the land). Returns its pieces' indices.
+		 */
+		TArray<int32> AddWinding(double f0, double r0, double f1, double r1, double Width, bool bCobble, double Swing, double PieceCm = 2800.0)
+		{
+			TArray<int32> Out;
+			const FVector2D A = W(f0, r0), B = W(f1, r1);
+			const double Len = (B - A).Size();
+			const int32 N = FMath::Max(1, FMath::RoundToInt32(Len / PieceCm));
+			const FVector2D Dir = (B - A) / FMath::Max(Len, 1.0), Side = Perp(Dir);
+			FVector2D Prev = A;
+			double Off = 0.0;
+			// (Which side the next bend would swing to if the ground were level: mostly to and fro, now and then twice one way.)
+			double Side0 = Rng.Unit() < 0.5f ? -1.0 : 1.0;
+			for (int32 i = 1; i <= N; ++i)
+			{
+				FVector2D Next = B;
+				if (i < N)
+				{
+					// (Pulled back towards the line near its end, so it arrives where it was meant to.)
+					const double Room = Swing * FMath::Min(1.0, double(N - i) / 1.5);
+					const FVector2D Base = A + Dir * (Len * i / N);
+					const double Want = Side0 * Room * Rng.Range(0.55f, 1.f);
+					Side0 = Rng.Unit() < 0.75f ? -Side0 : Side0;
+					double Best = 1e30, BestOff = Off;
+					for (int32 k = 0; k < 9; ++k)
+					{
+						const double Try = Room * (k / 4.0 - 1.0);
+						const FVector2D P = Base + Side * Try;
+						const double Cost = FMath::Abs(H(P) - H(Prev)) + FMath::Abs(Try - Want) * 0.08 + (InWorld(P) && !WetAt(P) ? 0.0 : 1e6);
+						if (Cost < Best)
+						{
+							Best = Cost;
+							BestOff = Try;
+						}
+					}
+					Off = BestOff;
+					Next = Base + Side * Off;
+				}
+				Out.Add(AddLaneW(Prev, Next, Width, bCobble));
+				Lanes.Last().bJoin = i < N;
+				Prev = Next;
+			}
+			return Out;
+		}
+		int32 AddLaneW(const FVector2D& From, const FVector2D& To, double Width, bool bCobble)
+		{
 			FLane Ln;
-			Ln.A = W(f0, r0);
-			Ln.B = W(f1, r1);
+			Ln.A = From;
+			Ln.B = To;
 			Ln.Width = Width;
 			Ln.bCobble = bCobble;
 			Lanes.Add(Ln);
@@ -1169,6 +1343,45 @@ namespace
 			B.Ax = (Ln.B - Ln.A).GetSafeNormal();
 			B.H = FVector2D((Ln.B - Ln.A).Size() * 0.5, Width * 0.5 + 40.0);
 			LaneBoxes.Add(B);
+			return Lanes.Num() - 1;
+		}
+		/** A village green, Half across, at plan (f, r): kept clear of houses and trees, grass on it. */
+		void AddGreen(double f, double r, double Half)
+		{
+			FObb2 B;
+			B.C = W(f, r);
+			B.Ax = F;
+			B.H = FVector2D(Half, Half);
+			LaneBoxes.Add(B);
+			Squares.Add(B);
+			L.Clearings.Add({ B.C, F, FVector2D(Half, Half), 2 });
+		}
+		/** The world point of plan (f, r), back: its plan coordinates. */
+		FVector2D PlanOf(const FVector2D& P) const { return FVector2D(FVector2D::DotProduct(P - O, F), FVector2D::DotProduct(P - O, R)); }
+		/** A special building on the highest ground near plan (f, r), between Near and Far cm off (a church on its rise). */
+		bool SpecialOnHigh(EKind K, double f, double r, double Near, double Far)
+		{
+			const FVector2D C = W(f, r);
+			TArray<TPair<double, FVector2D>> Spots;
+			for (int32 i = 0; i < 24; ++i)
+			{
+				const double A = 2.0 * PI * (i + 0.5) / 12.0, Rr = i < 12 ? Near : Far;
+				const FVector2D P = C + FVector2D(FMath::Cos(A), FMath::Sin(A)) * Rr;
+				if (InWorld(P))
+				{
+					Spots.Add({ H(P), P });
+				}
+			}
+			Spots.Sort([](const TPair<double, FVector2D>& X, const TPair<double, FVector2D>& Y) { return X.Key > Y.Key; });
+			for (const TPair<double, FVector2D>& Sp : Spots)
+			{
+				// (Its door towards the middle.)
+				if (Place(Mesh(K, -1), Sp.Value, (C - Sp.Value).GetSafeNormal(), 120.0, 260.0, true))
+				{
+					return true;
+				}
+			}
+			return Special(K, f, r + Near, -F);
 		}
 		/** A square, paved, Half across, at plan (f, r). */
 		void AddSquare(double f, double r, double Half, bool bCobble)
@@ -1204,7 +1417,7 @@ namespace
 			else
 			{
 				// On a slope: paving laid on the ground, square by square, as the lanes are.
-				const int32 Lane = Find(bCobble ? EKind::LaneCobble : EKind::LaneDirt, Style, 0);
+				const int32 Lane = Find(bCobble ? EKind::LaneCobble : EKind::LaneDirt, Style, LaneFlat);
 				for (double a = -Half + 150.0; a < Half; a += 300.0)
 				{
 					for (double b = -Half + 150.0; b < Half; b += 300.0)
@@ -1218,25 +1431,28 @@ namespace
 		}
 		TArray<FObb2> Squares;
 
-		void LaneTile(int32 Tile, const FVector2D& P, const FVector2D& Dir, double Along, double Across)
+		/** (False where there is no laying it: in the water, or earth on a beach. bOnSand: there too, for a lane's worn end.) */
+		bool LaneTile(int32 Tile, const FVector2D& P, const FVector2D& Dir, double Along, double Across, bool bOnSand = false)
 		{
 			if (!InWorld(P))
 			{
-				return;
+				return false;
 			}
 			const double G = H(P);
 			if (G < 40.0)
 			{
-				return;
+				return false;
 			}
 			const FProcWorldSample Gs = Gen.Sample(P.X, P.Y);
-			if (Gs.WaterBed > 0.5f || (Catalogue()[Tile].Kind == EKind::LaneDirt && Gs.Sand > 0.45f))
+			const FMeshDef& Def = Catalogue()[Tile];
+			if (Gs.WaterBed > 0.5f || (!bOnSand && Def.Kind == EKind::LaneDirt && (S.Dry < 0.6f || G < 450.0) && Gen.GetGroundCover(Gs, FVector::UpVector).Sand > 0.45f))
 			{
-				return; // (not in a stream; and on a beach the sand is the track: no strip of earth laid over it)
+				return false; // (not in a stream; and on a beach the sand is the track: no strip of earth laid over it)
 			}
 			const FVector N = Gen.GetNormal(P.X, P.Y, 150.0);
 			const FQuat Q = FQuat::FindBetweenNormals(FVector::UpVector, N) * YawQ(Dir);
-			L.Placed.Add({ Tile, FTransform(Q, FVector(P, G + 4.0), FVector(Along / 400.0, Across / 400.0, 1.0)) });
+			L.Placed.Add({ Tile, FTransform(Q, FVector(P, G + (Def.Variant == LaneFlat ? 4.0 : 1.5)), FVector(Along / 400.0, Across / 400.0, 1.0)) });
+			return true;
 		}
 
 		/** Puts a mesh with its +X along Facing at P, on the ground: false if it does not fit there. */
@@ -1368,6 +1584,7 @@ namespace
 		void BuildLots()
 		{
 			Lots.Sort([](const FLot& A, const FLot& B) { return A.Prio < B.Prio; });
+			TArray<TPair<const FLot*, int32>> Yards; // (after the last house: a garden gives way to a house, not a house to a garden)
 			for (const FLot& Lot : Lots)
 			{
 				if (L.Buildings >= Cap)
@@ -1388,19 +1605,93 @@ namespace
 				Mansions += bBuilt && Def.Kind == EKind::Mansion ? 1 : 0;
 				if (bBuilt && Lot.bGarden)
 				{
-					Garden(Lot.P, Lot.Facing, Def);
+					Yards.Emplace(&Lot, M);
+				}
+			}
+			for (const TPair<const FLot*, int32>& Yard : Yards)
+			{
+				Garden(Yard.Key->P, Yard.Key->Facing, Catalogue()[Yard.Value]);
+			}
+		}
+
+		/** Something low and light laid on the slope itself, where nothing is in its way: a vegetable bed, a wood stack. */
+		bool OnSlope(int32 M, const FVector2D& P, const FVector2D& Facing, double Margin, bool bGrowing = false)
+		{
+			const FMeshDef& D = Catalogue()[M];
+			FObb2 Box;
+			Box.C = P + Facing * D.Foot.GetCenter().X + Perp(Facing) * D.Foot.GetCenter().Y;
+			Box.Ax = Facing;
+			Box.H = D.Foot.GetExtent() + FVector2D(Margin, Margin);
+			if (!InWorld(P) || H(P) < 110.0 || WetIn(Box.C, Facing, Box.H))
+			{
+				return false;
+			}
+			for (const TArray<FObb2>* All : { &Taken, &LaneBoxes })
+			{
+				for (const FObb2& T : *All)
+				{
+					if (Box.Overlaps(T))
+					{
+						return false;
+					}
+				}
+			}
+			const FVector N = Gen.GetNormal(P.X, P.Y, 200.0);
+			if (N.Z < 0.93)
+			{
+				return false;
+			}
+			L.Placed.Add({ M, FTransform(FQuat::FindBetweenNormals(FVector::UpVector, N) * YawQ(Facing), FVector(P, H(P))) });
+			Box.H = D.Foot.GetExtent();
+			Taken.Add(Box);
+			L.Clearings.Add({ Box.C, Facing, Box.H - FVector2D(bGrowing ? 14.0 : 0.0, bGrowing ? 14.0 : 0.0), uint8(bGrowing ? 0 : 1) });
+			return true;
+		}
+
+		/** A pump by a lane, its trough towards it, and as often as not a cart left standing near. */
+		void PumpBy(const TArray<int32>& Along)
+		{
+			const int32 PumpM = Find(EKind::Pump, Style, 0), CartM = Find(EKind::Cart, Style, 0);
+			for (int32 Try = 0; Try < 24 && Along.Num() > 0; ++Try)
+			{
+				const FLane& Ln = Lanes[Along[Rng.RangeInt(0, Along.Num() - 1)]];
+				const FVector2D D = (Ln.B - Ln.A).GetSafeNormal(), Side = Perp(D) * (Rng.Unit() < 0.5f ? 1.0 : -1.0);
+				const FVector2D At = FMath::Lerp(Ln.A, Ln.B, double(Rng.Range(0.1f, 0.9f)));
+				// (Far enough back that all of it, trough and paving, is clear of the lane.)
+				if (Place(PumpM, At + Side * (Ln.Width * 0.5 + 290.0), Turn(-Side, Rng.Range(-8.f, 8.f)), 20.0, 60.0, true))
+				{
+					if (Rng.Unit() < 0.6f)
+					{
+						if (OnSlope(CartM, At + Side * (Ln.Width * 0.5 + 260.0) + D * Rng.Range(480.f, 700.f), Turn(D, Rng.Range(-12.f, 12.f)), 10.0))
+						{
+							// Unhitched: tipped forward on its wheels until the shafts lie on the ground.
+							FTransform& Cart = L.Placed.Last().Transform;
+							const FVector Axle(0.0, 0.0, 60.0);
+							const FQuat Tipped = Cart.GetRotation() * FQuat(FVector::RightVector, 0.164);
+							Cart = FTransform(Tipped, Cart.TransformPosition(Axle) - Tipped.RotateVector(Axle));
+						}
+					}
+					return;
 				}
 			}
 		}
 
-		/** A fenced garden behind a cottage. */
+		/** The yard behind a cottage: fenced round, with vegetables in it, and a shed, a hen house, a wood stack or hay. */
 		void Garden(const FVector2D& P, const FVector2D& Facing, const FMeshDef& Def)
 		{
-			if (Rng.Unit() < 0.35f)
+			if (Rng.Unit() < 0.4f)
+			{
+				// Firewood stacked along the side of the house, in the dry under its eaves.
+				const double Sg = Rng.Unit() < 0.5f ? 1.0 : -1.0;
+				OnSlope(Find(EKind::Woodpile, Style, 0), P + Perp(Facing) * (Sg * (Def.Foot.Max.Y + 34.0)) + Facing * Rng.Range(-120.f, 60.f), Perp(Facing) * Sg, 2.0);
+			}
+			if (Rng.Unit() < 0.15f)
 			{
 				return;
 			}
-			const EKind FenceKind = Style == EStyle::Northern ? EKind::Fence : (Style == EStyle::Colonial ? EKind::Picket : (Rng.Unit() < 0.5f ? EKind::StoneWall : EKind::Fence));
+			const float Uf = Rng.Unit();
+			const EKind FenceKind = Style == EStyle::Northern ? (Uf < 0.35f ? EKind::Wattle : EKind::Fence)
+				: (Style == EStyle::Colonial ? (Uf < 0.3f ? EKind::Wattle : EKind::Picket) : (Uf < 0.5f ? EKind::Wattle : (Uf < 0.5f + 0.4f * S.Stone ? EKind::StoneWall : EKind::Fence)));
 			const int32 Fm = Find(FenceKind, Style, 0);
 			const FVector2D Y = Perp(Facing);
 			const double Back = Def.Foot.Min.X - 100.0, Depth = 900.0;
@@ -1408,7 +1699,7 @@ namespace
 			const int32 Along = FMath::Max(1, FMath::RoundToInt32(Depth / 300.0));
 			const int32 Across = FMath::Max(1, FMath::RoundToInt32(2.0 * Half / 300.0));
 			const double Seg = 300.0;
-			auto Put = [&](const FVector2D& At, const FVector2D& Dir)
+			auto Put = [&](const FVector2D& At, const FVector2D& Dir, double Long)
 			{
 				// (A fence runs along its Y: Dir is the way it runs.)
 				const FVector2D Fx = -Perp(Dir);
@@ -1419,7 +1710,7 @@ namespace
 				FObb2 B;
 				B.C = At;
 				B.Ax = Fx;
-				B.H = FVector2D(30.0, 150.0);
+				B.H = FVector2D(30.0, Long * 0.5);
 				for (const FObb2& T : Taken)
 				{
 					if (B.Overlaps(T))
@@ -1435,26 +1726,51 @@ namespace
 					}
 				}
 				const FVector N = Gen.GetNormal(At.X, At.Y, 150.0);
-				L.Placed.Add({ Fm, FTransform(FQuat::FindBetweenNormals(FVector::UpVector, N) * YawQ(Fx), FVector(At, H(At) - 3.0)) });
-				L.Clearings.Add({ At, Fx, FVector2D(40.0, 150.0), 0 });
+				// (Drawn out a little to reach the next length's post.)
+				L.Placed.Add({ Fm, FTransform(FQuat::FindBetweenNormals(FVector::UpVector, N) * YawQ(Fx), FVector(At, H(At) - 3.0), FVector(1.0, Long / 300.0, 1.0)) });
+				L.Clearings.Add({ At, Fx, FVector2D(40.0, Long * 0.5), 0 });
 			};
 			for (int32 s = 0; s < 2; ++s)
 			{
 				const double Sy = s == 0 ? -Half : Half;
 				for (int32 i = 0; i < Along; ++i)
 				{
-					Put(P + Facing * (Back - (i + 0.5) * Seg) + Y * Sy, Facing);
+					Put(P + Facing * (Back - (i + 0.5) * Seg) + Y * Sy, Facing, Seg);
 				}
 			}
 			for (int32 i = 0; i < Across; ++i)
 			{
-				Put(P + Facing * (Back - Along * Seg) + Y * (-Half + (i + 0.5) * (2.0 * Half / Across)), Y);
+				Put(P + Facing * (Back - Along * Seg) + Y * (-Half + (i + 0.5) * (2.0 * Half / Across)), Y, 2.0 * Half / Across);
 			}
-			// Something in the yard.
-			if (Rng.Unit() < 0.5f)
+			// The far end of it dug over for vegetables, right across if it is wide enough for two beds.
+			const double Bed0 = Half - 190.0 - 45.0;
+			const double Far0 = Back - Depth + 165.0;
+			for (const double Sy : { -1.0, 1.0 })
 			{
-				const EKind Prop = Style == EStyle::Colonial ? EKind::Barrels : (Rng.Unit() < 0.5f ? EKind::Haystack : EKind::Crates);
-				Place(Find(Prop, Style, 0), P + Facing * (Back - Depth * 0.5) + Y * (Half * 0.4), Turn(Facing, Rng.Range(0.f, 360.f)), 20.0, 150.0, true);
+				if (Bed0 >= 200.0 || Sy > 0.0)
+				{
+					OnSlope(Find(EKind::VegBed, Style, Rng.Unit() < 0.3f ? 1 : 0), P + Facing * Far0 + Y * (Bed0 >= 200.0 ? Sy * Bed0 : 0.0), Facing, 5.0, true);
+				}
+			}
+			// And by the house whatever they have.
+			const float Up = Rng.Unit();
+			const double Side1 = Rng.Unit() < 0.5f ? 1.0 : -1.0, Close = Back - Rng.Range(230.f, 300.f);
+			const FVector2D Spot = P + Facing * Close + Y * (Side1 * FMath::Max(Half - 260.0, 0.0));
+			if (Up < 0.3f)
+			{
+				Place(Find(EKind::Shed, Style, 0), Spot, Turn(Y * -Side1, Rng.Range(-12.f, 12.f)), 10.0, 60.0, true);
+			}
+			else if (Up < 0.5f)
+			{
+				Place(Find(EKind::Shed, Style, 1), Spot, Y * -Side1, 10.0, 70.0, true);
+			}
+			else if (Up < 0.65f && Style != EStyle::Colonial)
+			{
+				Place(Find(EKind::Haystack, Style, 0), Spot, Turn(Facing, Rng.Range(0.f, 360.f)), 10.0, 60.0, true);
+			}
+			else if (Up < 0.8f)
+			{
+				Place(Find(Rng.Unit() < 0.5f ? EKind::Barrels : EKind::Crates, Style, 0), Spot, Turn(Facing, Rng.Range(0.f, 360.f)), 10.0, 60.0, true);
 			}
 		}
 
@@ -1591,7 +1907,10 @@ namespace
 		/**
 		 * A pier out from the shore at plan r: its root where the ground has risen to its deck, then out on piles over the
 		 * beach and the shallows until the water at its end is deep enough for the biggest of Ships (MaxSegments of 6 m at
-		 * most). Boats tied up along it; alongside its end, NumShips ships (one a side): the biggest of Ships that floats.
+		 * most). Not ruler-straight: each length runs a degree or two off the last, most bend once on their way out (towards
+		 * deeper water, clear of what is built), and a village's or a town's ends in a head across it (an L or a T) where the
+		 * ships lie. A hamlet's is a narrow landing stage. At the land end a planked ramp comes down to the ground. Boats tied
+		 * up along it; alongside its end, NumShips ships: the biggest of Ships that floats there.
 		 */
 		void Pier(double r, int32 MaxSegments, int32 Boats, const TArray<EOceanShipType>& Ships, int32 NumShips)
 		{
@@ -1607,41 +1926,156 @@ namespace
 			{
 				Root += 100.0;
 			}
-			// Out until it is deep enough (at low water) for the biggest it serves, and always well past the water's edge.
 			NumShips = Ships.Num() > 0 ? NumShips : 0;
 			const EOceanShipType Biggest = NumShips > 0 ? Ships[0] : EOceanShipType::Rowboat;
 			const double Need = OceanShips::Spec(Biggest).DraftM * 100.0 + (NumShips > 0 ? 130.0 : 100.0);
 			const int32 MinSegments = FMath::Max(2, FMath::CeilToInt32((Root - Edge) / 600.0) + 1);
-			const int32 PierM = Find(EKind::Pier, Style, 0), HeadM = Find(EKind::PierHead, Style, 0);
-			const FVector2D Out = -F;
-			auto SegF = [Root](int32 n) { return Root - 250.0 - n * 600.0; }; // a length's middle
-			int32 n = 0;
-			for (; n < MaxSegments; ++n)
+			const bool bStage = S.Tier == EOceanSettlementTier::Hamlet;
+			const double Wide = bStage ? 0.6 : 1.0; // (a hamlet's landing stage is narrow)
+			const double HalfW = 200.0 * Wide;
+			auto Piece = [&](bool bHead) { return Find(bHead ? EKind::PierHead : EKind::Pier, Style, Rng.RangeInt(0, NumVariants(bHead ? EKind::PierHead : EKind::Pier) - 1)); };
+			auto Lay = [&](int32 Mesh, const FVector2D& At, const FVector2D& Dir, double LenScale)
 			{
-				const double Depth = -H(W(SegF(n) - 300.0, r));
-				const bool bLast = n == MaxSegments - 1 || (n + 1 >= MinSegments && Depth >= Need);
-				L.Placed.Add({ bLast ? HeadM : PierM, FTransform(YawQ(Out), FVector(W(SegF(n), r), Deck)) });
+				// (The lengths lap a little; each a hair higher or lower than the last, so their boards do not fight.)
+				const double Up = (L.Placed.Num() & 1) ? 0.5 : -0.5;
+				L.Placed.Add({ Mesh, FTransform(YawQ(Dir), FVector(At, Deck + Up), FVector(LenScale * 1.035, Wide, 1.0)) });
+				FObb2 B;
+				B.C = At;
+				B.Ax = Dir;
+				B.H = FVector2D(300.0 * LenScale, HalfW + 5.0);
+				Taken.Add(B);
+				L.Clearings.Add({ At, Dir, FVector2D(300.0 * LenScale, HalfW + 40.0), 1 });
+			};
+			// (Clear of everything but its own lengths.)
+			const int32 TakenBefore = Taken.Num();
+			auto Clear = [&](const FVector2D& At, const FVector2D& Dir, double Ahead = 300.0, double Beside = 60.0)
+			{
+				FObb2 B;
+				B.C = At + Dir * (Ahead - 300.0);
+				B.Ax = Dir;
+				B.H = FVector2D(Ahead, HalfW + Beside);
+				for (int32 i = 0; i < TakenBefore; ++i)
+				{
+					if (B.Overlaps(Taken[i]))
+					{
+						return false;
+					}
+				}
+				return InWorld(At);
+			};
+			// Out from the root, square to the shore at first.
+			FVector2D Dir = -F;
+			FVector2D At = W(Root - 250.0, r);
+			const int32 BendAt = Rng.Unit() < (bStage ? 0.4f : 0.85f) ? Rng.RangeInt(2, 4) : -1;
+			TArray<TPair<FVector2D, FVector2D>> Stem; // each length's middle and way
+			for (int32 n = 0; n < MaxSegments; ++n)
+			{
+				const double Depth = -H(At + Dir * 300.0);
+				bool bLast = n == MaxSegments - 1 || (n + 1 >= MinSegments && Depth >= Need);
+				const FVector2D Joint = At + Dir * 300.0;
+				FVector2D NextDir = Dir;
+				// (Out from the shore, well clear of the other piers: ships lie between them.)
+				auto Free = [&](const FVector2D& Try) { return n < 2 ? Clear(Joint + Try * 300.0, Try) : Clear(Joint + Try * 300.0, Try, 900.0, 900.0); };
+				bool bFree = false;
+				if (!bLast && n == BendAt)
+				{
+					// Of a bend either way, the one into deeper water whose way is clear.
+					double Best = -1e30;
+					for (const double Sign : { -1.0, 1.0 })
+					{
+						const FVector2D Try = Turn(Dir, Sign * Rng.Range(16.f, 30.f));
+						const double Deep = -H(Joint + Try * 1200.0);
+						if (Free(Try) && Deep > Best)
+						{
+							Best = Deep;
+							NextDir = Try;
+							bFree = true;
+						}
+					}
+				}
+				const bool bBend = bFree;
+				if (!bLast && !bFree)
+				{
+					// Straight on, near enough; or as little aside as takes it past what is in its way; or it ends here.
+					const double Kink = Rng.Range(-2.6f, 2.6f);
+					for (const double Deg : { Kink, 10.0, -10.0, 20.0, -20.0, 32.0, -32.0 })
+					{
+						const FVector2D Try = Turn(Dir, Deg);
+						if (Free(Try))
+						{
+							NextDir = Try;
+							bFree = true;
+							break;
+						}
+					}
+				}
+				bLast |= !bFree;
+				Lay(Piece(bLast && bStage), At, Dir, 1.0);
+				Stem.Add({ At, Dir });
 				if (bLast)
 				{
 					break;
 				}
+				if (bBend || FVector2D::DotProduct(NextDir, Dir) < 0.996)
+				{
+					// The corner: a square of deck turned halfway, over the gap between the two.
+					Lay(Piece(false), Joint, (Dir + NextDir).GetSafeNormal(), HalfW / 300.0);
+				}
+				Dir = NextDir;
+				At = Joint + Dir * 300.0;
 			}
-			const double Tip = SegF(n) - 300.0;
-			PierTips.Add(W(Tip, r));
-			// Steps down to the ground at the land end, where it is lower than the deck.
-			const double G0 = H(W(Root + 60.0, r));
-			if (Deck - G0 > 40.0)
+			FVector2D Tip = At + Dir * 300.0;
+			// The head across its end: an L or a T (not on a landing stage).
+			const FVector2D Across = Perp(Dir);
+			int32 HeadSide = 0; // 0 none, 1 or -1 an L that way, 2 a T
+			if (!bStage && S.Tier >= EOceanSettlementTier::Village && Stem.Num() >= 3)
 			{
-				StepsDown(W(Root + 50.0, r), F, Deck, Deck - G0 + 4.0, 2.4);
+				const int32 Arms = S.Tier >= EOceanSettlementTier::Town ? 2 : 1;
+				const double Want = Rng.Unit() < (S.Tier >= EOceanSettlementTier::Town ? 0.75f : 0.5f) ? 2.0 : (Rng.Unit() < 0.5f ? 1.0 : -1.0);
+				for (const double Side : { -1.0, 1.0 })
+				{
+					if (Want != 2.0 && Side != Want)
+					{
+						continue;
+					}
+					const FVector2D Base = Tip - Dir * HalfW;
+					bool bAll = true;
+					for (int32 k = 0; k < Arms && bAll; ++k)
+					{
+						const FVector2D Arm = Base + Across * Side * (HalfW + 300.0 + k * 600.0);
+						bAll = Clear(Arm, Across) && -H(Arm) > Need * 0.7;
+						if (bAll)
+						{
+							Lay(Piece(false), Arm, Across, 1.0);
+						}
+					}
+					HeadSide = HeadSide == 0 ? int32(Side) : 2;
+				}
 			}
-			// The land end: barrels and crates waiting for the boats.
-			FObb2 B;
-			B.C = W((Root + 50.0 + Tip) * 0.5, r);
-			B.Ax = Out;
-			B.H = FVector2D((Root + 50.0 - Tip) * 0.5, 205.0);
-			Taken.Add(B);
-			L.Clearings.Add({ W(Root + 200.0, r), F, FVector2D(400.0, 260.0), 1 });
-			// Ships alongside its end, bow out to sea past it (into the deeper water), one each side.
+			PierTips.Add(Tip);
+			// A ramp down to the ground at the land end, where it is lower than the deck: as long as it takes to be gentle.
+			double RampLen = 300.0;
+			for (int32 i = 0; i < 4; ++i)
+			{
+				RampLen = FMath::Clamp((Deck - H(W(Root + 50.0 + RampLen, r))) / 0.26, 250.0, 1000.0);
+			}
+			const double Drop = Deck - H(W(Root + 50.0 + RampLen, r));
+			if (Drop > 380.0)
+			{
+				StepsDown(W(Root + 50.0, r), F, Deck, Deck - H(W(Root + 60.0, r)) + 4.0, 2.4 * Wide);
+				RampLen = 300.0;
+			}
+			else if (Drop > 12.0)
+			{
+				L.Placed.Add({ Find(EKind::PierRamp, Style, 0), FTransform(YawQ(F), FVector(W(Root + 45.0, r), Deck), FVector(RampLen / 600.0, Wide, Drop / 100.0)) });
+				FObb2 B;
+				B.C = W(Root + 50.0 + RampLen * 0.5, r);
+				B.Ax = F;
+				B.H = FVector2D(RampLen * 0.5, HalfW + 10.0);
+				Taken.Add(B);
+			}
+			L.Clearings.Add({ W(Root + 50.0 + RampLen * 0.5, r), F, FVector2D(RampLen * 0.5 + 60.0, HalfW + 30.0), 1 });
+			// Ships at its end: along the head's seaward face if it has one, or else alongside the end, bow out to sea.
 			const double FirstSide = Rng.Unit() < 0.5f ? 1.0 : -1.0;
 			for (int32 k = 0; k < NumShips; ++k)
 			{
@@ -1649,50 +2083,88 @@ namespace
 				for (const EOceanShipType T : Ships)
 				{
 					const FOceanShipSpec& Sp = OceanShips::Spec(T);
-					const FVector2D P = W(Tip + Sp.LengthM * 25.0, r + Side * (200.0 + Sp.BeamM * 50.0 + 70.0));
-					if (Floats(T, P, Out, 100.0) && BerthFree(T, P, Out))
+					FVector2D P, Bow;
+					if (HeadSide == 2 || (HeadSide != 0 && k == 0))
 					{
-						AddBerth(T, P, Out, false);
+						const double Along = HeadSide == 2 ? Side : double(HeadSide);
+						P = Tip + Dir * (Sp.BeamM * 50.0 + 70.0) + Across * Along * (Sp.LengthM * 25.0);
+						Bow = Across * Along;
+					}
+					else if (HeadSide != 0)
+					{
+						// (An L's second ship alongside the stem, on the side away from its arm.)
+						P = Tip - Dir * (Sp.LengthM * 25.0 + 2.0 * HalfW) - Across * double(HeadSide) * (HalfW + Sp.BeamM * 50.0 + 70.0);
+						Bow = Dir;
+					}
+					else
+					{
+						P = Tip - Dir * (Sp.LengthM * 25.0) + Across * Side * (HalfW + Sp.BeamM * 50.0 + 70.0);
+						Bow = Dir;
+					}
+					if (Floats(T, P, Bow, 100.0) && BerthFree(T, P, Bow))
+					{
+						AddBerth(T, P, Bow, false);
 						break;
 					}
 				}
 			}
 			// Boats tied up along it, where there is water under them at half tide (at low water they settle on the sand).
-			for (int32 b = 0; b < Boats; ++b)
+			for (int32 b = 0; b < Boats && Stem.Num() > 1; ++b)
 			{
 				const EOceanShipType T = S.Tier >= EOceanSettlementTier::Village && Rng.Unit() < 0.4f ? EOceanShipType::Longboat : EOceanShipType::Rowboat;
 				const FOceanShipSpec& Sp = OceanShips::Spec(T);
-				const double Lo = Tip + Sp.LengthM * 55.0, Hi = Edge - Sp.LengthM * 50.0 - 200.0;
-				if (Hi <= Lo)
-				{
-					break;
-				}
 				for (int32 Try = 0; Try < 8; ++Try)
 				{
+					const TPair<FVector2D, FVector2D>& Seg = Stem[Rng.RangeInt(1, Stem.Num() - 1)];
 					const double Side = Rng.Unit() < 0.5f ? 1.0 : -1.0;
-					const FVector2D Dir = Rng.Unit() < 0.5f ? Out : -Out;
-					const FVector2D P = W(FMath::Lerp(Lo, Hi, double(Rng.Unit())), r + Side * (200.0 + Sp.BeamM * 50.0 + 45.0));
-					if (H(P) < -(Sp.DraftM * 100.0 + 20.0) && BerthFree(T, P, Dir))
+					const FVector2D Way = Rng.Unit() < 0.5f ? Seg.Value : -Seg.Value;
+					const FVector2D P = Seg.Key + Seg.Value * Rng.Range(-150.f, 150.f) + Perp(Seg.Value) * Side * (HalfW + Sp.BeamM * 50.0 + 45.0);
+					if (H(P) < -(Sp.DraftM * 100.0 + 20.0) && BerthFree(T, P, Way))
 					{
-						AddBerth(T, P, Dir, false);
+						AddBerth(T, P, Way, false);
 						break;
 					}
 				}
 			}
-			Place(Find(Rng.Unit() < 0.5f ? EKind::Barrels : EKind::Crates, Style, 0), W(Root + 350.0, r + 420.0), F, 20.0, 200.0, false);
-			// A track up from it, where nothing stands in the way.
-			FObb2 Track;
-			Track.C = W(Root + 1400.0, r);
-			Track.Ax = F;
-			Track.H = FVector2D(1200.0, 240.0);
-			bool bClear = true;
-			for (const FObb2& T : Taken)
+			Place(Find(Rng.Unit() < 0.5f ? EKind::Barrels : EKind::Crates, Style, 0), W(Root + 150.0 + RampLen, r + 420.0), F, 20.0, 200.0, false);
+			// A track up from it, curving into the nearest lane there is ahead (or straight up, where none is near): where
+			// nothing stands in the way.
+			const FVector2D Foot = W(Root + RampLen + 60.0, r);
+			FVector2D To = W(FMath::Max(Root + RampLen + 2400.0, 2500.0), r);
+			double Nearest = 6000.0;
+			for (const FLane& Ln : Lanes)
 			{
-				bClear &= !Track.Overlaps(T);
+				const double Len = (Ln.B - Ln.A).Size();
+				for (double t = 0.0; t <= Len && Len > 1.0; t += 200.0)
+				{
+					const FVector2D P = Ln.A + (Ln.B - Ln.A) * (t / Len);
+					const double Ahead = FVector2D::DotProduct(P - Foot, F), Beside = FMath::Abs(FVector2D::DotProduct(P - Foot, Perp(F)));
+					const double Cost = Ahead + Beside * 1.6;
+					if (Ahead > -Ln.Width * 0.5 && Ahead > Beside * 0.35 - Ln.Width * 0.5 && Cost < Nearest && InWorld(P) && H(P) > 90.0)
+					{
+						Nearest = Cost;
+						To = P;
+					}
+				}
+			}
+			const double Way = (To - Foot).Size();
+			const FVector2D Turn1 = Foot + (F * 0.7 + (To - Foot).GetSafeNormal() * 0.3).GetSafeNormal() * Way * 0.45;
+			bool bClear = Way > 300.0; // (nearer than that, the ramp comes down on the lane itself)
+			for (const TPair<FVector2D, FVector2D>& Leg : { TPair<FVector2D, FVector2D>(Foot, Turn1), TPair<FVector2D, FVector2D>(Turn1, To) })
+			{
+				FObb2 Track;
+				Track.C = (Leg.Key + Leg.Value) * 0.5;
+				Track.Ax = (Leg.Value - Leg.Key).GetSafeNormal();
+				Track.H = FVector2D(FMath::Max((Leg.Value - Leg.Key).Size() * 0.5 - 40.0, 10.0), 190.0);
+				for (const FObb2& T : Taken)
+				{
+					bClear &= !Track.Overlaps(T);
+				}
 			}
 			if (bClear)
 			{
-				AddLane(Root + 200.0, r, FMath::Max(Root + 2600.0, 2500.0), r, 400.0, false); // (up to the waterfront)
+				Lanes[AddLaneW(Foot, Turn1, 380.0, false)].bJoin = true;
+				AddLaneW(Turn1, To, 380.0, false);
 			}
 		}
 
@@ -1945,26 +2417,48 @@ namespace
 		/** Paves the lanes where they pass buildings, bridges the streams, and keeps their paths for the people. */
 		void PaveLanes()
 		{
-			for (const FLane& Ln : Lanes)
+			for (int32 Li = 0; Li < Lanes.Num(); ++Li)
 			{
-				const int32 Tile = Find(Ln.bCobble ? EKind::LaneCobble : EKind::LaneDirt, Style, 0);
-				const FVector2D D = (Ln.B - Ln.A).GetSafeNormal();
+				const FLane& Ln = Lanes[Li];
+				const EKind LaneKind = Ln.bCobble ? EKind::LaneCobble : EKind::LaneDirt;
+				const int32 Strips[2] = { Find(LaneKind, Style, LaneStrip), Find(LaneKind, Style, Ln.bCobble ? LaneStrip : LaneStripB) };
+				const int32 Patch = Find(LaneKind, Style, LanePatch);
+				const FVector2D Chord = (Ln.B - Ln.A).GetSafeNormal();
 				const double Len = (Ln.B - Ln.A).Size();
+				// A winding lane's pieces run into each other in a curve: through its bends, heading between the pieces either side.
+				const bool bFrom = Li > 0 && Lanes[Li - 1].bJoin && Lanes[Li - 1].B.Equals(Ln.A, 1.0), bTo = Ln.bJoin && Lanes.IsValidIndex(Li + 1);
+				const FVector2D T0 = (bFrom ? (Ln.B - Lanes[Li - 1].A).GetSafeNormal() : Chord) * Len, T1 = (bTo ? (Lanes[Li + 1].B - Ln.A).GetSafeNormal() : Chord) * Len;
+				auto Along = [&](double t)
+				{
+					const double s = FMath::Clamp(t / FMath::Max(Len, 1.0), 0.0, 1.0), s2 = s * s, s3 = s2 * s;
+					return Ln.A * (2.0 * s3 - 3.0 * s2 + 1.0) + T0 * (s3 - 2.0 * s2 + s) + Ln.B * (3.0 * s2 - 2.0 * s3) + T1 * (s3 - s2);
+				};
+				auto Heading = [&](double t)
+				{
+					const FVector2D V = Along(t + 40.0) - Along(t - 40.0);
+					return V.SizeSquared() > 1.0 ? V.GetSafeNormal() : Chord;
+				};
 				TArray<FVector> Run;
+				// (Grass grows in over a lane's edges; a street's cobbles are kept clear of it.)
+				const double Bare = Ln.Width * 0.5 - (Ln.bCobble ? 25.0 : FMath::Min(Ln.Width * 0.13, 60.0));
 				auto EndRun = [&]()
 				{
 					if (Run.Num() >= 2)
 					{
 						L.Paths.Add(TPair<FVector, FVector>(Run[0], Run.Last()));
+						// Its ends round, not cut off square.
+						const FVector2D In = FVector2D(Run[1] - Run[0]).GetSafeNormal(), Off = FVector2D(Run.Last() - Run.Last(1)).GetSafeNormal();
+						LaneTile(Patch, FVector2D(Run[0]) - In * 130.0, In, Ln.Width * 1.04, Ln.Width * 1.04, true);
+						LaneTile(Patch, FVector2D(Run.Last()) + Off * 130.0, Off, Ln.Width * 1.04, Ln.Width * 1.04, true);
 					}
 					Run.Reset();
 				};
 				double CrossFrom = -1.0; // (how far along the lane the near bank of a stream is, while it is in one)
 				for (double t = 150.0; t < Len; t += 300.0)
 				{
-					const FVector2D P = Ln.A + D * t;
+					const FVector2D P = Along(t), D = Heading(t);
 					// (A town's main street and its waterfront are paved from end to end.)
-					bool bNear = S.Tier >= EOceanSettlementTier::Town && &Ln - Lanes.GetData() <= 1;
+					bool bNear = S.Tier >= EOceanSettlementTier::Town && Li <= 1;
 					for (const FObb2& T : Taken)
 					{
 						if (FVector2D::DistSquared(T.C, P) < FMath::Square(2600.0 + FMath::Max(T.H.X, T.H.Y)))
@@ -1985,7 +2479,7 @@ namespace
 					}
 					if (CrossFrom >= 0.0)
 					{
-						if (!bNear || G < 90.0 || !Bridge(Ln.A + D * CrossFrom, Ln.A + D * (t - 150.0), Ln.Width))
+						if (!bNear || G < 90.0 || !Bridge(Along(CrossFrom), Along(t - 150.0), Ln.Width))
 						{
 							EndRun();
 						}
@@ -1996,11 +2490,23 @@ namespace
 						EndRun();
 						continue;
 					}
-					LaneTile(Tile, P, D, 330.0, Ln.Width);
-					L.Clearings.Add({ P, D, FVector2D(170.0, Ln.Width * 0.5 + 40.0), 0 });
+					// (No two lengths running the same: of two shapes, either way round, a little wider or narrower.)
+					const uint32 Pick = FProcNoise::Hash(uint32(FMath::FloorToInt32(P.X / 50.0)), uint32(FMath::FloorToInt32(P.Y / 50.0)), 71u);
+					if (!LaneTile(Strips[Pick & 1u], P, (Pick & 2u) ? D : -D, 330.0, Ln.Width * (Ln.bCobble ? 1.0 : 1.0 + 0.1 * double((Pick >> 4) & 3u) / 3.0)))
+					{
+						EndRun();
+						continue;
+					}
+					L.Clearings.Add({ P, D, FVector2D(170.0, Bare), 0 });
 					Run.Add(FVector(P, G));
 				}
+				const bool bPavedToEnd = Run.Num() > 0;
 				EndRun();
+				if (Ln.bJoin && bPavedToEnd && InWorld(Ln.B) && H(Ln.B) > 90.0 && !WetAt(Ln.B))
+				{
+					LaneTile(Patch, Ln.B, Heading(Len), Ln.Width * 1.12, Ln.Width * 1.12);
+					L.Clearings.Add({ Ln.B, Heading(Len), FVector2D(Bare, Bare), 0 });
+				}
 			}
 		}
 
@@ -2014,7 +2520,9 @@ namespace
 			const FVector2D Off = P - Center2;
 			const double D = Off.Size() / FMath::Max(S.RadiusCm, 1.0);
 			const double Quarter = Off.IsNearlyZero() ? 0.0 : FMath::Cos(FMath::Atan2(Off.Y, Off.X) - RichWay) * FMath::Min(D * 4.0, 1.0);
-			const double V = Base[FMath::Clamp(int32(S.Tier), 0, 3)] + 0.4 * (1.0 - FMath::SmoothStep(0.05, 0.6, D)) + 0.25 * Quarter + Rng.Range(-0.15f, 0.15f);
+			// (A village's middle is no merchants' quarter: cottagers, and a farmer or two who does well.)
+			const double Middle = S.Tier == EOceanSettlementTier::Village ? 0.2 : 0.4;
+			const double V = Base[FMath::Clamp(int32(S.Tier), 0, 3)] + Middle * (1.0 - FMath::SmoothStep(0.05, 0.6, D)) + 0.25 * Quarter + Rng.Range(-0.15f, 0.15f);
 			return V < 0.25 ? EWealth::Poor : (V < 0.5 ? EWealth::Middling : (V < 0.72 ? EWealth::WellOff : EWealth::Rich));
 		}
 
@@ -2077,12 +2585,14 @@ namespace
 			default:
 				break;
 			}
-			if (Style == EStyle::Colonial && S.TempC < FProcWorldGenerator::TropicalMinC && (K == EKind::Cottage || K == EKind::Hovel))
+			// Built of what is at hand there (huts of boards under palm thatch only in the tropics).
+			const OceanBuildings::FLocalStuff Local{ S.Woods, S.Stone, S.Clay, S.Dry };
+			uint32 Skip = 0;
+			if (Style == EStyle::Colonial && S.TempC < FProcWorldGenerator::TropicalMinC)
 			{
-				// (Huts of boards under palm thatch only in the tropics: adobe elsewhere.)
-				return K == EKind::Hovel ? Find(K, Style, 1) : Find(K, Style, Rng.RangeInt(0, 1));
+				Skip = K == EKind::Hovel ? 1u : (K == EKind::Cottage ? (1u << 2) | (1u << 5) : 0u);
 			}
-			return FindForWealth(K, Style, Wl, Rng.NextUInt());
+			return FindForPlace(K, Style, Wl, Rng.NextUInt(), Local, Skip);
 		}
 
 		void Plan()
@@ -2103,13 +2613,21 @@ namespace
 				// Its track runs up past its middle (on a coast, from near the shore: but not across the low ground by the beach).
 				const double Mid = FVector2D::DotProduct(Center2 - O, F);
 				const double f0 = bCoast ? FMath::Max(1500.0, Mid - 3500.0) : Core * 0.3, f1 = f0 + 7500.0;
-				AddLane(f0, 0, f1, Rng.Range(-1500.f, 1500.f), 350.0, false);
-				const FVector2D WellAt = (Lanes[0].A + Lanes[0].B) * 0.5 + Perp((Lanes[0].B - Lanes[0].A).GetSafeNormal()) * 550.0;
+				const TArray<int32> Track = AddWinding(f0, 0, f1, Rng.Range(-1500.f, 1500.f), 350.0, false, 1200.0, 2500.0);
+				const FLane& MidLane = Lanes[Track[Track.Num() / 2]];
+				const FVector2D WellAt = (MidLane.A + MidLane.B) * 0.5 + Perp((MidLane.B - MidLane.A).GetSafeNormal()) * 550.0;
 				Place(Find(EKind::Well, Style, 0), WellAt, F, 50.0, 150.0, true);
-				L.Arrival = FVector(WellAt - Perp((Lanes[0].B - Lanes[0].A).GetSafeNormal()) * 350.0, 0.0);
-				LotsAlong(Lanes[0], 1.0, Pick);
-				LotsAlong(Lanes[0], -1.0, Pick);
+				L.Arrival = FVector(WellAt - Perp((MidLane.B - MidLane.A).GetSafeNormal()) * 350.0, 0.0);
+				for (const int32 i : Track)
+				{
+					LotsAlong(Lanes[i], 1.0, Pick);
+					LotsAlong(Lanes[i], -1.0, Pick);
+				}
 				BuildLots();
+				if (Rng.Unit() < 0.35f)
+				{
+					PumpBy(Track);
+				}
 				Pier(0.0, 10, Rng.RangeInt(1, 2), {}, 0);
 				BeachBoats(0.0, Rng.RangeInt(0, 2));
 				break;
@@ -2118,25 +2636,47 @@ namespace
 			{
 				Cap = Rng.RangeInt(10, 20);
 				// (Cobbled in the warm lands, and wherever the ground is sand: a track of earth would not show on it.)
-				const FVector2D Sq = W(6000.0, 0.0);
-				const bool bCob = Style == EStyle::Colonial || Gen.Sample(Sq.X, Sq.Y).Sand > 0.3f;
-				AddLane(1200.0, 0, 12500.0, 0, 500.0, bCob);                           // 0 the main street, up from the shore
-				AddLane(6000.0, -6500.0, 6000.0, 6500.0, 400.0, false);                // 1 across it
-				AddSquare(6000.0, 0.0, 1100.0, bCob);
-				Place(Find(EKind::Well, Style, 0), W(6000.0, 0.0), F, 0.0, 200.0, false);
+				// (A warm land's village is cobbled round a paved square; elsewhere its lanes are trodden earth, winding with the lie
+				// of the land, and they meet at a green with the well on it.)
+				const bool bCob = Style == EStyle::Colonial;
+				// (Each runs on through the middle in one line; they do not meet square.)
+				TArray<int32> Main = AddWinding(1200.0, 0, 6000.0, 0, 500.0, bCob, 900.0, 2400.0);
+				Lanes[Main.Last()].bJoin = true;
+				Main.Append(AddWinding(6000.0, 0, 12500.0, Rng.Range(-2600.f, 2600.f), 450.0, bCob, 1300.0, 2400.0));
+				const double Skew = Rng.Range(-1600.f, 1600.f);
+				TArray<int32> Across = AddWinding(6000.0 + Skew, -6500.0, 6000.0, 0.0, 400.0, false, 1100.0, 2400.0);
+				Lanes[Across.Last()].bJoin = true;
+				Across.Append(AddWinding(6000.0, 0.0, 6000.0 - Skew * Rng.Range(0.2f, 1.f), 6500.0, 400.0, false, 1100.0, 2400.0));
+				if (bCob)
+				{
+					AddSquare(6000.0, 0.0, 1100.0, true);
+				}
+				else
+				{
+					AddGreen(6000.0, 0.0, 1300.0);
+				}
+				Place(Find(EKind::Well, Style, 0), W(6000.0, bCob ? 0.0 : 600.0), F, 0.0, 200.0, false);
 				L.Arrival = FVector(W(6000.0, 500.0), 0.0);
-				Special(EKind::Chapel, 6000.0 + 1100.0 + 400.0 + 1500.0, -900.0 - 650.0, -F);
-				OnLane(EKind::Tavern, 0, 3000.0, -1.0, 250.0);
+				SpecialOnHigh(EKind::Chapel, 6000.0, 0.0, 2900.0, 4800.0);
+				OnLane(EKind::Tavern, Main[FMath::Min(1, Main.Num() - 1)], 300.0, -1.0, 250.0);
 				Special(EKind::Windmill, 15000.0, Rng.Unit() < 0.5f ? 4000.0 : -4000.0, -F);
 				if (bCoast)
 				{
-					OnLane(EKind::Warehouse, 1, 500.0, 1.0, 300.0);
+					OnLane(EKind::Warehouse, Across[0], 500.0, 1.0, 300.0);
 				}
-				LotsAlong(Lanes[0], 1.0, Pick);
-				LotsAlong(Lanes[0], -1.0, Pick);
-				LotsAlong(Lanes[1], 1.0, Pick, 1500.0);
-				LotsAlong(Lanes[1], -1.0, Pick, 1500.0);
+				for (const int32 i : Main)
+				{
+					LotsAlong(Lanes[i], 1.0, Pick);
+					LotsAlong(Lanes[i], -1.0, Pick);
+				}
+				for (const int32 i : Across)
+				{
+					LotsAlong(Lanes[i], 1.0, Pick, 1500.0);
+					LotsAlong(Lanes[i], -1.0, Pick, 1500.0);
+				}
 				BuildLots();
+				PumpBy(Main);
+				PumpBy(Across);
 				const double Pr = Rng.Range(-1500.f, 1500.f);
 				Pier(Pr, 24, Rng.RangeInt(2, 3), { EOceanShipType::Sloop, EOceanShipType::Longboat }, Rng.Unit() < 0.6f ? 1 : 0);
 				BeachBoats(Pr, Rng.RangeInt(0, 2));
@@ -2341,7 +2881,9 @@ double FOceanSettlementMap::LayOut(const FOceanSettlement& S, FOceanSettlementLa
 	static const FTry Small[] = { { 0, 0, 0 }, { 4500, 0, 0 }, { -4500, 0, 0 }, { 0, 3000, 0 }, { 4500, 3000, 0 }, { -4500, 3000, 0 }, { 9000, 0, 0 }, { -9000, 0, 0 },
 		{ 0, 6000, 0 }, { 4500, 6000, 0 }, { -4500, 6000, 0 }, { 9000, 3000, 0 }, { -9000, 3000, 0 } };
 	static const FTry Big[] = { { 0, 0, 0 }, { 6000, 0, 0 }, { -6000, 0, 0 }, { 0, 2500, 0 } };
-	static const FTry Inland[] = { { 0, 0, 0 }, { 0, 0, 90 }, { 0, 0, 45 }, { 0, 0, 135 }, { 5000, 0, 0 }, { -5000, 0, 0 }, { 0, 5000, 90 }, { 0, -5000, 90 } };
+	static const FTry Inland[] = { { 0, 0, 0 }, { 0, 0, 90 }, { 0, 0, 45 }, { 0, 0, 135 }, { 5000, 0, 0 }, { -5000, 0, 0 }, { 0, 5000, 90 }, { 0, -5000, 90 },
+		// (Further off, where a river runs through the middle of the site.)
+		{ 9500, 0, 0 }, { -9500, 0, 0 }, { 0, 9500, 90 }, { 0, -9500, 90 }, { 8000, 8000, 45 }, { -8000, 8000, 45 }, { 8000, -8000, 45 }, { -8000, -8000, 45 } };
 	const TArrayView<const FTry> Tries = !S.bCoastal ? MakeArrayView(Inland) : (S.Tier >= EOceanSettlementTier::Town ? MakeArrayView(Big) : MakeArrayView(Small));
 	const FProcDetailScope FullDetail(0.0);
 	double Best = -1.0;
@@ -2411,7 +2953,7 @@ TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> FOceanSettlementMa
 	return Layout;
 }
 
-void FOceanSettlementMap::FilterFoliage(const FBox2D& CellBox, bool bTrees, TArray<TArray<FTransform>>& Instances, TArray<TArray<FVector2f>>* Slopes) const
+void FOceanSettlementMap::FilterFoliage(const FBox2D& CellBox, bool bTrees, TArray<TArray<FTransform>>& Instances, TArray<TArray<FVector2f>>* Slopes, bool bStones) const
 {
 	TArray<FOceanSettlement> Near;
 	SitesTouching(CellBox, Near);
@@ -2433,10 +2975,10 @@ void FOceanSettlementMap::FilterFoliage(const FBox2D& CellBox, bool bTrees, TArr
 		for (int32 i = 0; i < Arr.Num(); ++i)
 		{
 			const FVector2D P(Arr[i].GetLocation());
-			bool bOut = false;
+			bool bOut = bStones && !OpenForWoods(Near, P.X, P.Y);
 			for (const auto& Lay : Layouts2)
 			{
-				if (Lay.IsValid() && Lay->InClearing(P, true, Pad))
+				if (Lay.IsValid() && Lay->InClearing(P, bTrees, Pad))
 				{
 					bOut = true;
 					break;

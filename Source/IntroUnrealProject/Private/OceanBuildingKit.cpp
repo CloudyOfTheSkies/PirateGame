@@ -34,6 +34,8 @@ FColor WhiteBoards() { return Surf(232, 232, 226, ESurf::Planks); }
 FColor RedBrick() { return Surf(150, 80, 60, ESurf::Ashlar); }
 FColor Ashlar() { return Surf(170, 162, 148, ESurf::Ashlar); }
 FColor GreyAshlar() { return Surf(150, 148, 142, ESurf::Ashlar); }
+/** Red cut stone is drawn as brick (warm, pale stone is not red). */
+bool IsBrick(const FColor& C) { return ESurf(C.A / 16) == ESurf::Ashlar && C.R > C.B + 55; }
 
 /** A colour for the far stand-ins (linear), from a face's vertex colour (a palette's first colour for paint). */
 FLinearColor FarCol(const FColor& C)
@@ -98,6 +100,12 @@ struct FWallDef
 	FFrame Out(double A, double Z) const { return FFrame(At(A, 0.0, Z), Axis == 1 ? (Sign > 0 ? 0.0 : 180.0) : (Sign > 0 ? 90.0 : -90.0)); }
 };
 
+/** Whether its walls are of whole logs, notched over each other at the corners (otherwise a Look 2 house is boarded). */
+bool IsLogs(const FHouse& H)
+{
+	return H.Look == 2 && H.Style == EStyle::Northern && ESurf(H.Wall.A / 16) != ESurf::Paint;
+}
+
 void WBox(FKit& K, const FWallDef& W, double a0, double a1, double d0, double d1, double z0, double z1, const FColor& Col)
 {
 	const FVector A = W.At(a0, d0, z0), B = W.At(a1, d1, z1);
@@ -131,6 +139,8 @@ void Dress(FKit& K, const FWallDef& W, const FOpening& O, const FHouse& H)
 	const double F = 8.0;
 	const bool bStone = H.Look == 3 || H.Look == 4;
 	const FColor Frame = bStone ? Ashlar() : H.Beam;
+	// (The frames stand proud of what the wall is clad in.)
+	const double Pr = IsLogs(H) ? 7.0 : (H.Look == 2 ? 4.5 : 3.0);
 	const double Wd = O.A1 - O.A0, Am = (O.A0 + O.A1) * 0.5;
 	const FColor DoorCol = H.Style == EStyle::Timber ? As(DarkWood(), ESurf::Planks) : Painted(EPaint::Shutters, true);
 	switch (O.Type)
@@ -138,10 +148,10 @@ void Dress(FKit& K, const FWallDef& W, const FOpening& O, const FHouse& H)
 	case FOpening::Window:
 	case FOpening::Glazed:
 	{
-		WBox(K, W, O.A0 - F, O.A0, -10, 3, O.Z0 - 4, O.Z1 + F, Frame);
-		WBox(K, W, O.A1, O.A1 + F, -10, 3, O.Z0 - 4, O.Z1 + F, Frame);
-		WBox(K, W, O.A0 - F, O.A1 + F, -10, 3, O.Z1, O.Z1 + F, Frame);
-		WBox(K, W, O.A0 - F - 5, O.A1 + F + 5, -T, 8, O.Z0 - 7, O.Z0 + 1, Frame); // the sill
+		WBox(K, W, O.A0 - F, O.A0, -10, Pr, O.Z0 - 4, O.Z1 + F, Frame);
+		WBox(K, W, O.A1, O.A1 + F, -10, Pr, O.Z0 - 4, O.Z1 + F, Frame);
+		WBox(K, W, O.A0 - F, O.A1 + F, -10, Pr, O.Z1, O.Z1 + F, Frame);
+		WBox(K, W, O.A0 - F - 5, O.A1 + F + 5, -T, Pr + 5, O.Z0 - 7, O.Z0 + 1, Frame); // the sill
 		const double Mid = -T * 0.5;
 		if (O.Type == FOpening::Glazed)
 		{
@@ -174,8 +184,8 @@ void Dress(FKit& K, const FWallDef& W, const FOpening& O, const FHouse& H)
 		{
 			const double Sw = Wd * 0.5;
 			const FColor Sh = Painted(EPaint::Shutters, true);
-			WBox(K, W, O.A0 - F - Sw - 1, O.A0 - F - 1, 1, 4, O.Z0, O.Z1, Sh);
-			WBox(K, W, O.A1 + F + 1, O.A1 + F + Sw + 1, 1, 4, O.Z0, O.Z1, Sh);
+			WBox(K, W, O.A0 - F - Sw - 1, O.A0 - F - 1, Pr - 2, Pr + 1, O.Z0, O.Z1, Sh);
+			WBox(K, W, O.A1 + F + 1, O.A1 + F + Sw + 1, Pr - 2, Pr + 1, O.Z0, O.Z1, Sh);
 		}
 		if (O.bGrille)
 		{
@@ -190,9 +200,9 @@ void Dress(FKit& K, const FWallDef& W, const FOpening& O, const FHouse& H)
 	case FOpening::BigDoor:
 	{
 		const double P = O.Type == FOpening::BigDoor ? 18.0 : 12.0;
-		WBox(K, W, O.A0 - P, O.A0, -12, 3, 0, O.Z1 + 15, Frame);
-		WBox(K, W, O.A1, O.A1 + P, -12, 3, 0, O.Z1 + 15, Frame);
-		WBox(K, W, O.A0 - P, O.A1 + P, -12, 4, O.Z1, O.Z1 + 18, Frame);
+		WBox(K, W, O.A0 - P, O.A0, -12, Pr, 0, O.Z1 + 15, Frame);
+		WBox(K, W, O.A1, O.A1 + P, -12, Pr, 0, O.Z1 + 15, Frame);
+		WBox(K, W, O.A0 - P, O.A1 + P, -12, Pr + 1, O.Z1, O.Z1 + 18, Frame);
 		WBox(K, W, O.A0 - 10, O.A1 + 10, -T, 22, -8, 2, StoneCol()); // the threshold
 		// The door stands open into the room (two leaves for a big door).
 		auto Leaf = [&](double Hinge, double Dir, double Len)
@@ -273,7 +283,7 @@ void TimberFrame(FKit& K, const FWallDef& W, const FHouse& H, double FA0, double
 		const double z0 = FMath::Max(z - 9.0, 0.0), z1 = FMath::Min(z + 9.0, Top);
 		for (const FVector2D& R : FreeRuns(W, FA0, FA1, z0, z1, 0.0))
 		{
-			WBox(K, W, R.X, R.Y, 0, 3, z0, z1, C);
+			WBox(K, W, R.X, R.Y, 0, 5, z0, z1, C);
 		}
 	}
 	for (int32 b = 0; b + 1 < Lv.Num(); ++b)
@@ -319,7 +329,7 @@ void TimberFrame(FKit& K, const FWallDef& W, const FHouse& H, double FA0, double
 			{
 				continue;
 			}
-			WBox(K, W, a - 8.0, a + 8.0, 0, 3, z0, z1, C);
+			WBox(K, W, a - 8.0, a + 8.0, 0, 5, z0, z1, C);
 			Kept.Add(a);
 			Last = a;
 		}
@@ -334,7 +344,72 @@ void TimberFrame(FKit& K, const FWallDef& W, const FHouse& H, double FA0, double
 			}
 			if (bClear)
 			{
-				K.Beam(W.At(a0 + (a1 > a0 ? 8.0 : -8.0), 1.5, z0 + 4.0), W.At(a1 + (a1 > a0 ? -8.0 : 8.0), 1.5, z1 - 4.0), 3.0, 15.0, C);
+				K.Beam(W.At(a0 + (a1 > a0 ? 8.0 : -8.0), 2.5, z0 + 4.0), W.At(a1 + (a1 > a0 ? -8.0 : 8.0), 2.5, z1 - 4.0), 5.0, 15.0, C);
+			}
+		}
+	}
+}
+
+/**
+ * The dressings that make a wall look built rather than drawn: a plinth course standing out at its foot, string courses
+ * where the floors are, a moulded cornice under the eaves, stone surrounds and keystones round the windows of a dressed
+ * front (brick fronts dressed in stone), and stone lintels over the openings of a rubble wall.
+ */
+void Dressings(FKit& K, const FWallDef* Walls, const FHouse& H, int32 Rax)
+{
+	if (H.Look == 2)
+	{
+		return; // (logs and boards)
+	}
+	const double Top = H.WallTop();
+	const bool bBrick = IsBrick(H.Wall);
+	const bool bDressed = H.Look == 3;
+	const FColor Trim = H.Look == 0 ? Surf(232, 226, 210, ESurf::Plaster) : ((bDressed && !bBrick) ? As(Tone(H.Wall, 1.16f), ESurf::Plaster) : Ashlar()); // (smooth-cut stone on a dressed front)
+	for (int32 i = 0; i < 4; ++i)
+	{
+		const FWallDef& W = Walls[i];
+		const double FA0 = i < 2 ? -H.W * 0.5 : -H.D * 0.5, FA1 = -FA0;
+		// The plinth (not across a doorway).
+		for (const FVector2D& R : FreeRuns(W, FA0 - 5.0, FA1 + 5.0, 0.0, 40.0, 0.0))
+		{
+			WBox(K, W, R.X, R.Y, -2.0, 5.0, 0.0, 40.0, H.Plinth);
+		}
+		if (H.Look == 1)
+		{
+			continue; // (the frame is the rest of it)
+		}
+		for (int32 s = 1; s < H.Storeys; ++s)
+		{
+			const double Z = H.GroundH + (s - 1) * H.UpperH;
+			for (const FVector2D& R : FreeRuns(W, FA0 - 4.0, FA1 + 4.0, Z - 6.0, Z + 12.0, 0.0))
+			{
+				WBox(K, W, R.X, R.Y, -2.0, 4.0, Z - 6.0, Z + 12.0, Trim);
+			}
+		}
+		const bool bEaves = H.Roof >= 2 || (Rax == 1 ? i < 2 : i >= 2);
+		if (H.Roof == 3)
+		{
+			WBox(K, W, FA0 - 6.0, FA1 + 6.0, -2.0, 7.0, Top - 20.0, Top, Trim);
+		}
+		else if (bEaves && H.Look != 0)
+		{
+			WBox(K, W, FA0 - 8.0, FA1 + 8.0, -2.0, 8.0, Top - 30.0, Top - 16.0, Trim);
+			WBox(K, W, FA0 - 13.0, FA1 + 13.0, -2.0, 13.0, Top - 16.0, Top - 2.0, Tone(Trim, 0.95f));
+		}
+		for (const FOpening& O : W.Ops)
+		{
+			const bool bWindow = O.Type == FOpening::Window || O.Type == FOpening::Glazed;
+			if ((bDressed || bBrick) && bWindow && !O.bLattice)
+			{
+				const double Am = (O.A0 + O.A1) * 0.5;
+				WBox(K, W, O.A0 - 21.0, O.A0 - 8.0, -2.0, 4.0, O.Z0 - 4.0, O.Z1 + 8.0, Trim);
+				WBox(K, W, O.A1 + 8.0, O.A1 + 21.0, -2.0, 4.0, O.Z0 - 4.0, O.Z1 + 8.0, Trim);
+				WBox(K, W, O.A0 - 21.0, O.A1 + 21.0, -2.0, 4.0, O.Z1 + 8.0, O.Z1 + 22.0, Trim);
+				WBox(K, W, Am - 10.0, Am + 10.0, -2.0, 6.5, O.Z1 + 4.0, O.Z1 + 30.0, Tone(Trim, 1.05f));
+			}
+			else if (H.Look == 4 && (bWindow || O.Type == FOpening::Door))
+			{
+				WBox(K, W, O.A0 - 16.0, O.A1 + 16.0, -2.0, 2.5, O.Z1 + (bWindow ? 8.0 : 18.0), O.Z1 + (bWindow ? 26.0 : 36.0), Ashlar());
 			}
 		}
 	}
@@ -353,15 +428,95 @@ void Quoins(FKit& K, double X, double Y, double Sx, double Sy, double Top)
 	}
 }
 
-/** Log ends crossing at a corner of a log house. */
+constexpr double LogCm = 24.0;
+
+/** The log ends crossing at a corner of a log house: each course's run on past the other wall's, half a log up. */
 void LogCorner(FKit& K, double X, double Y, double Sx, double Sy, double Top, const FColor& C)
 {
-	int32 k = 0;
-	for (double z = 6.0; z + 20.0 <= Top; z += 24.0, ++k)
+	FRandomStream Rng(int32(X * 3.0 + Y * 7.0));
+	for (double z = LogCm * 0.5; z + 11.0 <= Top; z += LogCm)
 	{
-		const FVector A = (k & 1) ? FVector(X - Sx * 24.0, Y, z) : FVector(X, Y - Sy * 24.0, z);
-		const FVector B = (k & 1) ? FVector(X, Y + Sy * 16.0, z + 20.0) : FVector(X + Sx * 16.0, Y, z + 20.0);
-		K.Box(FVector::Min(A, B), FVector::Max(A, B), C);
+		// The front's and the back's (along Y), then the sides' (along X).
+		K.Rod(FVector(X - Sx * 6.5, Y - Sy * 14.0, z), FVector(X - Sx * 6.5, Y + Sy * Rng.FRandRange(17.0, 26.0), z), 12.0, 10, Tone(C, Rng.FRandRange(0.86f, 1.1f)));
+		if (z + LogCm * 0.5 + 11.0 <= Top)
+		{
+			K.Rod(FVector(X - Sx * 14.0, Y - Sy * 6.5, z + LogCm * 0.5), FVector(X + Sx * Rng.FRandRange(17.0, 26.0), Y - Sy * 6.5, z + LogCm * 0.5), 12.0, 10,
+				Tone(C, Rng.FRandRange(0.86f, 1.1f)));
+		}
+	}
+}
+
+/** The colour of a log house's logs. */
+FColor LogCol(const FHouse& H) { return As(Tone(H.Wall, 1.35f), ESurf::Timber); }
+
+/**
+ * One course of a wall's cladding on its face: a whole log's round, or a weatherboard, its foot standing proud of the one
+ * below. A0..A1 at its foot and B0..B1 at its top (they differ on a gable).
+ */
+void CladCourse(FKit& K, const FWallDef& W, const FHouse& H, double A0, double A1, double B0, double B1, double z0, double z1, FRandomStream& Rng)
+{
+	const FVector N = (W.At(0, 1, 0) - W.At(0, 0, 0)).GetSafeNormal();
+	if (IsLogs(H))
+	{
+		constexpr int32 NV = 7;
+		const int32 NU = FMath::Max(1, FMath::RoundToInt32((A1 - A0) / 120.0)) + 1;
+		const double Zc = (z0 + z1) * 0.5, Hz = (z1 - z0) * 0.5;
+		const FColor C = Tone(LogCol(H), Rng.FRandRange(0.84f, 1.1f));
+		const double R0 = Rng.FRandRange(4.6, 6.0), R1 = Rng.FRandRange(4.6, 6.0);
+		TArray<FVector> P;
+		for (int32 u = 0; u < NU; ++u)
+		{
+			const double F = double(u) / (NU - 1), D = FMath::Lerp(R0, R1, F);
+			for (int32 v = 0; v < NV; ++v)
+			{
+				const double An = FMath::DegreesToRadians(-88.0 + 176.0 * v / (NV - 1));
+				const double Z = Zc + Hz * FMath::Sin(An);
+				const double T = (Z - z0) / (z1 - z0);
+				P.Add(W.At(FMath::Lerp(FMath::Lerp(A0, B0, T), FMath::Lerp(A1, B1, T), F), D * FMath::Cos(An), Z));
+			}
+		}
+		K.Sheet(P, NU, NV, N, [&C](int32, int32) { return C; });
+		return;
+	}
+	const double D0 = Rng.FRandRange(2.4, 3.2), D1 = 0.7;
+	K.Quad(W.At(A0, D0, z0), W.At(A1, D0, z0), W.At(B1, D1, z1), W.At(B0, D1, z1), N, H.Wall);
+	K.Quad(W.At(A0, 0, z0), W.At(A1, 0, z0), W.At(A1, D0, z0), W.At(A0, D0, z0), FVector(0, 0, -1), H.Wall);
+}
+
+/** A boarded or log house's cladding on one wall (FA0..FA1: the whole face), and the corner boards of a boarded one. */
+void Cladding(FKit& K, const FWallDef& W, const FHouse& H, double FA0, double FA1, bool bSide, uint32 Seed)
+{
+	const bool bLogs = IsLogs(H);
+	// (The boards' courses are those of their texture: 20 cm.)
+	const double Course = bLogs ? LogCm : 20.0, Top = H.WallTop();
+	FRandomStream Rng(static_cast<int32>(Seed));
+	// (The side walls' logs lie half a log higher than the front's: they cross at the corners.)
+	for (double z = bLogs && bSide ? -Course * 0.5 : 0.0; z + 6.0 < Top; z += Course)
+	{
+		const double z0 = FMath::Max(z, 0.0), z1 = FMath::Min(z + Course, Top);
+		for (const FVector2D& R : FreeRuns(W, FA0, FA1, z0 + 1.0, z1 - 1.0, 9.0))
+		{
+			CladCourse(K, W, H, R.X, R.Y, R.X, R.Y, z0, z1, Rng);
+		}
+	}
+	if (!bLogs)
+	{
+		const FColor C = ESurf(H.Wall.A / 16) == ESurf::Paint ? WhiteBoards() : Tone(H.Wall, 0.82f);
+		// (Ending under the eaves: at the walls' very top they would come through the thatch.)
+		WBox(K, W, FA0 - 4.0, FA0 + 11.0, -1.0, 4.0, 0.0, Top - 16.0, C);
+		WBox(K, W, FA1 - 11.0, FA1 + 4.0, -1.0, 4.0, 0.0, Top - 16.0, C);
+	}
+}
+
+/** The same up a gable, from the walls' top at Top to its point at Za (Ha: half its width at its foot). */
+void GableCladding(FKit& K, const FWallDef& G, const FHouse& H, double Ha, double Top, double Za, uint32 Seed)
+{
+	const double Course = IsLogs(H) ? LogCm : 20.0;
+	FRandomStream Rng(static_cast<int32>(Seed));
+	auto Half = [&](double z) { return FMath::Max(Ha * (1.0 - (z - Top) / FMath::Max(Za - Top, 1.0)) - 8.0, 0.0); };
+	for (double z = Top; z + Course < Za - 6.0; z += Course)
+	{
+		CladCourse(K, G, H, -Half(z), Half(z), -Half(z + Course), Half(z + Course), z, z + Course, Rng);
 	}
 }
 
@@ -383,8 +538,47 @@ void RidgeCap(FKit& K, int32 Axis, double R0, double R1, double Z, const FColor&
 	}
 }
 
+/** How a house's roof covering is laid, from what it is made of. */
+FRoofSkin SkinFor(const FHouse& H)
+{
+	FRoofSkin S;
+	switch (ESurf(H.RoofTop.A / 16))
+	{
+	case ESurf::Thatch:
+		S.bSoft = true;
+		S.Round = 0.85;
+		S.Bulge = 4.0;
+		// (Palm thatch is shaggier, with no block ridge.)
+		S.bRidge = true;
+		S.bScallops = H.Style != EStyle::Colonial;
+		S.Lift = 10.0;
+		break;
+	case ESurf::Turf:
+		S.bSoft = true;
+		S.Round = 0.45;
+		S.Bulge = 5.0;
+		S.Lift = 6.0;
+		break;
+	case ESurf::Tiles:
+		S.Course = 21.0;
+		S.Step = 2.4;
+		break;
+	case ESurf::Shingles:
+		// Slates (grey) lie thinner than oak or cedar shingles.
+		S.Course = H.RoofTop.B > H.RoofTop.R ? 24.0 : 17.0;
+		S.Step = H.RoofTop.B > H.RoofTop.R ? 1.2 : 1.7;
+		break;
+	default:
+		S.Course = 25.0;
+		S.Step = 1.0;
+		break;
+	}
+	return S;
+}
+
 void BuildHouse(FKit& K, const FHouse& H)
 {
+	const int32 FirstV = K.S.Positions.Num();
 	const double Hx = H.D * 0.5, Hy = H.W * 0.5, T = H.WallT;
 	const double Top = H.WallTop();
 	const double Tan = FMath::Tan(FMath::DegreesToRadians(H.Pitch));
@@ -516,14 +710,18 @@ void BuildHouse(FKit& K, const FHouse& H)
 		{
 			TimberFrame(K, Wl, H, i < 2 ? -Hy : -Hx, i < 2 ? Hy : Hx);
 		}
+		else if (H.Look == 2)
+		{
+			Cladding(K, Wl, H, i < 2 ? -Hy : -Hx, i < 2 ? Hy : Hx, i >= 2, H.Seed * 31u + uint32(i));
+		}
 	}
-	if (H.Look == 2)
+	if (IsLogs(H))
 	{
 		for (int32 c = 0; c < 4; ++c)
 		{
 			const double Sx = (c & 1) ? 1.0 : -1.0, Sy = (c & 2) ? 1.0 : -1.0;
 			// (The ends stick out: the topmost stay under the slope of the eaves.)
-			LogCorner(K, Sx * Hx, Sy * Hy, Sx, Sy, Top - (H.Roof == 3 ? 0.0 : 20.0 * FMath::Tan(FMath::DegreesToRadians(H.Pitch))), Wood());
+			LogCorner(K, Sx * Hx, Sy * Hy, Sx, Sy, Top - (H.Roof == 3 ? 0.0 : 24.0 * FMath::Tan(FMath::DegreesToRadians(H.Pitch))), LogCol(H));
 		}
 	}
 	if (H.bQuoins)
@@ -534,6 +732,7 @@ void BuildHouse(FKit& K, const FHouse& H)
 			Quoins(K, Sx * Hx, Sy * Hy, Sx, Sy, Top);
 		}
 	}
+	Dressings(K, Walls, H, H.RidgeAxis());
 
 	// The ceiling (the storeys above are closed off), or tie beams under an open roof.
 	if (H.Storeys > 1)
@@ -566,6 +765,7 @@ void BuildHouse(FKit& K, const FHouse& H)
 	// The roof.
 	double Zr = Top;
 	const int32 Rax = H.RidgeAxis();
+	double RidgeLo = Rax == 1 ? -Hy : -Hx, RidgeHi = -RidgeLo;
 	if (H.Roof == 3)
 	{
 		// Flat, behind a parapet.
@@ -600,29 +800,29 @@ void BuildHouse(FKit& K, const FHouse& H)
 		R.VergeHi = H.bSteppedGable ? -T * 0.5 : H.Verge;
 		R.T = H.RoofT;
 		double R0 = 0, R1 = 0;
-		Zr = Roof(K, R, H.RoofTop, H.RoofUnder, H.RoofEdge, true, &R0, &R1);
+		const FRoofSkin Skin = SkinFor(H);
+		Zr = RoofSkin(K, R, Skin, H.RoofTop, H.RoofUnder, H.RoofEdge, true, &R0, &R1);
+		RidgeLo = R0;
+		RidgeHi = R1;
 		const ESurf RS = ESurf(H.RoofTop.A / 16);
-		if (RS == ESurf::Thatch)
+		// (A thatched roof has its ridge from RoofSkin.)
+		if (RS == ESurf::Turf)
 		{
-			RidgeCap(K, Rax, R0 - 10.0, R1 + 10.0, Zr + 4.0, Tone(H.RoofTop, 0.92f), 24.0);
+			RidgeCap(K, Rax, R0, R1, Zr + 2.0 + Skin.Lift, Rafters(), 9.0);
 		}
-		else if (RS == ESurf::Turf)
+		else if (RS != ESurf::Thatch)
 		{
-			RidgeCap(K, Rax, R0, R1, Zr + 2.0, Rafters(), 9.0);
+			RidgeCap(K, Rax, R0, R1, Zr + 3.0 + Skin.Step, Tone(H.RoofTop, 0.86f), 11.0);
 		}
-		else
-		{
-			RidgeCap(K, Rax, R0, R1, Zr + 3.0, Tone(H.RoofTop, 0.86f), 11.0);
-		}
-		if (H.Roof == 2)
+		if (H.Roof == 2 && !Skin.bSoft)
 		{
 			// The hips' cappings, from each corner of the eaves up to the ridge's ends.
 			const double Ov = H.Overhang, Ze = Top - Ov * Tan;
 			for (int32 c = 0; c < 4; ++c)
 			{
 				const double Sx = (c & 1) ? 1.0 : -1.0, Sy = (c & 2) ? 1.0 : -1.0;
-				const FVector Corner(Sx * (Hx + Ov), Sy * (Hy + Ov), Ze + 6.0);
-				const FVector End = Rax == 1 ? FVector(0, Sy > 0 ? R1 : R0, Zr + 6.0) : FVector(Sx > 0 ? R1 : R0, 0, Zr + 6.0);
+				const FVector Corner(Sx * (Hx + Ov), Sy * (Hy + Ov), Ze + 6.0 + Skin.Step);
+				const FVector End = Rax == 1 ? FVector(0, Sy > 0 ? R1 : R0, Zr + 6.0 + Skin.Step) : FVector(Sx > 0 ? R1 : R0, 0, Zr + 6.0 + Skin.Step);
 				K.Beam(Corner, End, 16.0, 9.0, Tone(H.RoofTop, 0.86f));
 			}
 		}
@@ -642,6 +842,14 @@ void BuildHouse(FKit& K, const FHouse& H)
 				else if (!(H.bSteppedGable && e == 1))
 				{
 					Gable(K, 1, S * Hx, S, T, -Hy, Hy, Top, Za, GL);
+				}
+				if (H.Look == 2)
+				{
+					FWallDef G;
+					G.Axis = H.Roof == 0 ? 0 : 1;
+					G.Plane = H.Roof == 0 ? S * Hy : S * Hx;
+					G.Sign = S;
+					GableCladding(K, G, H, H.Roof == 0 ? Hx : Hy, Top, Za, H.Seed * 53u + uint32(e));
 				}
 				if (H.Look == 1)
 				{
@@ -690,7 +898,12 @@ void BuildHouse(FKit& K, const FHouse& H)
 	if (H.Hearth >= 0)
 	{
 		const double S = H.Hearth == 0 ? -1.0 : 1.0;
-		const double Ceiling = H.Storeys > 1 ? H.GroundH : Zr;
+		// (Its breast goes up to the ceiling; in an open roof, only as high as it fits under the slopes, with the stack above.)
+		double Ceiling = H.Storeys > 1 ? H.GroundH : Top;
+		if (H.Storeys == 1 && H.Roof != 3 && H.Roof != 2 && Rax == 1)
+		{
+			Ceiling = FMath::Max(Ceiling, Top + (Hx - FMath::Abs(H.HearthX) - 80.0) * Tan - H.RoofT * 1.6);
+		}
 		const FFrame HF = H.Hearth == 0 ? FFrame(FVector(H.HearthX, -Hy + T, 0), 90.0) : FFrame(FVector(H.HearthX, Hy - T, 0), -90.0);
 		Hearth(K, HF, 150.0, Ceiling, H.Furnish == EFurnish::Cottage);
 		// The stack: inside the wall, from the top of the wall up through the roof.
@@ -713,9 +926,28 @@ void BuildHouse(FKit& K, const FHouse& H)
 		}
 		const double Ztop = Zroof + 90.0;
 		const FColor Ch = H.Chimney;
-		K.Box(FVector(H.HearthX - 45, Cy - 28, Top - 30), FVector(H.HearthX + 45, Cy + 28, Ztop), Ch, 16);
-		K.Box(FVector(H.HearthX - 50, Cy - 33, Ztop), FVector(H.HearthX + 50, Cy + 33, Ztop + 12), Tone(Ch, 0.9f), 0);
-		K.Box(FVector(H.HearthX - 30, Cy - 14, Ztop + 12), FVector(H.HearthX + 30, Cy + 14, Ztop + 13), Surf(30, 28, 26, ESurf::Rubble));
+		const double Cx = H.HearthX;
+		// The stack, a band of oversailing courses near its top, its cap, and the flue: clay pots on a brick stack.
+		K.Box(FVector(Cx - 45, Cy - 28, Top - 30), FVector(Cx + 45, Cy + 28, Ztop - 26), Ch, 16);
+		K.Box(FVector(Cx - 50, Cy - 33, Ztop - 26), FVector(Cx + 50, Cy + 33, Ztop - 16), Tone(Ch, 0.92f));
+		K.Box(FVector(Cx - 45, Cy - 28, Ztop - 16), FVector(Cx + 45, Cy + 28, Ztop), Ch);
+		K.Box(FVector(Cx - 52, Cy - 35, Ztop), FVector(Cx + 52, Cy + 35, Ztop + 10), Tone(Ch, 0.86f));
+		if (IsBrick(Ch))
+		{
+			const FColor Pot = Surf(176, 98, 64, ESurf::Tiles);
+			const int32 NP = H.W > 900.0 ? 2 : 1;
+			for (int32 p = 0; p < NP; ++p)
+			{
+				const FVector B(Cx + (NP == 1 ? 0.0 : (p == 0 ? -24.0 : 24.0)), Cy, Ztop + 10.0);
+				K.Cyl(B, FQuat::Identity, 13.0, 10.0, 42.0, 10, Pot, false, false);
+				K.Cyl(B + FVector(0, 0, 40.0), FQuat::Identity, 12.5, 12.5, 6.0, 10, Pot, false, false);
+				K.Cyl(B + FVector(0, 0, 44.0), FQuat::Identity, 9.0, 9.0, 1.0, 10, Surf(26, 24, 22, ESurf::Rubble), true, false);
+			}
+		}
+		else
+		{
+			K.Box(FVector(Cx - 30, Cy - 14, Ztop + 10), FVector(Cx + 30, Cy + 14, Ztop + 11), Surf(30, 28, 26, ESurf::Rubble));
+		}
 	}
 
 	// A veranda along the front.
@@ -800,6 +1032,26 @@ void BuildHouse(FKit& K, const FHouse& H)
 		R.Seed = H.Seed;
 		R.Style = H.Style;
 		Furnish(K, H.Furnish, R);
+	}
+
+	// The years: a sagging ridge, a slight lean, lumpy thatch (less of it on dressed stone).
+	{
+		FRandomStream Rng(int32(H.Seed * 2654435761u + 77u));
+		const ESurf RS = ESurf(H.RoofTop.A / 16);
+		const double Old = H.Look == 3 ? 0.25 : (H.Look == 4 ? 0.6 : 1.0);
+		FAging A;
+		A.RidgeAxis = Rax;
+		A.Top = Top;
+		A.Zr = Zr;
+		A.R0 = RidgeLo;
+		A.R1 = RidgeHi;
+		A.Seed = H.Seed;
+		A.Sag = H.Roof == 3 ? 0.0 : Old * (RS == ESurf::Thatch ? Rng.FRandRange(5.0, 13.0) : (RS == ESurf::Turf ? Rng.FRandRange(4.0, 9.0) : Rng.FRandRange(2.0, 7.0)));
+		const double LeanCm = (H.Look == 1 || H.Look == 2) ? Rng.FRandRange(0.2, 0.8) : Rng.FRandRange(0.0, 0.25);
+		const double Ang = Rng.FRandRange(0.0, 2.0 * PI);
+		A.Lean = FVector2D(FMath::Cos(Ang), FMath::Sin(Ang)) * LeanCm;
+		A.Lumps = RS == ESurf::Thatch ? 2.5 : (RS == ESurf::Turf ? 4.0 : 0.0);
+		Age(K.S, FirstV, A);
 	}
 }
 
@@ -909,6 +1161,8 @@ void StyleWalls(FHouse& H, EStyle Style, int32 Pick)
 		break;
 	}
 }
+
+void LocalVariant(FHouse& H, EKind Kind, EStyle Style, int32 V);
 
 FHouse MakeHouse(EKind Kind, EStyle Style, int32 V)
 {
@@ -1153,7 +1407,7 @@ FHouse MakeHouse(EKind Kind, EStyle Style, int32 V)
 		H.UpperH = 270;
 		H.Roof = 1;
 		H.Pitch = 52.0;
-		H.bSideWindows = false; // (party walls: the houses either side are built against them)
+		// (Windows in the side walls too: on a corner, or beside a yard, they show; against the house next door they do not.)
 		H.DoorY = V == 0 ? -H.W * 0.18 : H.W * 0.18;
 		H.Hearth = V == 0 ? 1 : 0;
 		H.HearthX = 120.0;
@@ -1214,7 +1468,9 @@ FHouse MakeHouse(EKind Kind, EStyle Style, int32 V)
 				H.Look = 3;
 				H.Wall = Surf(196, 184, 160, ESurf::Ashlar);
 				H.Chimney = H.Wall;
-				H.Roof = 3;
+				StyleRoof(H, Style, 2); // (a low hipped roof of slate: flat ones do not last in the rain)
+				H.Roof = 2;
+				H.Pitch = 34.0;
 				break;
 			default:
 				H.Look = 3;
@@ -1304,7 +1560,175 @@ FHouse MakeHouse(EKind Kind, EStyle Style, int32 V)
 	default:
 		break;
 	}
+	LocalVariant(H, Kind, Style, V);
 	return H;
+}
+
+/**
+ * The further variants of the cottage (3-5), the house (3-4) and the hovel (2): built of what is at hand in other places
+ * of the same climate. Temperate: cob or rubble under thatch, brick under tiles; rubble under slate, brick (a house).
+ * The north: rubble under turf, logs under shingles, Dutch brick under tiles. The warm lands: adobe under a flat roof,
+ * coral stone under tiles, boards under palm thatch.
+ */
+void LocalVariant(FHouse& H, EKind Kind, EStyle Style, int32 V)
+{
+	const bool bCottage = Kind == EKind::Cottage && V >= 3, bHouse = Kind == EKind::House && V >= 3, bHovel = Kind == EKind::Hovel && V >= 2;
+	if (!bCottage && !bHouse && !bHovel)
+	{
+		return;
+	}
+	const int32 Pick = bCottage || bHouse ? V - 3 : 0;
+	H.bVeranda = false;
+	H.bBalcony = false;
+	H.bQuoins = false;
+	auto Tiles = [&H, Style](int32 i)
+	{
+		H.RoofTop = ClayTiles(i);
+		H.RoofUnder = Rafters();
+		H.RoofEdge = Tone(ClayTiles(i), 0.85f);
+		H.Pitch = Style == EStyle::Colonial ? 24.0 : 44.0;
+		H.Overhang = 40.0;
+		H.Verge = 30.0;
+		H.RoofT = 14.0;
+	};
+	auto Slate = [&H]()
+	{
+		H.RoofTop = SlateCol();
+		H.RoofUnder = Rafters();
+		H.RoofEdge = Rafters();
+		H.Pitch = 38.0;
+		H.Overhang = 35.0;
+		H.Verge = 25.0;
+		H.RoofT = 14.0;
+	};
+	const FColor Adobe = Surf(186, 146, 104, ESurf::Plaster), Coral = Surf(216, 208, 188, ESurf::Rubble);
+	switch (Style)
+	{
+	case EStyle::Timber:
+		if (bHovel || (bCottage && Pick == 1))
+		{
+			H.Look = 4;
+			H.Wall = Tone(RubbleCol(), bHovel ? 0.85f : 1.0f);
+			H.Chimney = RubbleCol();
+			StyleRoof(H, Style, 0);
+		}
+		else if (bCottage && Pick == 0)
+		{
+			// Cob: thick earth walls, limewashed.
+			H.Look = 0;
+			H.Wall = Surf(222, 208, 178, ESurf::Plaster);
+			H.WallT = 50.0;
+			StyleRoof(H, Style, 0);
+		}
+		else if ((bCottage && Pick == 2) || (bHouse && Pick == 1))
+		{
+			H.Look = 3;
+			H.Wall = RedBrick();
+			H.Chimney = RedBrick();
+			Tiles(bHouse ? 0 : 1);
+			H.bQuoins = bHouse;
+		}
+		else
+		{
+			H.Look = 4;
+			H.Wall = RubbleCol();
+			H.Chimney = RubbleCol();
+			Slate();
+		}
+		break;
+	case EStyle::Northern:
+		if (bHovel || (bCottage && Pick == 0) || (bHouse && Pick == 0))
+		{
+			H.Look = 4;
+			H.Wall = Tone(RubbleCol(), 0.9f);
+			H.Chimney = RubbleCol();
+			if (bHouse)
+			{
+				Slate();
+			}
+			else
+			{
+				StyleRoof(H, Style, 0);
+			}
+		}
+		else if ((bCottage && Pick == 1) || (bHouse && Pick == 1))
+		{
+			H.Look = 2;
+			H.Wall = TarBoards();
+			H.WallIn = RawBoards();
+			StyleRoof(H, Style, 1);
+		}
+		else
+		{
+			// Brick, Dutch fashion.
+			H.Look = 3;
+			H.Wall = Surf(140, 74, 56, ESurf::Ashlar);
+			H.Chimney = H.Wall;
+			Tiles(1);
+			H.Pitch = 50.0;
+		}
+		break;
+	default:
+		if (bHovel || (bCottage && Pick == 0) || (bHouse && Pick == 0))
+		{
+			// Adobe: thick mud-brick walls under a flat roof behind a low parapet.
+			H.Look = 0;
+			H.Wall = Adobe;
+			H.WallT = 45.0;
+			H.Roof = 3;
+			H.bShutters = !bHovel;
+		}
+		else if ((bCottage && Pick == 1) || (bHouse && Pick == 1))
+		{
+			// Coral stone, cut from the reef, under a hipped roof of tiles.
+			H.Look = 4;
+			H.Wall = Coral;
+			H.Chimney = Whitewash();
+			Tiles(2);
+			H.Roof = 2;
+			H.bShutters = true;
+			H.bBalcony = bHouse;
+		}
+		else
+		{
+			// Boards under palm thatch.
+			H.Look = 2;
+			H.Wall = RawBoards();
+			H.RoofTop = PalmThatch();
+			H.RoofUnder = ThatchUnder();
+			H.RoofEdge = Tone(PalmThatch(), 0.8f);
+			H.Pitch = 42.0;
+			H.Overhang = 70.0;
+			H.RoofT = 30.0;
+			H.Hearth = -1;
+			H.WallT = 20.0;
+		}
+		break;
+	}
+	if (bHovel)
+	{
+		// (Low, but not so low that its eaves hang over the door.)
+		H.Overhang = FMath::Min(H.Overhang, 32.0);
+		H.GroundH = 225.0 + (H.Roof == 3 ? 0.0 : H.Overhang * FMath::Tan(FMath::DegreesToRadians(H.Pitch)));
+	}
+}
+
+/** What a house's walls are made of, from how it is built. */
+EStuff StuffOf(const FHouse& H)
+{
+	switch (H.Look)
+	{
+	case 1: return EStuff::Frame;
+	case 2: return H.Style == EStyle::Colonial ? EStuff::Boards : EStuff::Logs;
+	case 3: return IsBrick(H.Wall) ? EStuff::Brick : EStuff::Dressed;
+	case 4: return EStuff::Rubble;
+	default:
+		if (H.Style == EStyle::Colonial)
+		{
+			return H.WallT >= 40.0 ? EStuff::Adobe : EStuff::Stucco;
+		}
+		return EStuff::Cob; // (cob, or wattle and daub)
+	}
 }
 
 /** The nave of a chapel or church: a tall hall with its gable to the street, the door in it, pews and an altar. */
@@ -1714,7 +2138,8 @@ const TCHAR* KindName(EKind K)
 	static const TCHAR* Names[] = { TEXT("Cottage"), TEXT("House"), TEXT("Townhouse"), TEXT("Tavern"), TEXT("Chapel"), TEXT("Church"), TEXT("Warehouse"),
 		TEXT("Windmill"), TEXT("Barracks"), TEXT("FortWall"), TEXT("FortBastion"), TEXT("FortGate"), TEXT("FortStairs"), TEXT("Cannon"), TEXT("Flagpole"),
 		TEXT("Pier"), TEXT("PierHead"), TEXT("Quay"), TEXT("Stall"), TEXT("Well"), TEXT("LaneCobble"), TEXT("LaneDirt"), TEXT("Fence"), TEXT("Picket"),
-		TEXT("StoneWall"), TEXT("Barrels"), TEXT("Crates"), TEXT("Cart"), TEXT("Haystack"), TEXT("Steps"), TEXT("Plaza"), TEXT("Hovel"), TEXT("Mansion") };
+		TEXT("StoneWall"), TEXT("Barrels"), TEXT("Crates"), TEXT("Cart"), TEXT("Haystack"), TEXT("Steps"), TEXT("Plaza"), TEXT("Hovel"), TEXT("Mansion"),
+		TEXT("PierRamp"), TEXT("Wattle"), TEXT("Pump"), TEXT("Shed"), TEXT("Woodpile"), TEXT("VegBed") };
 	static_assert(UE_ARRAY_COUNT(Names) == int32(EKind::Count), "a name for every kind");
 	return Names[int32(K)];
 }
@@ -1757,8 +2182,8 @@ EWealth WealthOf(EKind Kind, EStyle Style, int32 V)
 	switch (Kind)
 	{
 	case EKind::Hovel: return EWealth::Poor;
-	case EKind::Cottage: return Style == EStyle::Colonial && V == 2 ? EWealth::Poor : EWealth::Middling;
-	case EKind::House: return V == 0 ? EWealth::Middling : EWealth::WellOff;
+	case EKind::Cottage: return Style == EStyle::Colonial && (V == 2 || V == 5) ? EWealth::Poor : EWealth::Middling;
+	case EKind::House: return V == 0 || V == 3 ? EWealth::Middling : EWealth::WellOff;
 	case EKind::Townhouse: return V == 0 ? EWealth::Middling : (V == 1 ? EWealth::WellOff : EWealth::Rich);
 	case EKind::Mansion: return EWealth::Rich;
 	default: return EWealth::Middling;
@@ -1795,7 +2220,11 @@ TArray<FMeshDef> MakeCatalogue()
 				case EKind::Barracks:
 				case EKind::Hovel:
 				case EKind::Mansion:
-					HouseInfo(MakeHouse(Kind, D.Style, v), D);
+				{
+					const FHouse H = MakeHouse(Kind, D.Style, v);
+					HouseInfo(H, D);
+					D.Stuff = StuffOf(H);
+				}
 					break;
 				case EKind::Chapel:
 				case EKind::Church:
@@ -1882,12 +2311,18 @@ int32 NumVariants(EKind Kind)
 {
 	switch (Kind)
 	{
-	case EKind::Cottage: return 3;
-	case EKind::House: return 3;
+	case EKind::Cottage: return 6;
+	case EKind::House: return 5;
 	case EKind::Townhouse: return 3;
 	case EKind::Stall: return 2;
 	case EKind::Plaza: return 2;
-	case EKind::Hovel: return 2;
+	case EKind::LaneCobble: return 3; // (see ELanePiece)
+	case EKind::LaneDirt: return 4;
+	case EKind::Hovel: return 3;
+	case EKind::Pier: return 3;
+	case EKind::PierHead: return 2;
+	case EKind::Shed: return 2;
+	case EKind::VegBed: return 2;
 	default: return 1;
 	}
 }
@@ -1916,6 +2351,70 @@ int32 FindForWealth(EKind Kind, EStyle Style, EWealth Wealth, uint32 Pick)
 		}
 	}
 	return Found.Num() > 0 ? Found[Pick % uint32(Found.Num())] : INDEX_NONE;
+}
+
+float StuffWeight(EStuff Stuff, const FLocalStuff& L)
+{
+	switch (Stuff)
+	{
+	case EStuff::Frame: return L.Woods;
+	case EStuff::Logs: return L.Woods;
+	case EStuff::Boards: return 0.3f + 0.7f * L.Woods;
+	case EStuff::Cob: return L.Clay * (1.f - 0.5f * L.Dry);
+	case EStuff::Adobe: return FMath::Max(L.Dry, 0.2f * L.Clay);
+	case EStuff::Rubble: return L.Stone;
+	case EStuff::Dressed: return 0.35f + 0.65f * L.Stone; // (cut stone travels, for those who can pay for it)
+	case EStuff::Brick: return 0.08f + 0.47f * L.Clay; // (clay lands: but it takes a kiln, and the fuel to burn it)
+	case EStuff::Stucco: return 0.2f + 0.5f * (1.f - L.Dry);
+	default: return 0.3f;
+	}
+}
+
+int32 FindForPlace(EKind Kind, EStyle Style, EWealth Wealth, uint32 Pick, const FLocalStuff& Local, uint32 SkipMask)
+{
+	const TArray<FMeshDef>& C = Catalogue();
+	int32 BestGap = MAX_int32;
+	TArray<int32, TInlineAllocator<8>> Found;
+	for (int32 v = 0; v < NumVariants(Kind); ++v)
+	{
+		const int32 M = Find(Kind, Style, v);
+		if (M == INDEX_NONE || (SkipMask & (1u << v)))
+		{
+			continue;
+		}
+		const int32 Gap = FMath::Abs(int32(C[M].Wealth) - int32(Wealth));
+		if (Gap < BestGap)
+		{
+			BestGap = Gap;
+			Found.Reset();
+		}
+		if (Gap == BestGap)
+		{
+			Found.Add(M);
+		}
+	}
+	if (Found.Num() == 0)
+	{
+		return INDEX_NONE;
+	}
+	// Each by how much of what it is built of the place has at hand (a little of everything, for the odd one out).
+	float Sum = 0.f;
+	TArray<float, TInlineAllocator<8>> W;
+	for (const int32 M : Found)
+	{
+		W.Add(0.03f + FMath::Pow(FMath::Clamp(StuffWeight(C[M].Stuff, Local), 0.f, 1.f), 1.5f));
+		Sum += W.Last();
+	}
+	float At = float(Pick % 100003u) / 100003.f * Sum;
+	for (int32 i = 0; i < Found.Num(); ++i)
+	{
+		At -= W[i];
+		if (At <= 0.f)
+		{
+			return Found[i];
+		}
+	}
+	return Found.Last();
 }
 
 const TArray<FMeshDef>& Catalogue()

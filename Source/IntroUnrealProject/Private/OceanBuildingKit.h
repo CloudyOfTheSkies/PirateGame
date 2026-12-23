@@ -52,8 +52,8 @@ namespace OceanBuildings
 		Quay,        // 10 m of a stone quay, its top at Z = 0, its face to the sea at +X
 		Stall,       // a market stall with a striped awning
 		Well,
-		LaneCobble,  // a 4 m square of cobbles (laid along a street or over a square), its top at Z = 0
-		LaneDirt,    // the same of beaten earth
+		LaneCobble,  // 4 m of a cobbled street, laid along +X (its variants: ELanePiece), the ground at Z = 0
+		LaneDirt,    // the same of beaten earth, rutted by carts
 		Fence,       // 3 m of post and rail fence along Y
 		Picket,      // 3 m of a whitewashed picket fence
 		StoneWall,   // 3 m of a dry stone field wall
@@ -65,11 +65,37 @@ namespace OceanBuildings
 		Plaza,       // a square's paving (variant 0 cobbles, 1 earth): a 4 m slab, solid, scaled to the square
 		Hovel,       // the poor's one room: wattle and daub, rough boards, adobe or logs under thatch or turf
 		Mansion,     // the rich's: two tall storeys of dressed stone, brick or stucco, a hipped roof, a door in the middle
+		PierRamp,    // 6 m of planked ramp from a pier's deck (Z = 0 at X = 0) down to the ground (Z = -100 at its foot, +X)
+		Wattle,      // 3 m of wattle fence along Y: hazel rods woven through stakes
+		Pump,        // a wooden pump over a stone trough at +X
+		Shed,        // 0 a hen house, 1 a thatched lean-to over the firewood, open at +X
+		Woodpile,    // a stack of logs along Y between stakes
+		VegBed,      // a bed of vegetables, its rows along Y: 0 cabbages, leeks and turnips, 1 beans on poles
 		Count
 	};
 
+	/**
+	 * The lanes' variants. The strips are cambered, and their edges wander and dip under the ground: the ground itself
+	 * draws the lane's edge. The patch is a round of the same, for bends and ends; the flat is a plain 4 m slab.
+	 */
+	enum ELanePiece : int32 { LaneStrip, LanePatch, LaneFlat, LaneStripB };
+
 	/** How well off the people living in a building are: what it is built of follows from it. */
 	enum class EWealth : uint8 { Poor, Middling, WellOff, Rich };
+
+	/** What a house's walls are built of: what was at hand where it stands, or what its owner could afford to bring in. */
+	enum class EStuff : uint8 { Frame, Cob, Rubble, Dressed, Brick, Logs, Boards, Stucco, Adobe, Count };
+
+	/** What a place has at hand to build with, 0..1 each (see FOceanSettlement). */
+	struct FLocalStuff
+	{
+		float Woods = 0.5f; // timber
+		float Stone = 0.3f; // rock to quarry: hills and mountains near
+		float Clay = 0.3f;  // flat lowland earth: cob, wattle and daub, bricks
+		float Dry = 0.f;    // an arid land: adobe
+	};
+	/** How likely a place builds in Stuff (0..1). */
+	INTROUNREALPROJECT_API float StuffWeight(EStuff Stuff, const FLocalStuff& Local);
 
 	/** What a face is made of: the building material draws each one (the code is in the vertex colour's alpha). */
 	enum class ESurf : uint8
@@ -125,6 +151,8 @@ namespace OceanBuildings
 		bool bBuilding = false;
 		/** For the houses: how well off the people who live in it are (its walls and roof follow from it). */
 		EWealth Wealth = EWealth::Middling;
+		/** For the houses: what its walls are built of. */
+		EStuff Stuff = EStuff::Stucco;
 		TArray<FFarPart> Far;
 	};
 
@@ -139,6 +167,11 @@ namespace OceanBuildings
 	 * the ones that are; INDEX_NONE if the kind has none.
 	 */
 	INTROUNREALPROJECT_API int32 FindForWealth(EKind Kind, EStyle Style, EWealth Wealth, uint32 Pick);
+	/**
+	 * The same, choosing among them by what the place has at hand to build with (Local), and never the variants in
+	 * SkipMask (a bit per variant).
+	 */
+	INTROUNREALPROJECT_API int32 FindForPlace(EKind Kind, EStyle Style, EWealth Wealth, uint32 Pick, const FLocalStuff& Local, uint32 SkipMask = 0);
 
 	/** The model of a mesh of the catalogue (slot 0, M_OW_Buildings; collision boxes and hulls). */
 	INTROUNREALPROJECT_API FProcModel Build(int32 Index);

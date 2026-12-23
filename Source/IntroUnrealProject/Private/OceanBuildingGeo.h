@@ -107,11 +107,46 @@ namespace Geo
 			const FVector P[3] = { A, B, C };
 			Poly(P, N, Col);
 		}
+		/**
+		 * A smooth sheet of NU by NV points (P[u * NV + v]) on the side Up points to: its points shared between its squares, so
+		 * it is shaded round. UVs as on a level or upright face facing Up; Col gives each point's colour (one surface for all).
+		 */
+		void Sheet(const TArray<FVector>& P, int32 NU, int32 NV, const FVector& Up, TFunctionRef<FColor(int32, int32)> Col)
+		{
+			TArray<int32> Ids;
+			Ids.SetNum(P.Num());
+			for (int32 u = 0; u < NU; ++u)
+			{
+				for (int32 v = 0; v < NV; ++v)
+				{
+					const FVector Du = P[FMath::Min(u + 1, NU - 1) * NV + v] - P[FMath::Max(u - 1, 0) * NV + v];
+					const FVector Dv = P[u * NV + FMath::Min(v + 1, NV - 1)] - P[u * NV + FMath::Max(v - 1, 0)];
+					FVector N = FVector::CrossProduct(Du, Dv).GetSafeNormal();
+					N = N.IsNearlyZero() ? Up : (FVector::DotProduct(N, Up) < 0.0 ? -N : N);
+					const FVector& At = P[u * NV + v];
+					Ids[u * NV + v] = S.AddVertex(At, N, UVAt(At, Up), Col(u, v));
+				}
+			}
+			for (int32 u = 0; u + 1 < NU; ++u)
+			{
+				for (int32 v = 0; v + 1 < NV; ++v)
+				{
+					const int32 A = Ids[u * NV + v], B = Ids[u * NV + v + 1], C = Ids[(u + 1) * NV + v + 1], D = Ids[(u + 1) * NV + v];
+					S.AddTriFacing(A, B, C, Up);
+					S.AddTriFacing(A, C, D, Up);
+				}
+			}
+		}
 		/** The same polygon facing both ways (thin cloth, a sail). */
 		void PolyBoth(TArrayView<const FVector> P, const FVector& N, const FColor& Col)
 		{
 			Poly(P, N, Col);
-			TArray<FVector> R(P.GetData(), P.Num());
+			// (A little behind it: Nanite keeps only one of two triangles in the same place.)
+			TArray<FVector> R;
+			for (const FVector& V : P)
+			{
+				R.Add(V - N * 0.6);
+			}
 			Algo::Reverse(R);
 			Poly(R, -N, Col);
 		}
@@ -530,6 +565,36 @@ namespace Geo
 		return Zr;
 	}
 
+	/** How a roof's covering is shaped (RoofSkin). */
+	struct FRoofSkin
+	{
+		/** Thatch or turf: one thick smooth layer with its eaves and verges rolled over. Otherwise courses of tiles or slates. */
+		bool bSoft = false;
+		double Course = 22.0;   // hard: the courses' spacing up the slope (cm)
+		double Step = 1.8;      // hard: how far each course's lower edge stands proud of the one below (cm)
+		double Round = 0.85;    // soft: the eaves' roll, as a share of the thickness
+		double Bulge = 3.0;     // soft: how far the middle of a slope swells (cm)
+		bool bRidge = false;    // thatch: a thick saddle of straw (or palm) laid over the ridge
+		bool bScallops = false; // ... cut in scallops along its foot and pegged down with crossed hazel rods
+		double Lift = 0.0;      // soft: how far the layer stands above the roof's plane (and so above the walls' tops)
+	};
+	/** Roof (above) with depth: the same shape and collision, its covering as Skin has it. */
+	double RoofSkin(FKit& K, const FRoofShape& R, const FRoofSkin& Skin, const FColor& Top, const FColor& Under, const FColor& Edge, bool bCollide = true,
+		double* OutRidge0 = nullptr, double* OutRidge1 = nullptr);
+
+	/** How a building has settled with the years (Age). */
+	struct FAging
+	{
+		int32 RidgeAxis = 1;
+		double Top = 0.0, Zr = 0.0, R0 = 0.0, R1 = 0.0; // the walls' top, the ridge's height and its ends along RidgeAxis
+		double Sag = 0.0;                             // cm the ridge sags in its middle
+		FVector2D Lean = FVector2D::ZeroVector;       // cm it leans per metre up
+		double Lumps = 0.0;                           // cm: thatch and turf lie unevenly
+		uint32 Seed = 1;
+	};
+	/** Bends the vertices from FirstVertex on (a sagging ridge, a slight lean, lumpy thatch) and works out their normals again. */
+	void Age(FProcModelSection& S, int32 FirstVertex, const FAging& A);
+
 	/** The triangle of wall under a gable (Axis, Plane, Sign, T as for Wall), from A0 to A1 at Zb up to its apex at Za. */
 	inline void Gable(FKit& K, int32 Axis, double Plane, double Sign, double T, double A0, double A1, double Zb, double Za, const FWallLook& L)
 	{
@@ -591,5 +656,9 @@ namespace Geo
 
 	/** The other pieces of the catalogue (the fort, the harbour, the streets): see OceanBuildingParts.cpp. */
 	void BuildPart(FKit& K, EKind Kind, EStyle Style, int32 Variant);
+
+	/** The yards' and gardens' pieces (OceanBuildingYard.cpp): false for any other kind. */
+	bool BuildYardPart(FKit& K, EKind Kind, int32 Variant);
+	bool YardPartInfo(EKind Kind, int32 Variant, FMeshDef& Def);
 }
 }

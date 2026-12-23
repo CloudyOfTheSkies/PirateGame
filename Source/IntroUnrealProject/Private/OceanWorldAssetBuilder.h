@@ -47,7 +47,7 @@ namespace OceanWorldAssets
 	 * Builds the settlements' buildings (OceanBuildingKit.h): their material M_OW_Buildings, a mesh for every piece of the
 	 * kit (/Game/OceanWorld/Meshes/SM_OW_Bld_*), and the far stand-ins SM_OW_FarBld_* in M_OW_FarBuildings.
 	 */
-	bool BuildSettlements();
+	bool BuildSettlements(const FString& Only = FString());
 
 	/**
 	 * Builds only the sea's assets over the existing ones: the weather collection (its wave, tide and sea floor values),

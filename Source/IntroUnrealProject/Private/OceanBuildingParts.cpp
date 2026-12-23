@@ -78,31 +78,49 @@ namespace
 		WallLantern(K, FFrame(At + FVector(8, 0, 250), 0.0));
 	}
 
-	void PierBody(FKit& K, bool bHead)
+	/**
+	 * 6 m of a wooden pier on piles, its deck at Z = 0: boards across it a finger apart, none quite like the next (width,
+	 * height, length and wear), three stringers under them, two bents of round piles (no two the same size, none quite
+	 * upright) under cap beams, and cross braces. A pier's end has bollards, a lantern, a ladder and rope fenders.
+	 */
+	void PierBody(FKit& K, bool bHead, int32 Variant)
 	{
 		const double Hx = 300.0, Hy = 200.0;
-		const FColor Deck = Surf(132, 100, 66, ESurf::Planks), Pile = Surf(84, 64, 46, ESurf::Timber);
-		const FColor Cols[6] = { Deck, Deck, Deck, Deck, Deck, Deck };
-		// The deck's boards run across the pier (the UVs run along X: turn them by drawing it as a box whose top
-		// pattern is along Y, i.e. the boards are lines of constant X).
-		K.Box(FVector(-Hx, -Hy, -12), FVector(Hx, Hy, 0), Cols, 0);
-		K.Collide(FVector(-Hx, -Hy, -12), FVector(Hx, Hy, 0));
-		for (double Y : { -Hy + 20.0, 0.0, Hy - 20.0 })
+		FRandomStream Rng(9173 + Variant * 101 + (bHead ? 7 : 0));
+		const FColor Pile = Surf(84, 64, 46, ESurf::Timber), Beam = Surf(96, 72, 50, ESurf::Timber), Board = Surf(132, 100, 66, ESurf::Planks);
+		double X = -Hx;
+		while (X < Hx - 1.0)
 		{
-			K.Box(FVector(-Hx, Y - 10, -42), FVector(Hx, Y + 10, -12), Pile);
+			const double Wd = FMath::Min(Rng.FRandRange(19.0, 27.0), Hx - X);
+			const double Gap = FMath::Min(Rng.FRandRange(0.8, 1.8), Wd * 0.2);
+			const double Z = Rng.FRandRange(-0.7, 0.3);
+			const double Y0 = -Hy + Rng.FRandRange(-7.0, 3.0), Y1 = Hy + Rng.FRandRange(-3.0, 7.0);
+			K.Box(FVector(X, Y0, -7.0 + Z), FVector(X + Wd - Gap, Y1, Z), Tone(Board, Rng.FRandRange(0.74f, 1.12f)));
+			X += Wd;
 		}
-		for (double X : { -Hx + 30.0, Hx - 30.0 })
+		K.Collide(FVector(-Hx, -Hy, -12), FVector(Hx, Hy, 0));
+		for (double Y : { -Hy + 24.0, 0.0, Hy - 24.0 })
 		{
-			for (double Y : { -Hy + 15.0, Hy - 15.0 })
+			K.Box(FVector(-Hx, Y - 9, -32), FVector(Hx, Y + 9, -7), Beam);
+		}
+		for (double Xb : { -Hx + 30.0, Hx - 30.0 })
+		{
+			K.Box(FVector(Xb - 11, -Hy - 8, -54), FVector(Xb + 11, Hy + 8, -32), Beam);
+			for (double Y : { -Hy + 12.0, Hy - 12.0 })
 			{
 				// (Long enough to reach the floor where the big ships lie alongside: in the shallows they go on into the sand.)
-				K.Cyl(FVector(X, Y, -1500), FQuat::Identity, 15, 15, bHead && X > 0 ? 1580.0 : 1500.0, 10, Pile, true, false);
+				const double R = Rng.FRandRange(13.0, 18.0);
+				const FVector Top(Xb + Rng.FRandRange(-4.0, 4.0), Y + Rng.FRandRange(-3.0, 3.0), -30.0);
+				const FVector Down = FVector(Rng.FRandRange(-0.035, 0.035), Rng.FRandRange(-0.035, 0.035), -1.0).GetSafeNormal();
+				K.Rod(Top + Down * (bHead && Xb > 0 ? 1600.0 : 1520.0), Top, R, 10, Tone(Pile, Rng.FRandRange(0.78f, 1.06f)), true);
 			}
-			K.Box(FVector(X - 10, -Hy, -60), FVector(X + 10, Hy, -40), Pile);
 		}
-		// Cross braces under the deck.
-		K.Beam(FVector(-Hx + 30, -Hy + 15, -300), FVector(Hx - 30, -Hy + 15, -50), 8, 14, Pile);
-		K.Beam(FVector(-Hx + 30, Hy - 15, -300), FVector(Hx - 30, Hy - 15, -50), 8, 14, Pile);
+		// Braces between the bents, crossed, down each side.
+		for (double Y : { -Hy + 12.0, Hy - 12.0 })
+		{
+			K.Beam(FVector(-Hx + 30, Y, -330), FVector(Hx - 30, Y, -60), 8, 14, Pile);
+			K.Beam(FVector(-Hx + 30, Y, -60), FVector(Hx - 30, Y, -330), 8, 14, Pile);
+		}
 		if (bHead)
 		{
 			Bollard(K, FVector(Hx - 50, -Hy + 40, 0));
@@ -117,19 +135,199 @@ namespace
 			{
 				K.Box(FVector(Hx + 4, Y - 2, -420), FVector(Hx + 12, Y + 2, 40), Pile);
 			}
+			// Rope fenders hung over the sides.
+			const FColor Rope = Surf(150, 128, 90, ESurf::Cloth);
+			for (double Xf : { -Hx + 80.0, 0.0, Hx - 110.0 })
+			{
+				for (double Sy : { -1.0, 1.0 })
+				{
+					K.Cyl(FVector(Xf, Sy * (Hy + 9.0), -95.0), FQuat::Identity, 11.0, 11.0, 70.0, 8, Rope, true, true);
+					K.Rod(FVector(Xf, Sy * (Hy + 6.0), -25.0), FVector(Xf, Sy * (Hy - 10.0), 2.0), 1.5, 4, Rope, false);
+				}
+			}
+		}
+	}
+
+	/** 6 m of ramp from a pier's deck down to the ground: planks across it on two stringers, its foot on a bed of stones. */
+	void PierRampBody(FKit& K)
+	{
+		const double Len = 600.0, Fall = 100.0, Hy = 200.0;
+		const FColor Beam = Surf(96, 72, 50, ESurf::Timber), Board = Surf(132, 100, 66, ESurf::Planks), Stone = Surf(132, 126, 114, ESurf::Rubble);
+		FRandomStream Rng(5521);
+		const FQuat Tilt(FVector(0, 1, 0), FMath::Atan2(Fall, Len));
+		double X = 0.0;
+		while (X < Len - 1.0)
+		{
+			const double Wd = FMath::Min(Rng.FRandRange(19.0, 27.0), Len - X);
+			const double Mid = X + Wd * 0.5;
+			const double Y0 = -Hy + Rng.FRandRange(-7.0, 3.0), Y1 = Hy + Rng.FRandRange(-3.0, 7.0);
+			K.OBB(FVector(Mid, (Y0 + Y1) * 0.5, -Fall * Mid / Len - 3.5 + Rng.FRandRange(-0.6, 0.4)), Tilt, FVector((Wd - 1.2) * 0.5, (Y1 - Y0) * 0.5, 3.5),
+				Tone(Board, Rng.FRandRange(0.74f, 1.12f)));
+			X += Wd;
+		}
+		for (double Y : { -Hy + 24.0, 0.0, Hy - 24.0 })
+		{
+			K.Beam(FVector(0, Y, -20.0), FVector(Len, Y, -20.0 - Fall), 18.0, 25.0, Beam);
+		}
+		// The stones its lower half rests on, down into the ground, and the sill at its foot.
+		const double Xs = 260.0;
+		auto Zt = [&](double Xx) { return -Fall * Xx / Len - 14.0; };
+		for (double S : { -1.0, 1.0 })
+		{
+			const double Y = S * (Hy - 10.0);
+			K.Quad(FVector(Xs, Y, Zt(Xs)), FVector(Len + 30.0, Y, Zt(Len + 30.0)), FVector(Len + 30.0, Y, -420.0), FVector(Xs, Y, -420.0), FVector(0, S, 0), Stone);
+		}
+		K.Quad(FVector(Xs, -Hy + 10, Zt(Xs)), FVector(Xs, Hy - 10, Zt(Xs)), FVector(Xs, Hy - 10, -420.0), FVector(Xs, -Hy + 10, -420.0), FVector(-1, 0, 0), Stone);
+		K.Box(FVector(Len - 6.0, -Hy - 12.0, -Fall - 120.0), FVector(Len + 34.0, Hy + 12.0, -Fall + 1.0), Surf(150, 144, 132, ESurf::Ashlar), 16);
+		for (double Y : { -Hy + 14.0, Hy - 14.0 })
+		{
+			K.Rod(FVector(120.0, Y, -500.0), FVector(120.0, Y, -30.0), 13.0, 10, Tone(Beam, 0.85f), false);
+		}
+		K.Hull({ FVector(0, -Hy, 0), FVector(0, Hy, 0), FVector(Len, -Hy, -Fall), FVector(Len, Hy, -Fall), FVector(0, -Hy, -40), FVector(0, Hy, -40),
+			FVector(Len, -Hy, -Fall - 200.0), FVector(Len, Hy, -Fall - 200.0) });
+	}
+
+	/**
+	 * How high a lane's surface stands, A of the way from its middle (0) to its edge (1): a low crown, level with the
+	 * ground at Level, then dipping under it.
+	 */
+	double LaneRise(double A, double Crown, double Level, double Power, double Sink)
+	{
+		const double Z = Crown * (1.0 - FMath::Pow(FMath::Max(A, 0.0) / Level, Power));
+		return A > Level ? Z - Sink * FMath::Square((A - Level) / (1.0 - Level)) : Z;
+	}
+
+	/** One of a lane's pieces (see ELanePiece). */
+	void LaneBody(FKit& K, bool bCobble, int32 Piece)
+	{
+		const FColor Col = bCobble ? Surf(124, 120, 112, ESurf::Cobbles) : Surf(104, 84, 60, ESurf::Dirt);
+		if (Piece == LaneFlat)
+		{
+			K.Box(FVector(-200, -200, -45), FVector(200, 200, 0), Col, 16);
+			return;
+		}
+		const FProcNoise Noise(4177 + Piece * 31 + (bCobble ? 7 : 0));
+		const double Crown = bCobble ? 6.0 : 7.0, Level = bCobble ? 0.88 : 0.78, Power = bCobble ? 3.0 : 2.5, Sink = bCobble ? 18.0 : 16.0;
+		const double Wander = bCobble ? 0.07 : 0.24;
+		auto Height = [&](double X, double Y, double A, double Fade)
+		{
+			double Z = LaneRise(A, Crown, Level, Power, Sink);
+			Z += Fade * (bCobble ? 0.8 : 1.6) * Noise.Fbm2(X / 70.0 + 9.1, Y / 70.0, 3);
+			return Z;
+		};
+		// (Darker, and going to grass, towards the edges of an earth lane; the gutters of a street damp.)
+		auto Shade = [&](double A, double Rut)
+		{
+			FColor C = Tone(Col, float(1.0 - 0.2 * Rut));
+			const double Edge = FMath::SmoothStep(Level * 0.72, 1.0, A);
+			const FColor To = bCobble ? Tone(Col, 0.7f) : As(FColor(92, 92, 52), ESurf::Dirt);
+			return FColor(uint8(FMath::Lerp(double(C.R), double(To.R), Edge)), uint8(FMath::Lerp(double(C.G), double(To.G), Edge)), uint8(FMath::Lerp(double(C.B), double(To.B), Edge)), C.A);
+		};
+		TArray<FVector> P;
+		TArray<FColor> Cs;
+		if (Piece == LanePatch)
+		{
+			constexpr int32 Rings = 11, Round = 40;
+			for (int32 r = 0; r < Rings; ++r)
+			{
+				const double Ar = FMath::Pow(double(r) / (Rings - 1), 0.75);
+				for (int32 a = 0; a <= Round; ++a)
+				{
+					const double An = 2.0 * PI * (a % Round) / Round;
+					const FVector2D Dir(FMath::Cos(An), FMath::Sin(An));
+					const double A = Ar * (1.0 + Wander * Noise.Fbm2(Dir.X * 1.6 + 5.0, Dir.Y * 1.6 + 5.0, 3));
+					P.Add(FVector(Dir * (Ar * 200.0), Height(Dir.X * Ar * 200.0, Dir.Y * Ar * 200.0, A, 1.0)));
+					Cs.Add(Shade(A, 0.0));
+				}
+			}
+			K.Sheet(P, Rings, Round + 1, FVector::UpVector, [&](int32 u, int32 v) { return Cs[u * (Round + 1) + v]; });
+			return;
+		}
+		constexpr int32 NX = 21, NY = 33;
+		for (int32 i = 0; i < NX; ++i)
+		{
+			const double X = -200.0 + 400.0 * i / (NX - 1);
+			// (Every piece's ends the same, so one runs on into the next.)
+			const double Fade = FMath::SmoothStep(0.0, 70.0, 200.0 - FMath::Abs(X));
+			for (int32 j = 0; j < NY; ++j)
+			{
+				const double T = -1.0 + 2.0 * j / (NY - 1);
+				const double Side = T < 0.0 ? -1.0 : 1.0;
+				const double A = FMath::Abs(T) * (1.0 + Wander * Fade * Noise.Fbm2(X / 110.0 + Side * 7.3, Side * 3.1 + Piece * 5.7, 3));
+				const double Rut = bCobble ? 0.0 : FMath::Exp(-FMath::Square((FMath::Abs(T) - 0.38) / 0.075));
+				P.Add(FVector(X, T * 200.0, Height(X, T * 200.0, A, Fade) - 4.0 * Rut));
+				Cs.Add(Shade(A, Rut));
+			}
+		}
+		K.Sheet(P, NX, NY, FVector::UpVector, [&](int32 u, int32 v) { return Cs[u * NY + v]; });
+	}
+
+	/** A round fruit or root, R cm across half: a few facets, shaded round. */
+	void Fruit(FKit& K, const FVector& C, double R, const FColor& Col)
+	{
+		constexpr int32 Rings = 6, Round = 9;
+		TArray<FVector> P;
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			const double La = PI * (double(r) / (Rings - 1) - 0.5);
+			for (int32 a = 0; a <= Round; ++a)
+			{
+				const double An = 2.0 * PI * (a % Round) / Round;
+				P.Add(C + FVector(FMath::Cos(An) * FMath::Cos(La), FMath::Sin(An) * FMath::Cos(La), FMath::Sin(La) * 0.92) * R);
+			}
+		}
+		// (Facing out of its middle: triangle by triangle.)
+		TArray<int32> Ids;
+		for (const FVector& V : P)
+		{
+			const FVector N = (V - C).GetSafeNormal();
+			Ids.Add(K.S.AddVertex(V, N, FVector2D(V.X + V.Y, V.Z) * 0.01, Col));
+		}
+		for (int32 r = 0; r + 1 < Rings; ++r)
+		{
+			for (int32 a = 0; a < Round; ++a)
+			{
+				const int32 I0 = r * (Round + 1) + a, I1 = I0 + 1, I2 = I1 + Round + 1, I3 = I0 + Round + 1;
+				const FVector Out = ((P[I0] + P[I1] + P[I2] + P[I3]) * 0.25 - C).GetSafeNormal();
+				if (r > 0)
+				{
+					K.S.AddTriFacing(Ids[I0], Ids[I1], Ids[I2], Out);
+				}
+				if (r + 2 < Rings)
+				{
+					K.S.AddTriFacing(Ids[I0], Ids[I2], Ids[I3], Out);
+				}
+			}
 		}
 	}
 
 	void Wheel(FKit& K, const FVector& C, double R, const FColor& Col)
 	{
 		const FQuat Q = FQuat::FindBetweenNormals(FVector::UpVector, FVector(0, 1, 0));
-		K.Cyl(C - FVector(0, 4, 0), Q, R, R, 8, 16, Col, false, false);
-		K.Cyl(C - FVector(0, 7, 0), Q, R - 6, R - 6, 14, 16, Col, false, false);
-		K.Cyl(C - FVector(0, 10, 0), Q, 9, 9, 20, 8, Col, true, true);
-		for (int32 s = 0; s < 6; ++s)
+		const FColor Tyre = Surf(62, 58, 54, ESurf::Iron);
+		if (R < 40.0)
 		{
-			const double A = s * PI / 3.0;
-			K.Beam(C, C + FVector(FMath::Cos(A) * (R - 4), 0, FMath::Sin(A) * (R - 4)), 4, 5, Col);
+			// A gun carriage's truck: a solid disc of wood on its axle.
+			K.Cyl(C - FVector(0, 5, 0), Q, R, R, 10, 20, Col, true, true);
+			K.Cyl(C - FVector(0, 9, 0), Q, 6, 6, 18, 10, Tyre, true, true);
+			return;
+		}
+		// The rim in lengths of ash, an iron tyre round it, spokes into a turned hub.
+		constexpr int32 Num = 20;
+		for (int32 s = 0; s < Num; ++s)
+		{
+			const double A0 = 2.0 * PI * s / Num, A1 = 2.0 * PI * (s + 1.06) / Num;
+			K.Beam(C + FVector(FMath::Cos(A0), 0, FMath::Sin(A0)) * (R - 5.5), C + FVector(FMath::Cos(A1), 0, FMath::Sin(A1)) * (R - 5.5), 7, 8, Col);
+			const FVector T0 = C + FVector(FMath::Cos(A0), 0, FMath::Sin(A0)) * (R - 0.9), T1 = C + FVector(FMath::Cos(A1), 0, FMath::Sin(A1)) * (R - 0.9);
+			K.Beam(T0, T1, 6, 1.6, Tyre);
+		}
+		K.Cyl(C - FVector(0, 11, 0), Q, 8, 10, 11, 12, Col, true, true);
+		K.Cyl(C, Q, 10, 7, 13, 12, Col, true, true);
+		K.Cyl(C - FVector(0, 13, 0), Q, 3.5, 3.5, 28, 8, Tyre, true, true);
+		for (int32 s = 0; s < 10; ++s)
+		{
+			const double A = s * PI / 5.0;
+			K.Beam(C, C + FVector(FMath::Cos(A) * (R - 7), 0, FMath::Sin(A) * (R - 7)), 3.6, 4.6, Col);
 		}
 	}
 }
@@ -247,10 +445,10 @@ void BuildPart(FKit& K, EKind Kind, EStyle Style, int32 Variant)
 		break;
 	}
 	case EKind::Pier:
-		PierBody(K, false);
+		PierBody(K, false, Variant);
 		break;
 	case EKind::PierHead:
-		PierBody(K, true);
+		PierBody(K, true, Variant);
 		break;
 	case EKind::Quay:
 	{
@@ -291,14 +489,30 @@ void BuildPart(FKit& K, EKind Kind, EStyle Style, int32 Variant)
 		}
 		// Wares on the counter: fruit and vegetables in baskets, or fish and bolts of cloth.
 		FProcRandom Rng(91u + Variant);
-		static const FColor Fruit[] = { FColor(196, 52, 36), FColor(230, 160, 40), FColor(110, 150, 50), FColor(150, 40, 90), FColor(220, 200, 80) };
+		static const FColor FruitCols[] = { FColor(196, 52, 36), FColor(230, 160, 40), FColor(110, 150, 50), FColor(150, 40, 90), FColor(220, 200, 80) };
 		for (double Y = -Hy + 30.0; Y < Hy - 30.0; Y += 52.0)
 		{
 			const FVector B(Hx - 40, Y, 94);
 			if (Variant == 0)
 			{
-				K.Box(B + FVector(-22, -22, 0), B + FVector(22, 22, 14), Surf(170, 130, 80, ESurf::Timber));
-				K.Box(B + FVector(-19, -19, 14), B + FVector(19, 19, 22), As(Fruit[Rng.RangeInt(0, 4)], ESurf::Cloth));
+				// A round basket of fruit or roots heaped up in it, each a little different.
+				const FColor Wicker = Surf(158, 122, 74, ESurf::Timber);
+				K.Cyl(B, FQuat::Identity, 17, 22, 13, 14, Wicker, false, true);
+				K.Cyl(B + FVector(0, 0, 12), FQuat::Identity, 23, 23, 3, 14, Tone(Wicker, 0.85f), false, false);
+				K.Cyl(B + FVector(0, 0, 9), FQuat::Identity, 21, 21, 1, 14, Tone(Wicker, 0.4f), true, false);
+				const FColor Kind0 = FruitCols[Rng.RangeInt(0, 4)];
+				const double Rf = Rng.Range(4.4f, 6.2f);
+				for (int32 Tier = 0; Tier < 3; ++Tier)
+				{
+					const double Ring = 16.0 - Tier * 7.0;
+					const int32 Num = FMath::Max(1, int32(2.0 * PI * Ring / (Rf * 2.05)));
+					for (int32 f = 0; f < Num; ++f)
+					{
+						const double An = 2.0 * PI * (f + 0.5 * Tier) / Num + Rng.Range(-0.12f, 0.12f);
+						Fruit(K, B + FVector(FMath::Cos(An) * Ring, FMath::Sin(An) * Ring, 12.0 + Tier * Rf * 1.25 + Rng.Range(-1.f, 1.f)), Rf * Rng.Range(0.88f, 1.08f),
+							As(Tone(As(Kind0, ESurf::Cloth), Rng.Range(0.78f, 1.12f)), ESurf::Cloth));
+					}
+				}
 			}
 			else if (Rng.Unit() < 0.5f)
 			{
@@ -310,7 +524,7 @@ void BuildPart(FKit& K, EKind Kind, EStyle Style, int32 Variant)
 			}
 			else
 			{
-				K.Rod(B + FVector(0, -20, 12), B + FVector(0, 20, 12), 11, 8, As(Fruit[Rng.RangeInt(0, 4)], ESurf::Cloth));
+				K.Rod(B + FVector(0, -20, 12), B + FVector(0, 20, 12), 11, 8, As(FruitCols[Rng.RangeInt(0, 4)], ESurf::Cloth));
 			}
 		}
 		Barrel(K, FVector(-Hx + 40, -Hy + 45, 0), 0.8, false);
@@ -361,18 +575,15 @@ void BuildPart(FKit& K, EKind Kind, EStyle Style, int32 Variant)
 	}
 	case EKind::LaneCobble:
 	case EKind::LaneDirt:
-	case EKind::Plaza:
-	{
-		const bool bCobble = Kind == EKind::LaneCobble || (Kind == EKind::Plaza && Variant == 0);
-		if (Kind == EKind::Plaza)
-		{
-			K.Collide(FVector(-200, -200, -45), FVector(200, 200, 0));
-		}
-		const FColor Top = bCobble ? Surf(124, 120, 112, ESurf::Cobbles) : Surf(104, 84, 60, ESurf::Dirt);
-		const FColor Cols[6] = { Top, Top, Top, Top, Top, Top };
-		K.Box(FVector(-200, -200, -45), FVector(200, 200, 0), Cols, 16);
+		LaneBody(K, Kind == EKind::LaneCobble, Variant);
 		break;
-	}
+	case EKind::Plaza:
+		K.Collide(FVector(-200, -200, -45), FVector(200, 200, 0));
+		LaneBody(K, Variant == 0, LaneFlat);
+		break;
+	case EKind::PierRamp:
+		PierRampBody(K);
+		break;
 	case EKind::Fence:
 	{
 		const FColor W = Surf(118, 94, 66, ESurf::Timber);
@@ -421,6 +632,7 @@ void BuildPart(FKit& K, EKind Kind, EStyle Style, int32 Variant)
 		Crate(K, FFrame(FVector(5, 0, 90), 7.0), 75);
 		Crate(K, FFrame(FVector(0, 95, 0), -5.0), 80);
 		Sack(K, FFrame(FVector(-90, 30, 0), 20.0));
+		Sack(K, FFrame(FVector(-88, 24, 23), -42.0));
 		break;
 	case EKind::Cart:
 	{
@@ -435,10 +647,14 @@ void BuildPart(FKit& K, EKind Kind, EStyle Style, int32 Variant)
 		K.Box(FVector(116, -60, 70), FVector(124, 60, 110), Bed);
 		for (double S : { -1.0, 1.0 })
 		{
-			K.Beam(FVector(120, S * 40, 64), FVector(330, S * 34, 25), 6, 6, Wood());
+			K.Beam(FVector(-20, S * 42, 56.5), FVector(330, S * 34, 56.5), 6, 7, Wood());
 		}
-		Sack(K, FFrame(FVector(-50, 0, 70), 15.0));
-		Sack(K, FFrame(FVector(30, 10, 70), -20.0));
+		// (An axle under the bed, and sacks of meal heaped in the back of it.)
+		K.Beam(FVector(0, -64, 56), FVector(0, 64, 56), 8, 8, Wood());
+		for (const FVector4& Sk : { FVector4(-88, -20, 70, 4), FVector4(-86, 30, 70, 96), FVector4(-30, 12, 70, -8), FVector4(-62, -24, 93, 78), FVector4(-60, 22, 92, 104), FVector4(62, -14, 70, -36) })
+		{
+			Sack(K, FFrame(FVector(Sk.X, Sk.Y, Sk.Z), Sk.W));
+		}
 		K.Hull({ FVector(-125, -80, 0), FVector(125, -80, 0), FVector(-125, 80, 0), FVector(125, 80, 0), FVector(-125, -80, 115), FVector(125, -80, 115),
 			FVector(-125, 80, 115), FVector(125, 80, 115) });
 		break;
@@ -475,6 +691,7 @@ void BuildPart(FKit& K, EKind Kind, EStyle Style, int32 Variant)
 		break;
 	}
 	default:
+		BuildYardPart(K, Kind, Variant);
 		break;
 	}
 }
@@ -528,6 +745,10 @@ void PartInfo(EKind Kind, int32 Variant, FMeshDef& D)
 		D.Height = Kind == EKind::PierHead ? 300.f : 10.f;
 		Far(0, FVector(0, 0, -60), FVector(600, 400, 60), FLinearColor::FromSRGBColor(FColor(120, 92, 62)));
 		break;
+	case EKind::PierRamp:
+		D.Foot = FBox2D(FVector2D(0, -200), FVector2D(630, 200));
+		D.Height = 10.f;
+		break;
 	case EKind::Quay:
 		D.Foot = FBox2D(FVector2D(-200, -500), FVector2D(230, 500));
 		D.Height = 60.f;
@@ -571,6 +792,7 @@ void PartInfo(EKind Kind, int32 Variant, FMeshDef& D)
 		D.Height = 100.f;
 		break;
 	default:
+		YardPartInfo(Kind, Variant, D);
 		break;
 	}
 }

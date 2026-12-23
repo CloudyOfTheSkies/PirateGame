@@ -36,6 +36,8 @@ struct INTROUNREALPROJECT_API FOceanSettlement
 	FString Name;
 	/** The climate's mean temperature there (C). */
 	float TempC = 10.f;
+	/** What it has at hand to build with, 0..1 (OceanBuildings::FLocalStuff): woods, stone, flat lowland clay, dry land. */
+	float Woods = 0.5f, Stone = 0.3f, Clay = 0.3f, Dry = 0.f;
 	/** The village on the start's island. */
 	bool bHome = false;
 
@@ -57,7 +59,7 @@ struct FOceanClearing
 	FVector2D Center = FVector2D::ZeroVector;
 	FVector2D Axis = FVector2D(1.0, 0.0); // unit, its X
 	FVector2D Half = FVector2D(100.0, 100.0);
-	/** 0: a lane or a yard (only grass and flowers go); 1: a building, a square or a fort (nothing grows). */
+	/** 0: a lane or a yard; 1: a building, a square or a fort (nothing grows on either); 2: a green (no trees: grass and flowers stay). */
 	uint8 Kind = 1;
 
 	bool Contains(const FVector2D& P, double Pad) const
@@ -104,8 +106,8 @@ struct INTROUNREALPROJECT_API FOceanSettlementLayout
 	double GridCm = 1600.0;
 	TMap<FIntPoint, TArray<int32>> Grid;
 	void IndexClearings();
-	/** In a clearing: Kind 1 only (bTreesToo false), or any (true). Pad: how far round them. */
-	bool InClearing(const FVector2D& P, bool bAny, double Pad) const;
+	/** Whether a tree (or, bTree false, a small plant) must go from P: it is in a clearing, or within Pad of one. */
+	bool InClearing(const FVector2D& P, bool bTree, double Pad) const;
 };
 
 /**
@@ -141,9 +143,18 @@ public:
 
 	/**
 	 * Takes the plants that would stand in a settlement out of a foliage cell's instances (and their slopes, if any):
-	 * trees out of buildings, lanes and squares with room round them, small plants out of buildings and lanes.
+	 * trees out of buildings, lanes and squares with room round them, small plants out of buildings and lanes. bStones:
+	 * they are boulders, long since cleared from all over the place's middle (and built with).
 	 */
-	void FilterFoliage(const FBox2D& CellBox, bool bTrees, TArray<TArray<FTransform>>& Instances, TArray<TArray<FVector2f>>* Slopes) const;
+	void FilterFoliage(const FBox2D& CellBox, bool bTrees, TArray<TArray<FTransform>>& Instances, TArray<TArray<FVector2f>>* Slopes,
+		bool bStones = false) const;
+	/**
+	 * 0..1: how much a point is in a settlement's own ground (its lanes, yards, gardens and greens, out a little past its
+	 * houses), where the land is trodden earth and grass rather than the beach sand or dunes round it. From the sites
+	 * alone (the same before and after a place is laid out); cached per 400 m square on each thread. 0 while sites are
+	 * being looked for (no recursion).
+	 */
+	double TownGround(double Xcm, double Ycm) const;
 	/** False where far-off woods must not be drawn (in a settlement's built-up middle). Settlements: SitesTouching's. */
 	static bool OpenForWoods(const TArray<FOceanSettlement>& Near, double Xcm, double Ycm);
 
@@ -170,6 +181,8 @@ private:
 	void Finish(EOceanSettlementTier T, const FIntPoint& Cell, uint32 Seed, FOceanSettlement& S) const;
 
 	const FProcWorldGenerator& Gen;
+	/** Tells one map from the next (TownGround's per-thread cache). */
+	uint32 MapId = 0;
 	mutable FRWLock SiteLock;
 	mutable TMap<uint64, TOptional<FOceanSettlement>> Sites;
 	/** One lock per square being looked over (the foliage's threads all ask about the same squares at first). */

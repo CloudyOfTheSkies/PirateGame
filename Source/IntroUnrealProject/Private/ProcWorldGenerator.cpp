@@ -1659,6 +1659,12 @@ void FProcWorldGenerator::FillLandSample(double Xm, double Ym, double D, FProcWo
 	Out.Dryness = float(Saturate(0.35 + 1.4 * E.Arid - 0.8 * FMath::Max(E.Moist, 0.0)));
 	// The island in the middle is lush and green.
 	Out.Dryness = FMath::Lerp(Out.Dryness, FMath::Min(Out.Dryness, 0.18f), float(E.Central));
+	// Round the houses of a settlement the grass is grazed and watered: green, not dry scrub.
+	if (const FOceanSettlementMap* Towns = GetSettlements())
+	{
+		const float Town = float(Towns->TownGround(Xm * 100.0, Ym * 100.0));
+		Out.Dryness = FMath::Lerp(Out.Dryness, FMath::Min(Out.Dryness, 0.22f), Town);
+	}
 	Out.Quicksand = float(E.Quicksand);
 	Out.HillCountry = float(E.HillMask * (1.0 - E.Desert) * (1.0 - M));
 	Out.Alpine = float(M * SmoothStep(TreeLine - 200.0, TreeLine + 300.0, H));
@@ -1827,6 +1833,15 @@ FProcGroundCover FProcWorldGenerator::GetGroundCover(const FProcWorldSample& S, 
 			Sand = FMath::Max(Sand, 0.25 * Bed * (1.0 - Rock));
 		}
 		Snow *= 1.0 - double(S.Water);
+	}
+	// In a settlement the ground is trodden earth and grass, not the beach sand or dunes it stands on (but for its own beach,
+	// down where the waves reach).
+	if (Sand > 0.0 && Hm > 0.9 && S.WaterBed <= 0.f)
+	{
+		if (const FOceanSettlementMap* Towns = GetSettlements())
+		{
+			Sand *= 1.0 - Towns->TownGround(S.Xcm, S.Ycm) * SmoothStep(0.85, 1.25, Hm);
+		}
 	}
 	G.Rock = float(Rock);
 	G.Snow = float(Snow);

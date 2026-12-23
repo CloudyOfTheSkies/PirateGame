@@ -784,7 +784,8 @@ namespace ProcWorldBuild
 		const double CellSize = Type.CellSizeM * 100.0;
 		const FVector2D Min(Cell.X * CellSize, Cell.Y * CellSize);
 		const bool bBig = Type.Child == EProcFoliageChild::None && (Type.TreeLife != EProcTreeLife::None || Type.bCollision);
-		Map->FilterFoliage(FBox2D(Min, Min + FVector2D(CellSize, CellSize)), bBig, OutCell.Instances, OutCell.bWantSlopes ? &OutCell.Slopes : nullptr);
+		const bool bStones = bBig && Type.TreeLife == EProcTreeLife::None;
+		Map->FilterFoliage(FBox2D(Min, Min + FVector2D(CellSize, CellSize)), bBig, OutCell.Instances, OutCell.bWantSlopes ? &OutCell.Slopes : nullptr, bStones);
 	}
 
 	static void BuildFoliageCellUncleared(const FProcWorldGenerator& Gen, const FProcFoliageType& Type, int32 TypeIndex, int32 NumVariants, const FIntPoint& Cell,

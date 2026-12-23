@@ -1146,8 +1146,9 @@ float caps = (saturate((crest - 0.25) * 1.6) * (0.5 + 0.8 * patchy) + fold) * Wh
 // 2. The surf: where the shallows cut the waves down they break. White water rides in on the swell's crests, with a thin
 //    scum of bubbles left between them; in the last few centimetres of water it gives way to the wash.
 float breaking = surf * (1.0 - smoothstep(12.0, 30.0, crestSum / max(room, 1.0)));
-float surfLine = smoothstep(0.15, 0.85, swellZ) + 0.5 * smoothstep(0.3, 0.9, crest);
-float surfCover = breaking * saturate(0.05 + 0.95 * surfLine) * (0.5 + 0.7 * patchy);
+//    (Never solid: only the tops of the crests break, and the water shows through the lace.)
+float surfLine = 0.75 * smoothstep(0.5, 1.0, swellZ) + 0.25 * smoothstep(0.5, 0.95, crest);
+float surfCover = breaking * saturate(0.06 + surfLine) * (0.22 + 0.42 * patchy);
 // 3. The wash: a frothy edge where the water runs thin over the sand, rocks and posts. (The depth seen through the water,
 //    turned from along the view to straight down; only near the camera, where that depth is precise.)
 float edgeView = max(BedDepth - PixDepth, 0.0);
@@ -4055,12 +4056,17 @@ if (slice >= 0)
 }
 else if (c == 8)
 {
-	// Leaded glass: dark and glossy by day; at night some windows are lit.
+	// Leaded glass: small diamond panes held in lead, a little green, glossy by day; at night some windows are lit.
 	float2 pane = floor(uv / float2(0.9, 1.3));
 	float lit = step(0.42, B.H2(pane + floor(R * 97.0)));
-	emis = float3(1.0, 0.6, 0.26) * lit * Night * 3.0;
-	base *= 0.6;
-	rough = 0.1;
+	float2 q = uv * float2(7.0, 9.0);
+	float2 dq = float2(q.x + q.y, q.x - q.y);
+	float lead = max(smoothstep(0.40, 0.47, abs(frac(dq.x) - 0.5)), smoothstep(0.40, 0.47, abs(frac(dq.y) - 0.5)));
+	float wavy = B.N2(uv * 23.0 + R * 13.0);
+	base = lerp(base * float3(0.55, 0.66, 0.6) * lerp(0.8, 1.15, wavy), float3(0.025, 0.025, 0.028), lead);
+	emis = float3(1.0, 0.6, 0.26) * lit * Night * 3.0 * (1.0 - lead);
+	rough = lerp(0.05 + 0.08 * wavy, 0.55, lead);
+	metal = lead * 0.6;
 }
 else if (c == 9)
 {
@@ -4193,29 +4199,49 @@ return c;
 	return M;
 }
 
-bool BuildSettlements()
+bool BuildSettlements(const FString& Only)
 {
 	if (!GWeather)
 	{
 		GWeather = LoadAsset<UMaterialParameterCollection>(*(FString(MaterialDir) / TEXT("MPC_OW_Weather.MPC_OW_Weather")));
 	}
 	const double T0 = FPlatformTime::Seconds();
+	const TArray<OceanBuildings::FMeshDef>& Cat = OceanBuildings::Catalogue();
+	auto OptionsFor = [](OceanBuildings::EKind K)
+	{
+		FMeshOptions O;
+		if (K == OceanBuildings::EKind::LaneCobble || K == OceanBuildings::EKind::LaneDirt || K == OceanBuildings::EKind::Plaza)
+		{
+			O.DistanceFieldScale = 0.f; // (flat paving: nothing for the distance fields)
+		}
+		return O;
+	};
+	if (!Only.IsEmpty())
+	{
+		// Only the meshes whose names go on like one of these after SM_OW_Bld_, in the materials there are.
+		TArray<FString> Names;
+		Only.ParseIntoArray(Names, TEXT("+"));
+		UMaterial* Has = LoadAsset<UMaterial>(*(FString(MaterialDir) / TEXT("M_OW_Buildings.M_OW_Buildings")));
+		int32 Built = 0;
+		for (int32 i = 0; i < Cat.Num() && Has; ++i)
+		{
+			if (Names.ContainsByPredicate([&](const FString& N) { return Cat[i].Name.StartsWith(TEXT("SM_OW_Bld_") + N); }))
+			{
+				MakeMesh(Cat[i].Name, OceanBuildings::Build(i), { Has }, OptionsFor(Cat[i].Kind));
+				++Built;
+			}
+		}
+		UE_LOG(LogOceanWorldBuild, Display, TEXT("Settlements: %d of %d building meshes (%s) built in %.1fs"), Built, Cat.Num(), *Only, FPlatformTime::Seconds() - T0);
+		return Built > 0;
+	}
 	UMaterial* M = BuildBuildingMaterial();
 	UMaterial* Far = BuildFarBuildingMaterial();
-	const TArray<OceanBuildings::FMeshDef>& Cat = OceanBuildings::Catalogue();
-	FMeshOptions Opt;
 	int32 Tris = 0;
 	for (int32 i = 0; i < Cat.Num(); ++i)
 	{
 		const FProcModel Model = OceanBuildings::Build(i);
 		Tris += Model.NumTriangles();
-		FMeshOptions O = Opt;
-		const OceanBuildings::EKind K = Cat[i].Kind;
-		if (K == OceanBuildings::EKind::LaneCobble || K == OceanBuildings::EKind::LaneDirt || K == OceanBuildings::EKind::Plaza)
-		{
-			O.DistanceFieldScale = 0.f; // (flat paving: nothing for the distance fields)
-		}
-		MakeMesh(Cat[i].Name, Model, { M }, O);
+		MakeMesh(Cat[i].Name, Model, { M }, OptionsFor(Cat[i].Kind));
 	}
 	FMeshOptions FarOpt;
 	FarOpt.bNanite = false; // (a dozen triangles each; and the instances' colours are their custom data)

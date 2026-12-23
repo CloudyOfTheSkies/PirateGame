@@ -567,15 +567,30 @@ namespace OceanWorldCmd
 			for (int32 i = 0; i < FMath::Min(6, Found.Num()); ++i)
 			{
 				const FOceanSettlement& S = Found[i];
-				UE_LOG(LogOceanWorld, Display, TEXT("    %s: %.1f km from the start at %s, %s, %s, %.0f m up, %.0f C"), *S.Describe(), S.Center.Size2D() / 100000.0,
+				UE_LOG(LogOceanWorld, Display, TEXT("    %s: %.1f km from the start at %s, %s, %s, %.0f m up, %.0f C; at hand: woods %.2f, stone %.2f, clay %.2f, dry %.2f"), *S.Describe(), S.Center.Size2D() / 100000.0,
 					*Gen.FormatLatLong(S.Center.X, S.Center.Y), S.Style == 0 ? TEXT("colonial") : (S.Style == 1 ? TEXT("timber") : TEXT("northern")),
-					S.bCoastal ? TEXT("on the coast") : TEXT("inland"), S.Center.Z / 100.0, S.TempC);
+					S.bCoastal ? TEXT("on the coast") : TEXT("inland"), S.Center.Z / 100.0, S.TempC, S.Woods, S.Stone, S.Clay, S.Dry);
 				if (i < 3)
 				{
 					// What the nearest two are made of: their houses by who lives in them, and their boats and ships.
 					const TSharedPtr<const FOceanSettlementLayout, ESPMode::ThreadSafe> L = Map->GetLayout(S);
 					if (L.IsValid())
 					{
+						// What its ground is: sand by nature, and what is left of that in the settlement.
+						double SandRaw = 0.0, SandNow = 0.0, Town = 0.0, Hsum = 0.0;
+						for (int32 k = 0; k < 25; ++k)
+						{
+							const FVector2D P = FVector2D(L->Middle) + FVector2D((k % 5 - 2) * 1500.0, (k / 5 - 2) * 1500.0);
+							const FProcWorldSample Smp = Gen.Sample(P.X, P.Y);
+							SandRaw += Smp.Sand;
+							SandNow += Gen.GetGroundCover(Smp, Gen.GetNormal(P.X, P.Y, 150.0)).Sand;
+							Town += Map->TownGround(P.X, P.Y);
+							Hsum += Smp.HeightCm * 0.01;
+						}
+						TArray<FOceanSettlement> Touch;
+						Map->SitesTouching(FBox2D(FVector2D(L->Middle) - FVector2D(100.0, 100.0), FVector2D(L->Middle) + FVector2D(100.0, 100.0)), Touch);
+						UE_LOG(LogOceanWorld, Display, TEXT("      its ground: sand %.2f by nature, %.2f now; in the town %.2f; %.1f m up (its middle %.0f m from its site, %d sites touch it, radius %.0f m)"),
+							SandRaw / 25.0, SandNow / 25.0, Town / 25.0, Hsum / 25.0, FVector2D::Distance(FVector2D(L->Middle), FVector2D(S.Center)) / 100.0, Touch.Num(), S.RadiusCm / 100.0);
 						TMap<FString, int32> Houses, Boats;
 						static const TCHAR* Wealth[] = { TEXT("poor"), TEXT("middling"), TEXT("well-off"), TEXT("rich") };
 						for (const FOceanPlaced& P : L->Placed)
@@ -951,7 +966,10 @@ int32 UOceanWorldCommandlet::Main(const FString& Params)
 	}
 	if (FParse::Param(*Params, TEXT("Settlements")))
 	{
-		bOk &= OceanWorldAssets::BuildSettlements();
+		// (-OnlyBuildings=Cart+Pump: only the meshes named like these, their materials left alone: seconds, not minutes.)
+		FString OnlyBuildings;
+		FParse::Value(*Params, TEXT("OnlyBuildings="), OnlyBuildings);
+		bOk &= OceanWorldAssets::BuildSettlements(OnlyBuildings);
 	}
 	// -Sea: the weather collection, the sea's materials, the foam and the moon (about a minute).
 	if (FParse::Param(*Params, TEXT("Rivers")))

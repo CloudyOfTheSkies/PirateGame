@@ -290,10 +290,57 @@ void Crate(FKit& K, const FFrame& F, double Size)
 
 void Sack(FKit& K, const FFrame& F)
 {
-	K.Piece(F, FVector(-24, -32, 0), FVector(24, 32, 22), Sacking());
-	K.Piece(F, FVector(-20, -26, 22), FVector(20, 26, 38), Sacking());
-	K.Piece(F, FVector(-12, -16, 38), FVector(12, 16, 46), Sacking());
-	K.CollideFramed(F, FVector(-24, -32, 0), FVector(24, 32, 40));
+	// A full sack lying on its side: sewn flat at one end, tied at the other, sagging where it lies.
+	struct FRing { double Y, W, H, Z; };
+	static const FRing Rings[] = { { -37, 18, 1.4, 5 }, { -32, 22, 7.5, 7.5 }, { -21, 24.5, 12.5, 11 }, { -5, 25.5, 14, 12.5 }, { 10, 24.5, 13.5, 12 },
+		{ 21, 19.5, 11, 10.5 }, { 28, 10.5, 7, 9.5 }, { 31.5, 4.6, 4.2, 9.5 }, { 35, 7, 5, 9.5 }, { 39, 10, 5.5, 9 } };
+	constexpr int32 NumRings = UE_ARRAY_COUNT(Rings), Sides = 16;
+	const double Seed = F.O.X * 0.13 + F.O.Y * 0.07 + F.Yaw * 0.11; // (no two lie quite alike)
+	auto At = [&](int32 r, int32 i)
+	{
+		const FRing& G = Rings[r];
+		const double A = 2.0 * PI * i / Sides, C = FMath::Cos(A), Sn = FMath::Sin(A);
+		const double Neck = FMath::SmoothStep(16.0, 30.0, G.Y);
+		const double Lump = 1.0 + (1.0 - Neck) * (0.05 * FMath::Sin(2.0 * A + G.Y * 0.11 + Seed) + 0.03 * FMath::Sin(3.0 * A - G.Y * 0.19 + Seed * 1.7)) + Neck * ((i & 1) ? 0.10 : -0.10);
+		return FVector(FMath::Sign(C) * FMath::Pow(FMath::Abs(C), 0.85) * G.W * Lump, G.Y, FMath::Max(0.3, G.Z + Sn * G.H * Lump));
+	};
+	int32 V[NumRings][Sides + 1];
+	for (int32 r = 0; r < NumRings; ++r)
+	{
+		for (int32 i = 0; i <= Sides; ++i)
+		{
+			const FVector P = At(r, i % Sides);
+			const FVector Round = At(r, (i + 1) % Sides) - At(r, (i + Sides - 1) % Sides);
+			const FVector Along = At(FMath::Min(r + 1, NumRings - 1), i % Sides) - At(FMath::Max(r - 1, 0), i % Sides);
+			FVector N = FVector::CrossProduct(Round, Along).GetSafeNormal();
+			const FVector Out = P - FVector(0.0, Rings[r].Y, Rings[r].Z);
+			N = FVector::DotProduct(N, Out) < 0.0 ? -N : N;
+			V[r][i] = K.S.AddVertex(F.P(P.X, P.Y, P.Z), F.Dir(N), FVector2D(2.0 * PI * i / Sides * 0.22, P.Y * 0.01), Sacking());
+		}
+	}
+	for (int32 r = 0; r + 1 < NumRings; ++r)
+	{
+		for (int32 i = 0; i < Sides; ++i)
+		{
+			const double A = 2.0 * PI * (i + 0.5) / Sides;
+			const FVector Out = F.Dir(FVector(FMath::Cos(A), 0.0, FMath::Sin(A)));
+			K.S.AddTriFacing(V[r][i], V[r][i + 1], V[r + 1][i + 1], Out);
+			K.S.AddTriFacing(V[r][i], V[r + 1][i + 1], V[r + 1][i], Out);
+		}
+	}
+	for (const int32 r : { 0, NumRings - 1 })
+	{
+		TArray<FVector> End;
+		for (int32 i = 0; i < Sides; ++i)
+		{
+			const FVector P = At(r, i);
+			End.Add(F.P(P.X, P.Y, P.Z));
+		}
+		K.Poly(End, F.Dir(FVector(0.0, r == 0 ? -1.0 : 1.0, 0.0)), Sacking());
+	}
+	// (The cord round its neck.)
+	K.Cyl(F.P(0.0, 30.2, 9.5), FQuat::FindBetweenNormals(FVector::UpVector, F.Dir(FVector(0.0, 1.0, 0.0))), 5.4, 5.4, 2.4, 10, Surf(96, 74, 48, ESurf::Cloth), true, true);
+	K.CollideFramed(F, FVector(-24, -36, 0), FVector(24, 32, 25));
 }
 
 void Candle(FKit& K, const FVector& At)

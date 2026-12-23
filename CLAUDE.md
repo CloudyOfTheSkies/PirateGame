@@ -63,7 +63,8 @@ Main code:
 
 ## Asset steps (`UnrealEditor-Cmd.exe PirateGame.uproject -run=OceanWorld -<Step> -AllowCommandletRendering -unattended -nosplash`)
 - `-Sea` (water, foam, moon, weather collection), `-Ground` (the terrain material), `-Rivers`, `-RainWet`, `-MainMenu`.
-- `-Settlements` (buildings, their textures and material; 1-3 min).
+- `-Settlements` (buildings, their textures and material; 4 min), or `-Settlements -OnlyBuildings=Cart+Pump` (only the meshes
+  named like these; seconds).
 - `-Seasons` (plant materials, props, bushes, the level's foliage rows; about 1 min), `-TreeModels [-OnlyTrees=Oak+Birch]
   [-BareOnly]` (tree models, minutes per species), `-FarTrees`.
 - `-Build` rebuilds everything (slow). `-Weather` rebuilds the weather collection and the terrain material.
